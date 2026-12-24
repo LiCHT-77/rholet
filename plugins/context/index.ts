@@ -1,0 +1,153 @@
+import { type Block, type ModelMessage, definePlugin } from "@rholet/sdk";
+
+const SYSTEM = `You are Rholet, a coding agent working in the user's project through tools.
+
+- Read the relevant code before changing it, and follow the conventions you find.
+- Make the smallest change that fully solves the task, then check that it works by running it.
+- When a command or edit fails, find out why before trying something else.
+- Report what you did and what you verified. Say so when something is unverified or incomplete.`;
+
+const SUMMARIZE = `Summarize the conversation below so that work can continue from the summary alone.
+Keep: the user's requests and constraints in their words, decisions and their reasons, files touched and
+their current state, commands that matter, errors not yet fixed, and the next steps. Leave out pleasantries
+and superseded details. Write only the summary.`;
+
+const IMAGE_TOKENS = 1500;
+
+interface Compaction {
+  summary: string;
+  /** The last message the summary covers, together with its tool results. */
+  covers_until: string;
+}
+
+const estimateText = (text: string) => {
+  const wide = text.match(/[^\x00-\x7f]/g)?.length ?? 0;
+  return (text.length - wide) / 4 + wide * 0.8;
+};
+
+const estimateBlock = (block: Block): number => {
+  switch (block.type) {
+    case "image":
+      return IMAGE_TOKENS;
+    case "tool_call":
+      return estimateText(JSON.stringify(block.input));
+    default:
+      return estimateText(block.text);
+  }
+};
+
+const blocksOf = (message: ModelMessage) =>
+  message.role === "tool" ? message.results.flatMap((result) => result.content) : message.blocks;
+
+const estimate = (messages: ModelMessage[]) =>
+  messages.flatMap(blocksOf).reduce((total, block) => total + estimateBlock(block), 0);
+
+const render = (message: ModelMessage) => {
+  const text = blocksOf(message)
+    .map((block) => {
+      if (block.type === "text") return block.text;
+      if (block.type === "tool_call") return `[calls ${block.name} ${JSON.stringify(block.input)}]`;
+      return block.type === "image" ? "[image]" : "";
+    })
+    .filter(Boolean)
+    .join("\n");
+  return `<${message.role}>\n${text.length > 8000 ? `${text.slice(0, 4000)}\n[...]\n${text.slice(-4000)}` : text}\n</${message.role}>`;
+};
+
+export default definePlugin((rholet) => {
+  const {
+    system_prompt = SYSTEM,
+    max_tokens = 150_000,
+    keep_tokens = 20_000,
+    instruction_files = ["AGENTS.md"],
+  } = rholet.config;
+
+  const instructions = async () => {
+    const directories = [rholet.paths.config];
+    const project: string[] = [];
+    for (let dir = rholet.session.cwd; ; dir = dir.slice(0, dir.lastIndexOf("/")) || "/") {
+      project.unshift(dir);
+      if (await rholet.fs.stat(`${dir}/.git`)) break;
+      if (dir === "/") {
+        project.splice(0, project.length, rholet.session.cwd);
+        break;
+      }
+    }
+    const found: string[] = [];
+    for (const dir of [...directories, ...project]) {
+      for (const name of instruction_files) {
+        const path = `${dir}/${name}`;
+        if (await rholet.fs.stat(path)) {
+          found.push(`<instructions path="${path}">\n${await rholet.fs.readText(path)}\n</instructions>`);
+        }
+      }
+    }
+    return found;
+  };
+
+  const visible = (messages: ModelMessage[]): ModelMessage[] => {
+    const compaction = rholet.state.get<Compaction>("compaction");
+    const last = messages.findIndex((message) => message.role !== "tool" && message.id === compaction?.covers_until);
+    if (!compaction || last < 0) return messages;
+    const rest = messages.slice(messages[last + 1]?.role === "tool" ? last + 2 : last + 1);
+    const text = `Summary of the conversation so far:\n\n${compaction.summary}`;
+    return [{ role: "user", id: "summary", blocks: [{ type: "text", text }] }, ...rest];
+  };
+
+  /** Where a tail of about `keep` tokens begins. A result never loses the call it belongs to. */
+  const tailStart = (messages: ModelMessage[], keep: number) => {
+    let start = messages.length;
+    let size = 0;
+    for (let i = messages.length - 1; i > 0; i--) {
+      size += estimate([messages[i]]);
+      if (size > keep && start < messages.length) break;
+      if (messages[i].role !== "tool") start = i;
+    }
+    return start;
+  };
+
+  const compact = async (covered: ModelMessage[], focus: string, signal: AbortSignal) => {
+    const last = covered.filter((message) => message.role !== "tool").at(-1);
+    if (covered.length < 2 || !last) return false;
+    const answer = await rholet.model.complete(
+      {
+        system: focus ? `${SUMMARIZE}\nThe user asks to keep in particular: ${focus}` : SUMMARIZE,
+        messages: [{ role: "user", id: "compact", blocks: [{ type: "text", text: covered.map(render).join("\n") }] }],
+      },
+      { signal },
+    );
+    const summary = answer.blocks
+      .filter((block) => block.type === "text")
+      .map((block) => block.text)
+      .join("\n");
+    if (!summary.trim()) throw new Error("the model returned an empty summary");
+    rholet.state.set("compaction", { summary, covers_until: last.id } satisfies Compaction);
+    return true;
+  };
+
+  rholet.context.register({
+    async build({ messages }, { signal }) {
+      const current = visible(messages);
+      if (estimate(current) > max_tokens) {
+        try {
+          if (await compact(current.slice(0, tailStart(current, keep_tokens)), "", signal)) rholet.ui.notify("compacted the conversation");
+        } catch (error: any) {
+          signal.throwIfAborted();
+          rholet.ui.notify(`could not compact the conversation: ${error.message}`, "warning");
+        }
+      }
+      const environment = `<environment>\nWorking directory: ${rholet.session.cwd}\nDate: ${new Date().toISOString().slice(0, 10)}\n</environment>`;
+      return {
+        system: [system_prompt, environment, ...(await instructions())].join("\n\n"),
+        messages: visible(messages),
+      };
+    },
+  });
+
+  rholet.commands.register({
+    name: "compact",
+    description: "Summarize the conversation so far: /compact [what to keep]",
+    run: async (args, { signal }) =>
+      (await compact(visible(rholet.messages()), args.trim(), signal)) ? "compacted" : "nothing to compact yet",
+  });
+});

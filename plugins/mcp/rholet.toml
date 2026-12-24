@@ -1,0 +1,5 @@
+name = "mcp"
+version = "0.1.0"
+description = "Tools from Model Context Protocol servers"
+activate = "turn"
+needs_config = true

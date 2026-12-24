@@ -1,0 +1,7 @@
+name = "context"
+version = "0.1.0"
+description = "System prompt, AGENTS.md files, and compaction of long conversations"
+activate = "turn"
+
+[commands]
+compact = "Summarize the conversation so far: /compact [what to keep]"
