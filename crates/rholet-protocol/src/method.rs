@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub mod session {
     pub const GET: &str = "session.get";
+    pub const SUMMARY: &str = "session.summary";
     pub const SUBSCRIBE: &str = "session.subscribe";
     pub const UNSUBSCRIBE: &str = "session.unsubscribe";
     pub const PROMPT: &str = "session.prompt";
@@ -28,6 +29,7 @@ pub mod session {
 
     pub const ALL: &[&str] = &[
         GET,
+        SUMMARY,
         SUBSCRIBE,
         UNSUBSCRIBE,
         PROMPT,

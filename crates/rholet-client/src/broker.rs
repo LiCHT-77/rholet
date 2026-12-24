@@ -1,5 +1,6 @@
 use crate::{RpcClient, Wire, rpc::answer};
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::future::join_all;
 use rholet_protocol::{
     ErrorObject, Event, EventEnvelope, Message, RpcResult, SessionId, SessionMeta, SessionStatus,
     SessionSummary,
@@ -16,11 +17,12 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::UnixStream,
     process::Command,
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const SUMMARY_TIMEOUT: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,7 +59,7 @@ impl LocalBroker {
         lock::probe(&self.paths.lock_file(id))
     }
 
-    pub async fn list(&self) -> Result<Vec<SessionSummary>> {
+    async fn indexed(&self) -> Result<Vec<SessionSummary>> {
         let mut sessions = self.index(Index::list).await?;
         for session in &mut sessions {
             if self.probe(&session.meta.id).is_none() {
@@ -65,6 +67,28 @@ impl LocalBroker {
             }
         }
         Ok(sessions)
+    }
+
+    pub async fn list(&self) -> Result<Vec<SessionSummary>> {
+        let current = self.indexed().await?.into_iter().map(async |indexed| {
+            if indexed.status == SessionStatus::Stopped {
+                return indexed;
+            }
+            timeout(SUMMARY_TIMEOUT, self.summary(&indexed.meta.id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(indexed)
+        });
+        let mut sessions = join_all(current).await;
+        sessions.sort_by(|a, b| (b.updated_at, &b.meta.id.0).cmp(&(a.updated_at, &a.meta.id.0)));
+        Ok(sessions)
+    }
+
+    async fn summary(&self, id: &SessionId) -> Option<SessionSummary> {
+        let stream = UnixStream::connect(self.probe(id)?.socket).await.ok()?;
+        let (client, _notifications) = RpcClient::new(Wire::from_unix(stream));
+        client.call(session::SUMMARY, Empty {}).await.ok()
     }
 
     pub async fn create(&self, params: CreateParams) -> Result<SessionId> {
@@ -143,7 +167,7 @@ impl LocalBroker {
             .with_context(|| format!("cannot run {}", self.exe.display()))?;
         let mut line = String::new();
         let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
-        tokio::time::timeout(START_TIMEOUT, stdout.read_line(&mut line))
+        timeout(START_TIMEOUT, stdout.read_line(&mut line))
             .await
             .context("the session process did not report in time")??;
         serde_json::from_str(&line).with_context(|| {
@@ -186,7 +210,7 @@ impl LocalBroker {
     }
 
     async fn children(&self, id: &SessionId) -> Result<Vec<SessionSummary>> {
-        let mut sessions = self.list().await?;
+        let mut sessions = self.indexed().await?;
         sessions.retain(|s| s.meta.parent.as_ref() == Some(id));
         Ok(sessions)
     }

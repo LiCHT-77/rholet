@@ -240,3 +240,22 @@ async fn json_rpc_errors_and_discovery_follow_the_specification() {
     assert!(methods.as_array().unwrap().contains(&json!("session.subscribe")));
     assert!(home.broker().await.attach("zzz").await.is_err());
 }
+
+#[tokio::test]
+async fn the_list_is_as_current_as_the_sessions() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    let broker = home.broker().await;
+    let status = async || broker.list().await.unwrap()[0].status;
+    for _ in 0..3 {
+        client.ask("hi").await;
+        assert_eq!(status().await, SessionStatus::Idle);
+        client.prompt(r#"call write {"path": "x", "content": "1"}"#).await;
+        client
+            .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+            .await;
+        assert_eq!(status().await, SessionStatus::WaitingApproval);
+        client.call("session.cancel", json!({})).await;
+        client.until_idle().await;
+    }
+}

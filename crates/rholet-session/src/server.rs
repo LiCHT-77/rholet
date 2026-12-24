@@ -265,6 +265,7 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
     match method.as_str() {
         methods::DISCOVER => done(DiscoverResult::new(methods::ALL)),
         methods::GET => done(session.hub.snapshot()),
+        methods::SUMMARY => done(session.hub.summary()),
         methods::SUBSCRIBE => Err(ErrorObject::new(
             ErrorObject::INVALID_REQUEST,
             "session.subscribe cannot be part of a batch or a notification",
