@@ -1,0 +1,244 @@
+use crate::{
+    registry::Kind,
+    session::{ActiveTurn, Session, Stream},
+};
+use rholet_plugin::{PluginError, host::OpResult};
+use rholet_protocol::{Block, ChatMessage, Event, MessageId, Role, ToolStatus, TurnId, TurnOutcome, now_ms};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Deserialize)]
+pub struct GenerateRequest {
+    model: Option<String>,
+    #[serde(default)]
+    system: String,
+    messages: Value,
+    #[serde(default)]
+    tools: Vec<Value>,
+    max_tokens: Option<u64>,
+}
+
+struct OpenStream<'a> {
+    session: &'a Session,
+    id: u32,
+}
+
+impl OpenStream<'_> {
+    fn take(&self) -> Option<ChatMessage> {
+        self.session
+            .streams
+            .lock()
+            .unwrap()
+            .remove(&self.id)
+            .map(|s| s.message)
+    }
+}
+
+impl Drop for OpenStream<'_> {
+    fn drop(&mut self) {
+        self.take();
+    }
+}
+
+impl Session {
+    pub async fn run_turns(self: Arc<Self>, resumed: Option<TurnId>) {
+        if let Some(id) = resumed {
+            self.run_turn(id).await;
+        }
+        loop {
+            while self.hub.read(|s| !s.queue.is_empty()) {
+                let turn_id = TurnId::generate();
+                self.hub.commit(Event::TurnStarted {
+                    turn_id: turn_id.clone(),
+                });
+                self.take_queued();
+                self.run_turn(turn_id).await;
+            }
+            tokio::select! {
+                () = self.work.notified() => {}
+                () = self.shutdown.cancelled() => return,
+            }
+        }
+    }
+
+    async fn run_turn(self: &Arc<Self>, id: TurnId) {
+        let cancel = self.shutdown.child_token();
+        *self.turn.lock().unwrap() = Some(ActiveTurn {
+            id: id.clone(),
+            cancel: cancel.clone(),
+        });
+        let result = self.drive(&id, &cancel).await;
+        let cancelled = cancel.is_cancelled();
+        cancel.cancel();
+        let outcome = match result {
+            _ if cancelled => TurnOutcome::Cancelled,
+            Ok(()) => TurnOutcome::Completed,
+            Err(e) => TurnOutcome::Failed { error: e.message },
+        };
+        self.settle_calls(ToolStatus::Cancelled, "the turn ended before this call ran");
+        *self.turn.lock().unwrap() = None;
+        self.hub.commit(Event::TurnFinished {
+            turn_id: id.clone(),
+            outcome: outcome.clone(),
+        });
+        let _ = self
+            .run_hooks(
+                "turn.after",
+                json!({"turn_id": id, "outcome": outcome}),
+                &self.shutdown,
+            )
+            .await;
+    }
+
+    async fn drive(self: &Arc<Self>, id: &TurnId, cancel: &CancellationToken) -> OpResult<()> {
+        let session = self.clone();
+        // Abandoning a plugin halfway through loading would leave it neither loaded nor failed.
+        let activation = tokio::spawn(async move { session.activate_for_turn().await });
+        tokio::select! {
+            _ = activation => {}
+            () = cancel.cancelled() => return Err(PluginError::aborted()),
+        }
+        let _ = self
+            .run_hooks("turn.before", json!({"turn_id": id}), cancel)
+            .await;
+        let name = self.config().slots.agent_loop.clone();
+        let agent_loop = self
+            .slot(Kind::Loop, &name)
+            .ok_or_else(|| PluginError::new(format!("plugin {name} does not provide an agent loop")))?;
+        self.invoke(&agent_loop, "run", json!({"turn_id": id}), cancel)
+            .await
+            .map(drop)
+    }
+
+    pub fn take_queued(&self) -> usize {
+        let queue = self.hub.read(|s| s.queue.clone());
+        for prompt in &queue {
+            // The message first: a crash between the two repeats a prompt instead of losing it.
+            let message = ChatMessage {
+                id: MessageId::generate(),
+                role: Role::User,
+                blocks: prompt.blocks.clone(),
+                created_at: now_ms(),
+                model: None,
+                usage: None,
+                stop_reason: None,
+            };
+            self.hub.commit(Event::MessageFinished { message });
+            self.hub.commit(Event::PromptDequeued {
+                prompt_id: prompt.id.clone(),
+            });
+        }
+        queue.len()
+    }
+
+    pub async fn build_context(self: &Arc<Self>, cancel: &CancellationToken) -> OpResult {
+        let name = self.config().slots.context.clone();
+        let messages = self.hub.read(|s| s.model_messages());
+        match self.slot(Kind::Context, &name) {
+            Some(context) => {
+                self.invoke(&context, "build", json!({"messages": messages}), cancel)
+                    .await
+            }
+            None => Err(PluginError::new(format!(
+                "plugin {name} does not provide a context"
+            ))),
+        }
+    }
+
+    pub async fn generate(
+        self: &Arc<Self>,
+        mut request: GenerateRequest,
+        live: bool,
+        cancel: &CancellationToken,
+    ) -> OpResult<ChatMessage> {
+        static NEXT_STREAM: AtomicU32 = AtomicU32::new(1);
+        let mut model = request
+            .model
+            .take()
+            .or_else(|| self.hub.read(|s| s.meta.model.clone()))
+            .ok_or_else(|| {
+                PluginError::new("no model is set; use /model provider/name or set `model` in config.toml")
+            })?;
+        if live {
+            let payload = json!({
+                "model": model, "system": request.system, "messages": request.messages, "tools": request.tools,
+            });
+            let mut patched = self
+                .run_hooks("model.before", payload, cancel)
+                .await
+                .map_err(PluginError::new)?;
+            model = patched["model"].as_str().unwrap_or(&model).to_owned();
+            request = GenerateRequest {
+                max_tokens: request.max_tokens,
+                ..serde_json::from_value(patched.take())?
+            };
+        }
+        let (provider, name) = model
+            .split_once('/')
+            .ok_or_else(|| PluginError::new(format!("{model} is not written as provider/model")))?;
+        let provider = self.provider(provider).await?;
+
+        let message = ChatMessage {
+            id: MessageId::generate(),
+            role: Role::Assistant,
+            blocks: Vec::new(),
+            created_at: now_ms(),
+            model: Some(model.clone()),
+            usage: None,
+            stop_reason: None,
+        };
+        let message_id = message.id.clone();
+        if live {
+            self.hub.commit(Event::MessageStarted {
+                message: message.clone(),
+            });
+        }
+        let stream = OpenStream {
+            session: self,
+            id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
+        };
+        self.streams
+            .lock()
+            .unwrap()
+            .insert(stream.id, Stream { message, live });
+        let args = json!({"stream_id": stream.id, "request": {
+            "model": name, "system": request.system, "messages": request.messages, "tools": request.tools,
+            "max_tokens": request.max_tokens,
+        }});
+        let result = self.invoke(&provider, "stream", args, cancel).await;
+        let mut message = stream.take().ok_or_else(PluginError::aborted)?;
+        let error = match result {
+            Ok(_) if !message.blocks.is_empty() => {
+                if live {
+                    self.hub.commit(Event::MessageFinished {
+                        message: message.clone(),
+                    });
+                }
+                return Ok(message);
+            }
+            Ok(_) => PluginError {
+                retryable: true,
+                ..PluginError::new("the model returned an empty response")
+            },
+            Err(e) => e,
+        };
+        if live {
+            message
+                .blocks
+                .retain(|b| matches!(b, Block::Text { text } if !text.trim().is_empty()));
+            let event = if error.is_abort() && !message.blocks.is_empty() {
+                message.stop_reason = Some("cancelled".into());
+                Event::MessageFinished { message }
+            } else {
+                Event::MessageDiscarded { message_id }
+            };
+            self.hub.commit(event);
+        }
+        Err(error)
+    }
+}

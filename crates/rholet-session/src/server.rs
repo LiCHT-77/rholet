@@ -1,0 +1,334 @@
+use crate::{
+    hub::{Hub, Outbox},
+    plugins::load_config,
+    session::{Session, write_index},
+};
+use anyhow::{Context, Result, bail};
+use rholet_client::{LocalBroker, Wire, broker::StartReport, rpc::answer};
+use rholet_plugin::Activate;
+use rholet_protocol::{
+    Decision, ErrorObject, Event, Message, RpcResult, SessionId, ToolStatus, TurnId, TurnOutcome,
+    method::{CommandParams, DiscoverResult, PluginCallParams, PluginParams, WaitResult, session as methods},
+    rpc::parse_params,
+};
+use rholet_store::{Journal, Paths, SessionLock, journal::fold, paths::create_runtime_dir};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{fs, io::Write, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    signal::unix::{SignalKind, signal},
+    sync::{Notify, Semaphore},
+};
+use tokio_util::sync::CancellationToken;
+
+const MAX_IN_FLIGHT: u32 = 64;
+const INDEX_INTERVAL: Duration = Duration::from_millis(200);
+
+pub async fn run(paths: Paths, id: SessionId, exe: PathBuf) -> Result<()> {
+    let report = |report: &StartReport| {
+        let mut stdout = std::io::stdout();
+        let _ = writeln!(stdout, "{}", json!(report));
+        let _ = stdout.flush();
+    };
+    match open(paths, &id, exe) {
+        Ok((session, listener, resumed, lock)) => {
+            report(&StartReport::Ready);
+            serve(session, listener, resumed).await;
+            drop(lock);
+            Ok(())
+        }
+        Err(e) => {
+            report(&StartReport::Failed(format!("{e:#}")));
+            Err(e)
+        }
+    }
+}
+
+type Opened = (Arc<Session>, UnixListener, Option<TurnId>, SessionLock);
+
+fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
+    // Fails only for a process that already leads its group, and then there is nothing to leave.
+    let _ = rustix::process::setsid();
+    let Some(mut lock) = SessionLock::acquire(&paths.lock_file(id))? else {
+        bail!("the session is already running")
+    };
+    let (journal, events) = Journal::open(&paths.journal_file(id))?;
+    let state = fold(&events).context("the journal does not start with session.created")?;
+    let (config, _) = load_config(&paths, state.meta.cwd.as_ref())?;
+    let last = events.last().expect("a folded journal has events");
+
+    let (flushes, due) = tokio::sync::mpsc::unbounded_channel();
+    let session = Arc::new(Session {
+        hub: Hub::new(state, journal, last),
+        broker: LocalBroker::new(paths.clone(), exe),
+        config: Arc::new(config).into(),
+        specs: Default::default(),
+        registry: Default::default(),
+        host: Default::default(),
+        loading: Default::default(),
+        turn: Default::default(),
+        work: Notify::new(),
+        approvals: Default::default(),
+        streams: Default::default(),
+        outputs: Default::default(),
+        connections: Default::default(),
+        flushes,
+        listening: Notify::new(),
+        shutdown: CancellationToken::new(),
+        paths,
+    });
+    tokio::spawn(session.clone().publish_outputs(due));
+    session.refresh_catalog()?;
+    if session.hub.read(|s| s.meta.model.is_none())
+        && let Some(model) = session.config().model.clone()
+    {
+        session.hub.commit(Event::SessionUpdated {
+            title: None,
+            model: Some(model),
+        });
+    }
+    let resumed = recover(&session);
+
+    create_runtime_dir(&session.paths.runtime_dir)?;
+    let socket = session.paths.socket_file(id);
+    let _ = fs::remove_file(&socket);
+    let listener =
+        UnixListener::bind(&socket).with_context(|| format!("cannot listen on {}", socket.display()))?;
+    lock.publish(&socket)?;
+    Ok((session, listener, resumed, lock))
+}
+
+fn recover(session: &Session) -> Option<TurnId> {
+    let state = session.hub.snapshot().state;
+    let mut waiting = false;
+    for approval in &state.approvals {
+        let call = approval.call_id.as_ref().and_then(|id| state.tool(id));
+        if state.turn.is_some() && call.is_some_and(|run| run.status == ToolStatus::AwaitingApproval) {
+            waiting = true;
+        } else {
+            let approval_id = approval.id.clone();
+            session.hub.commit(Event::ApprovalResolved {
+                approval_id,
+                decision: Decision::Deny,
+            });
+        }
+    }
+    let reason = "the session process stopped while this ran, so its effects are unknown";
+    for run in state.tools.iter().filter(|run| run.status == ToolStatus::Running) {
+        session.finish_tool(&run.call_id, ToolStatus::Interrupted, vec![text_block(reason)]);
+    }
+    let turn_id = state.turn?;
+    if waiting {
+        return Some(turn_id);
+    }
+    session.settle_calls(
+        ToolStatus::Interrupted,
+        "the session process stopped before this ran",
+    );
+    session.hub.commit(Event::TurnFinished {
+        turn_id,
+        outcome: TurnOutcome::Interrupted,
+    });
+    None
+}
+
+fn text_block(text: &str) -> rholet_protocol::Block {
+    rholet_protocol::Block::Text { text: text.into() }
+}
+
+async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<TurnId>) {
+    let shutdown = session.shutdown.clone();
+    let turns = tokio::spawn(session.clone().run_turns(resumed));
+    tokio::spawn(keep_index(session.clone()));
+    tokio::spawn({
+        let session = session.clone();
+        async move {
+            session.listening.notified().await;
+            session.dispatch_events();
+        }
+    });
+    if session
+        .available()
+        .iter()
+        .any(|spec| spec.manifest.activate == Activate::Startup)
+    {
+        let session = session.clone();
+        tokio::spawn(async move { session.activate_startup().await });
+    }
+    tokio::spawn({
+        // Left behind when the previous process crashed.
+        let session = session.clone();
+        async move { session.stop_children().await }
+    });
+    let mut terminate = signal(SignalKind::terminate()).expect("signals can be handled");
+    let mut interrupt = signal(SignalKind::interrupt()).expect("signals can be handled");
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    tokio::spawn(connection(session.clone(), stream));
+                }
+                Err(e) => {
+                    tracing::error!("cannot accept a connection: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
+            () = shutdown.cancelled() => break,
+        }
+    }
+    session.hub.freeze();
+    shutdown.cancel();
+    session.unload_all().await;
+    turns.abort();
+    session.stop_children().await;
+    let _ = fs::remove_file(
+        session
+            .paths
+            .socket_file(&session.hub.read(|s| s.meta.id.clone())),
+    );
+    if let Err(e) = write_index(session).await {
+        tracing::error!("cannot update the index: {e:#}");
+    }
+}
+
+async fn keep_index(session: Arc<Session>) {
+    loop {
+        session.hub.index_dirty.notified().await;
+        if let Err(e) = write_index(session.clone()).await {
+            tracing::error!("cannot update the index: {e:#}");
+        }
+        tokio::time::sleep(INDEX_INTERVAL).await;
+    }
+}
+
+async fn connection(session: Arc<Session>, stream: UnixStream) {
+    let mut wire = Wire::from_unix(stream);
+    let outbox = Arc::new(Outbox::default());
+    let writer = {
+        let outbox = outbox.clone();
+        tokio::spawn(async move {
+            while let Some(line) = outbox.next().await {
+                if wire.tx.send(line).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize));
+    while let Some(line) = wire.rx.recv().await {
+        let permit = in_flight
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the semaphore stays open");
+        if let Ok(Message::Request { id, method, .. }) = Message::parse(&line)
+            && method == methods::SUBSCRIBE
+        {
+            session.hub.subscribe(&outbox, |snapshot| {
+                Message::Response {
+                    id,
+                    result: Ok(json!(snapshot)),
+                }
+                .to_line()
+            });
+            continue;
+        }
+        let (session, outbox) = (session.clone(), outbox.clone());
+        tokio::spawn(async move {
+            let handler = |method, params| handle(session.clone(), outbox.clone(), method, params);
+            if let Some(reply) = answer(&line, handler).await {
+                outbox.reply(reply);
+            }
+            drop(permit);
+        });
+    }
+    // The client stopped sending but may still be reading.
+    let mut writer = writer;
+    tokio::select! {
+        _ = &mut writer => return,
+        _ = in_flight.acquire_many(MAX_IN_FLIGHT) => {}
+    }
+    if !outbox.is_subscribed() {
+        outbox.close();
+    }
+    let _ = writer.await;
+}
+
+fn done(value: impl Serialize) -> RpcResult {
+    serde_json::to_value(value).map_err(ErrorObject::internal)
+}
+
+async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, params: Value) -> RpcResult {
+    match method.as_str() {
+        methods::DISCOVER => done(DiscoverResult::new(methods::ALL)),
+        methods::GET => done(session.hub.snapshot()),
+        methods::SUBSCRIBE => Err(ErrorObject::new(
+            ErrorObject::INVALID_REQUEST,
+            "session.subscribe cannot be part of a batch or a notification",
+        )),
+        methods::UNSUBSCRIBE => {
+            outbox.unsubscribe();
+            done(Value::Null)
+        }
+        methods::PROMPT => done(session.prompt(parse_params(params)?).await?),
+        methods::CANCEL => {
+            let params: rholet_protocol::method::CancelParams = parse_params(params)?;
+            done(json!({"cancelled": session.cancel(params.clear_queue)}))
+        }
+        methods::UPDATE => done(session.update(parse_params(params)?)?),
+        methods::WAIT => {
+            session.hub.idle().await;
+            done(session.hub.read(|s| WaitResult {
+                outcome: s.last_outcome.clone(),
+                text: s.final_text(),
+            }))
+        }
+        methods::SHUTDOWN => {
+            tokio::spawn(async move {
+                // Lets the reply reach the client.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                session.shutdown.cancel();
+            });
+            done(Value::Null)
+        }
+        methods::APPROVAL_LIST => done(session.hub.read(|s| s.approvals.clone())),
+        methods::APPROVAL_RESPOND => done(session.respond(parse_params(params)?)?),
+        methods::COMMAND_LIST => done(session.commands()),
+        methods::COMMAND_RUN => {
+            let CommandParams { name, args } = parse_params(params)?;
+            done(json!({"output": session.run_command(&name, &args).await?}))
+        }
+        methods::TOOL_LIST => {
+            session.activate_for_turn().await;
+            done(session.tool_definitions())
+        }
+        methods::MODEL_LIST => done(session.models().await),
+        methods::PLUGIN_LIST => done(session.hub.read(|s| s.plugins.clone())),
+        methods::PLUGIN_ENABLE | methods::PLUGIN_RELOAD | methods::PLUGIN_DISABLE => {
+            let PluginParams { name } = parse_params(params)?;
+            done(
+                session
+                    .restart_plugin(&name, method != methods::PLUGIN_DISABLE)
+                    .await?,
+            )
+        }
+        methods::PLUGIN_CALL => {
+            let PluginCallParams {
+                plugin,
+                method,
+                params,
+            } = parse_params(params)?;
+            session.activate(|spec| spec.manifest.name == plugin).await;
+            let entry = session.registry.lock().unwrap().rpc(&plugin, &method);
+            let missing = || ErrorObject::not_found(format!("plugin {plugin} does not expose {method}"));
+            let result = session
+                .invoke(&entry.ok_or_else(missing)?, "run", params, &session.shutdown)
+                .await;
+            result.map_err(|e| ErrorObject::internal(e.message))
+        }
+        _ => Err(ErrorObject::method_not_found(&method)),
+    }
+}
