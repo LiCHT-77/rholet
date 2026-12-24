@@ -1,0 +1,242 @@
+mod common;
+
+use common::*;
+use rholet_protocol::{Event, SessionStatus, ToolStatus, TurnOutcome};
+use serde_json::json;
+use std::time::Duration;
+
+#[tokio::test]
+async fn a_turn_runs_on_after_the_last_client_left_and_a_new_one_sees_all_of_it() {
+    let home = Home::new("").await;
+    let mut first = home.session().await;
+    let id = first.session.id.clone();
+    first
+        .prompt(r#"call bash {"command": "sleep 0.5; echo made > made.txt; cat made.txt"}"#)
+        .await;
+    first
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let approval = first.state().approvals[0].id.clone();
+    first
+        .call(
+            "approval.respond",
+            json!({"approval_id": approval, "decision": "allow"}),
+        )
+        .await;
+    drop(first);
+
+    eventually("the command ran", async || home.read("made.txt").is_some()).await;
+    let second = home.attach(&id).await;
+    second.call("session.wait", json!({})).await;
+    let state: rholet_protocol::Snapshot = second.session.rpc.call("session.get", json!({})).await.unwrap();
+    assert_eq!(state.state.final_text().unwrap(), "done: made\n");
+    assert_eq!(
+        state.state.title(),
+        Some("call bash {\"command\": \"sleep 0.5; echo made > made.txt; cat ")
+    );
+}
+
+#[tokio::test]
+async fn clients_that_join_at_different_times_hold_the_same_state() {
+    let home = Home::new("").await;
+    let mut early = home.session().await;
+    early.prompt("slow").await;
+    for _ in 0..12 {
+        early.until(|e| matches!(e, Event::MessageDelta { .. })).await;
+    }
+    let mut late = home.attach(&early.session.id.clone()).await;
+    assert!(late.state().final_text().unwrap().starts_with("word0 word1 "));
+    late.call("session.cancel", json!({})).await;
+    early.until_idle().await;
+    late.until_idle().await;
+    assert_eq!(early.live.0, late.live.0);
+    assert_eq!(late.state().last_outcome, Some(TurnOutcome::Cancelled));
+    assert_eq!(late.live.0.status, SessionStatus::Idle);
+    assert!(late.state().final_text().unwrap().contains("word5 "));
+}
+
+#[tokio::test]
+async fn an_approval_survives_a_crash_and_the_turn_continues_with_the_answer() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .prompt(r#"call bash {"command": "echo yes > crash.txt"}"#)
+        .await;
+    client
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+
+    let mut client = home.attach(&id).await;
+    assert_eq!(client.live.0.status, SessionStatus::WaitingApproval);
+    let approval = client.state().approvals[0].id.clone();
+    assert_eq!(home.read("crash.txt"), None);
+    client
+        .call(
+            "approval.respond",
+            json!({"approval_id": approval, "decision": "allow"}),
+        )
+        .await;
+    client.until_idle().await;
+    assert_eq!(home.read("crash.txt").unwrap(), "yes\n");
+    assert_eq!(client.state().last_outcome, Some(TurnOutcome::Completed));
+    assert_eq!(client.state().tools.len(), 1);
+}
+
+#[tokio::test]
+async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
+    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .prompt(r#"call bash {"command": "echo x >> count.txt; sleep 30"}"#)
+        .await;
+    eventually("the command started", async || home.read("count.txt").is_some()).await;
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+
+    let mut client = home.attach(&id).await;
+    assert_eq!(client.state().last_outcome, Some(TurnOutcome::Interrupted));
+    assert_eq!(client.state().tools[0].status, ToolStatus::Interrupted);
+    assert_eq!(client.ask("hello").await, "echo: hello");
+    assert_eq!(home.read("count.txt").unwrap(), "x\n");
+}
+
+#[tokio::test]
+async fn stopping_kills_running_commands_and_keeps_the_history() {
+    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    assert_eq!(client.ask("one").await, "echo: one");
+    client.prompt(r#"call bash {"command": "sleep 4711"}"#).await;
+    eventually("the command started", async || is_running("sleep 4711")).await;
+    home.ok(&["stop", id.as_str()]).await;
+    assert!(!is_running("sleep 4711"));
+    assert_eq!(home.json(&["list", "--json"]).await[0]["status"], "stopped");
+    assert!(home.ok(&["show", id.as_str()]).await.contains("echo: one"));
+    home.ok(&["rm", id.as_str()]).await;
+    assert_eq!(home.ok(&["list"]).await, "");
+    assert!(!exists(home.paths().session_dir(&id)));
+}
+
+#[tokio::test]
+async fn the_first_answer_to_an_approval_wins() {
+    let home = Home::new("").await;
+    let mut a = home.session().await;
+    let b = home.attach(&a.session.id.clone()).await;
+    a.prompt(r#"call write {"path": "w.txt", "content": "w"}"#).await;
+    a.until(|e| matches!(e, Event::ApprovalRequested { .. })).await;
+    let approval = a.state().approvals[0].id.clone();
+    let deny = json!({"approval_id": approval, "decision": "deny", "reason": "not now"});
+    b.call("approval.respond", deny).await;
+    let late = a
+        .error(
+            "approval.respond",
+            json!({"approval_id": approval, "decision": "allow"}),
+        )
+        .await;
+    assert_eq!(late.code, -32001);
+    a.until_idle().await;
+    assert_eq!(
+        a.state().final_text().unwrap(),
+        "done: denied by the user: not now"
+    );
+    assert_eq!(home.read("w.txt"), None);
+}
+
+#[tokio::test]
+async fn prompts_sent_during_a_turn_reach_the_model_in_that_turn() {
+    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let mut client = home.session().await;
+    client.prompt(r#"call bash {"command": "sleep 0.4"}"#).await;
+    client.until(|e| matches!(e, Event::ToolStarted { .. })).await;
+    client.prompt("also this").await;
+    client.until_idle().await;
+    assert_eq!(client.state().final_text().unwrap(), "echo: also this");
+    assert_eq!(home.model.count(), 2);
+    let last = home.model.request(1)["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["content"][0]["type"], "tool_result");
+    assert_eq!(last["content"][1]["text"], "also this");
+}
+
+#[tokio::test]
+async fn cancelling_stops_the_command_and_leaves_a_usable_conversation() {
+    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let mut client = home.session().await;
+    client
+        .prompt(r#"calls bash {"command": "sleep 4712"} | bash {"command": "echo never > never.txt"}"#)
+        .await;
+    eventually("the command started", async || is_running("sleep 4712")).await;
+    client.call("session.cancel", json!({})).await;
+    client.until_idle().await;
+    assert_eq!(client.state().last_outcome, Some(TurnOutcome::Cancelled));
+    eventually("the command died", async || !is_running("sleep 4712")).await;
+    assert!(
+        client
+            .state()
+            .tools
+            .iter()
+            .all(|t| t.status == ToolStatus::Cancelled)
+    );
+    assert_eq!(client.ask("next").await, "echo: next");
+    assert_eq!(home.read("never.txt"), None);
+}
+
+#[tokio::test]
+async fn a_client_that_never_reads_does_not_hold_up_the_others() {
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let mut client = home.session().await;
+    let socket = home.paths().socket_file(&client.session.id);
+    let mut stuck = UnixStream::connect(socket).await.unwrap();
+    stuck
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.subscribe\"}\n")
+        .await
+        .unwrap();
+    let noise = r#"call bash {"command": "for i in $(seq 40); do head -c 60000 /dev/zero|tr '\\0' x; sleep 0.05; done"}"#;
+    let answer = tokio::time::timeout(Duration::from_secs(20), client.ask(noise))
+        .await
+        .unwrap();
+    assert!(answer.contains("characters cut"));
+    let started = std::time::Instant::now();
+    client.call("session.get", json!({})).await;
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn json_rpc_errors_and_discovery_follow_the_specification() {
+    let home = Home::new("").await;
+    let client = home.session().await;
+    assert_eq!(client.error("no.such", json!({})).await.code, -32601);
+    assert_eq!(
+        client.error("session.prompt", json!({"txet": "x"})).await.code,
+        -32602
+    );
+    assert_eq!(
+        client.error("session.prompt", json!({"text": " "})).await.code,
+        -32602
+    );
+    assert_eq!(
+        client
+            .error("session.update", json!({"model": "nope"}))
+            .await
+            .code,
+        -32602
+    );
+    let methods = client.call("rpc.discover", json!({})).await["methods"].clone();
+    assert!(methods.as_array().unwrap().contains(&json!("session.subscribe")));
+    assert!(home.broker().await.attach("zzz").await.is_err());
+}
