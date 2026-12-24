@@ -1,0 +1,357 @@
+use crate::{
+    registry::{Entry, Kind},
+    session::Session,
+};
+use rholet_plugin::{Activate, Limits, PluginError, PluginHost, PluginSpec, catalog, host::OpResult};
+use rholet_protocol::{ErrorObject, Event, NoticeLevel, PluginInfo, PluginState, RpcResult};
+use rholet_store::{Config, Index, config::find_project};
+use serde_json::{Value, json};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+fn info(spec: &PluginSpec, state: PluginState) -> PluginInfo {
+    PluginInfo {
+        name: spec.manifest.name.clone(),
+        version: spec.manifest.version.clone(),
+        description: spec.manifest.description.clone(),
+        source: spec.source,
+        state,
+    }
+}
+
+pub fn load_config(paths: &rholet_store::Paths, cwd: &Path) -> anyhow::Result<(Config, Option<String>)> {
+    let project = find_project(cwd);
+    let trusted = match project {
+        Some(dir) => Index::open(paths)?.is_trusted(dir)?,
+        None => false,
+    };
+    let config = Config::load(paths, project.filter(|_| trusted))?;
+    Ok((
+        config,
+        project.filter(|_| !trusted).map(|dir| dir.display().to_string()),
+    ))
+}
+
+impl Session {
+    pub fn refresh_catalog(&self) -> anyhow::Result<()> {
+        let cwd = self.hub.read(|s| s.meta.cwd.clone());
+        let (config, untrusted) = load_config(&self.paths, Path::new(&cwd))?;
+        if let Some(dir) = untrusted {
+            let text = format!("ignoring the project config in {dir}; run `rh trust {dir}` to use it");
+            if !self.hub.read(|s| s.notices.iter().any(|n| n.text == text)) {
+                self.notify("config", NoticeLevel::Warning, text);
+            }
+        }
+        let (found, errors) = catalog::discover(&self.paths, &config);
+        for (path, error) in errors {
+            self.notify("plugins", NoticeLevel::Error, format!("{path}: {error:#}"));
+        }
+        let mut specs = self.specs.lock().unwrap();
+        specs.clear();
+        for spec in found {
+            let name = spec.manifest.name.clone();
+            let enabled = config.plugins.get(&name).is_none_or(|p| p.enabled);
+            let known = self.plugin_state(&name);
+            let state = match (known, enabled) {
+                (Some(state), _) => state,
+                (None, true) => PluginState::Inactive,
+                (None, false) => PluginState::Disabled,
+            };
+            self.hub.commit_if(|s| {
+                let plugin = info(&spec, state);
+                (!s.plugins.contains(&plugin)).then_some(Event::PluginUpdated { plugin })
+            });
+            specs.insert(name, spec);
+        }
+        *self.config.lock().unwrap() = Arc::new(config);
+        Ok(())
+    }
+
+    fn plugin_state(&self, name: &str) -> Option<PluginState> {
+        self.hub
+            .read(|s| s.plugins.iter().find(|p| p.name == name).map(|p| p.state.clone()))
+    }
+
+    fn set_plugin_state(&self, spec: &PluginSpec, state: PluginState) {
+        self.hub.commit(Event::PluginUpdated {
+            plugin: info(spec, state),
+        });
+    }
+
+    pub fn available(&self) -> Vec<PluginSpec> {
+        let config = self.config();
+        let configured = |name: &str| {
+            let value = config.plugins.get(name).map(|p| &p.config);
+            value.and_then(Value::as_object).is_some_and(|c| !c.is_empty())
+        };
+        let specs = self.specs.lock().unwrap();
+        specs
+            .values()
+            .filter(|s| !s.manifest.needs_config || configured(&s.manifest.name))
+            .filter(|s| self.plugin_state(&s.manifest.name) != Some(PluginState::Disabled))
+            .cloned()
+            .collect()
+    }
+
+    fn host(self: &Arc<Self>) -> OpResult<&PluginHost> {
+        if let Some(host) = self.host.get() {
+            return Ok(host);
+        }
+        let limits = self.config().limits.clone();
+        let limits = Limits {
+            memory: limits.js_memory_mb * 1024 * 1024,
+            busy: Duration::from_secs(limits.js_busy_seconds),
+        };
+        let cwd = self.hub.read(|s| s.meta.cwd.clone());
+        let host = PluginHost::spawn(cwd.into(), limits, self.clone())?;
+        Ok(self.host.get_or_init(|| host))
+    }
+
+    pub async fn activate(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
+        let missing = || {
+            let mut specs = self.available();
+            specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
+            specs
+        };
+        if missing().is_empty() {
+            return;
+        }
+        let _loading = self.loading.lock().await;
+        futures_util::future::join_all(missing().into_iter().map(|spec| self.load(spec))).await;
+    }
+
+    pub async fn activate_startup(self: &Arc<Self>) {
+        self.activate(|spec| spec.manifest.activate == Activate::Startup)
+            .await;
+    }
+
+    pub async fn activate_for_turn(self: &Arc<Self>) {
+        let slots = self.config().slots.clone();
+        let slots = [slots.agent_loop, slots.context, slots.permissions];
+        self.activate(|spec| {
+            spec.manifest.activate != Activate::Demand || slots.contains(&spec.manifest.name)
+        })
+        .await;
+    }
+
+    async fn load(self: &Arc<Self>, spec: PluginSpec) {
+        let name = spec.manifest.name.clone();
+        let config = self
+            .config()
+            .plugins
+            .get(&name)
+            .map_or(json!({}), |p| p.config.clone());
+        let host_info = self.hub.read(|s| {
+            json!({
+                "plugin": {"name": name, "version": spec.manifest.version},
+                "config": config,
+                "paths": {"config": self.paths.config_dir},
+                "session": {
+                    "id": s.meta.id,
+                    "cwd": s.meta.cwd,
+                    "parent": s.meta.parent,
+                    "depth": s.meta.depth,
+                    "created_at": s.meta.created_at,
+                },
+            })
+        });
+        let result = match self.host() {
+            Ok(host) => host.load(spec.clone(), host_info).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => self.set_plugin_state(&spec, PluginState::Active),
+            Err(e) => {
+                self.forget(&name);
+                self.notify(
+                    &name,
+                    NoticeLevel::Error,
+                    format!("plugin {name} failed to load: {e}"),
+                );
+                self.set_plugin_state(&spec, PluginState::Failed { error: e.message });
+            }
+        }
+    }
+
+    fn forget(&self, name: &str) {
+        self.registry.lock().unwrap().remove_plugin(name);
+        self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
+    }
+
+    async fn unload(&self, name: &str) {
+        self.forget(name);
+        if let Some(host) = self.host.get() {
+            let _ = host.unload(name).await;
+        }
+    }
+
+    pub async fn restart_plugin(self: &Arc<Self>, name: &str, enabled: bool) -> RpcResult<PluginInfo> {
+        {
+            let _loading = self.loading.lock().await;
+            self.refresh_catalog()
+                .map_err(|e| ErrorObject::internal(format!("{e:#}")))?;
+            let spec = self.specs.lock().unwrap().get(name).cloned();
+            let spec = spec.ok_or_else(|| ErrorObject::not_found(format!("there is no plugin {name}")))?;
+            self.unload(name).await;
+            self.set_plugin_state(
+                &spec,
+                if enabled {
+                    PluginState::Inactive
+                } else {
+                    PluginState::Disabled
+                },
+            );
+        }
+        if enabled {
+            self.activate(|spec| spec.manifest.name == name).await;
+        }
+        self.hub
+            .read(|s| s.plugins.iter().find(|p| p.name == name).cloned())
+            .ok_or_else(|| ErrorObject::not_found(format!("there is no plugin {name}")))
+    }
+
+    pub async fn unload_all(&self) {
+        let names: Vec<_> = self.specs.lock().unwrap().keys().cloned().collect();
+        for name in names {
+            self.unload(&name).await;
+        }
+    }
+
+    pub async fn invoke(
+        self: &Arc<Self>,
+        entry: &Entry,
+        handler: &str,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> OpResult {
+        let id = entry
+            .offer
+            .handlers
+            .get(handler)
+            .ok_or_else(|| PluginError::new(format!("{} has no {handler} handler", entry.offer.name)))?;
+        self.host()?
+            .invoke(&entry.plugin, *id, args, cancel.child_token())
+            .await
+    }
+
+    pub fn slot(&self, kind: Kind, plugin: &str) -> Option<Entry> {
+        self.registry.lock().unwrap().of_plugin(kind, plugin)
+    }
+
+    pub async fn run_hooks(
+        self: &Arc<Self>,
+        name: &str,
+        mut payload: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        let hooks: Vec<_> = {
+            let registry = self.registry.lock().unwrap();
+            registry
+                .all(Kind::Hook)
+                .filter(|e| e.offer.name == name)
+                .cloned()
+                .collect()
+        };
+        for hook in hooks {
+            match self.invoke(&hook, "run", payload.clone(), cancel).await {
+                Ok(Value::Object(patch)) => {
+                    if let Some(reason) = patch.get("deny").and_then(Value::as_str) {
+                        return Err(reason.to_owned());
+                    }
+                    for (key, value) in patch {
+                        payload[key] = value;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if matches!(name, "prompt.submit" | "tool.before") => {
+                    return Err(format!("a {name} hook of {} failed: {e}", hook.plugin));
+                }
+                Err(e) if e.is_abort() => {}
+                Err(e) => self.notify(
+                    &hook.plugin,
+                    NoticeLevel::Warning,
+                    format!("the {name} hook failed: {e}"),
+                ),
+            }
+        }
+        Ok(payload)
+    }
+
+    pub async fn run_command(self: &Arc<Self>, name: &str, args: &str) -> RpcResult<String> {
+        let find = || self.registry.lock().unwrap().find(Kind::Command, name);
+        if find().is_none() {
+            self.activate(|spec| spec.manifest.commands.contains_key(name))
+                .await;
+        }
+        let command = find().ok_or_else(|| ErrorObject::not_found(format!("there is no command /{name}")))?;
+        let output = self
+            .invoke(&command, "run", json!({"args": args}), &self.shutdown)
+            .await;
+        let output = output.map_err(|e| ErrorObject::internal(format!("/{name}: {e}")))?;
+        Ok(output.as_str().unwrap_or_default().to_owned())
+    }
+
+    pub async fn provider(self: &Arc<Self>, id: &str) -> OpResult<Entry> {
+        let find = || self.registry.lock().unwrap().find(Kind::Provider, id);
+        let declares = |spec: &PluginSpec| spec.manifest.providers.iter().any(|p| p == id);
+        if find().is_none() {
+            self.activate(declares).await;
+        }
+        if find().is_none() {
+            self.activate(|spec| !spec.manifest.providers.is_empty()).await;
+        }
+        find().ok_or_else(|| PluginError::new(format!("no plugin provides the models of {id}")))
+    }
+
+    pub async fn models(self: &Arc<Self>) -> Vec<String> {
+        self.activate(|spec| !spec.manifest.providers.is_empty()).await;
+        let providers = self.registry.lock().unwrap().unique(Kind::Provider);
+        let lists = providers
+            .iter()
+            .filter(|p| p.offer.handlers.contains_key("models"))
+            .map(async |provider| {
+                let id = &provider.offer.name;
+                match self.invoke(provider, "models", Value::Null, &self.shutdown).await {
+                    Ok(models) => {
+                        let models = models.as_array().cloned().unwrap_or_default();
+                        models
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|m| format!("{id}/{m}"))
+                            .collect()
+                    }
+                    Err(e) => {
+                        tracing::info!("cannot list the models of {id}: {e}");
+                        Vec::new()
+                    }
+                }
+            });
+        futures_util::future::join_all(lists).await.concat()
+    }
+
+    pub fn dispatch_events(self: &Arc<Self>) {
+        let Some(mut events) = self.hub.tap() else { return };
+        let session = self.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let kind = event.event.kind();
+                let listeners: Vec<_> = {
+                    let registry = session.registry.lock().unwrap();
+                    registry
+                        .all(Kind::Event)
+                        .filter(|e| [kind, "*"].contains(&&*e.offer.name))
+                        .cloned()
+                        .collect()
+                };
+                for listener in listeners {
+                    let (session, event) = (session.clone(), json!(*event));
+                    tokio::spawn(async move {
+                        if let Err(e) = session.invoke(&listener, "run", event, &session.shutdown).await {
+                            tracing::warn!(plugin = listener.plugin, "an event listener failed: {e}");
+                        }
+                    });
+                }
+            }
+        });
+    }
+}

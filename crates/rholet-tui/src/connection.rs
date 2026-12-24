@@ -1,0 +1,200 @@
+use anyhow::Result;
+use rholet_client::{Endpoint, Live, RpcClient, SessionConnection, Update};
+use rholet_protocol::{
+    EventEnvelope, SessionId, SessionSummary, Snapshot,
+    method::{CommandInfo, CreateParams, Empty, session as methods},
+};
+use serde_json::Value;
+use std::time::Duration;
+use tokio::{sync::mpsc, task::AbortHandle, time::sleep};
+
+const RETRY: [Duration; 4] = [
+    Duration::from_millis(200),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
+pub enum Message {
+    Snapshot(Box<Snapshot>, RpcClient),
+    Event(EventEnvelope),
+    Disconnected(String),
+    Stopped,
+    Sessions(Vec<SessionSummary>),
+    Commands(Vec<CommandInfo>),
+    Output(String),
+    Error(String),
+}
+
+pub struct Connection {
+    endpoint: Endpoint,
+    messages: mpsc::UnboundedSender<Message>,
+    follower: AbortHandle,
+    pub session: SessionId,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.follower.abort();
+    }
+}
+
+async fn attach(endpoint: &Endpoint, session: &SessionId) -> Result<(SessionConnection, Live)> {
+    let session = endpoint.connect().await?.attach(session.as_str()).await?;
+    let live = Live::subscribe(&session.rpc).await?;
+    Ok((session, live))
+}
+
+async fn relay(session: &mut SessionConnection, to: &mpsc::UnboundedSender<Message>) -> Result<bool> {
+    while let Some(notification) = session.notifications.recv().await {
+        match Update::read(notification)? {
+            Some(Update::Event(event)) => to.send(Message::Event(event))?,
+            Some(Update::Lagged) => {
+                let live = Live::subscribe(&session.rpc).await?;
+                to.send(Message::Snapshot(Box::new(live.0), session.rpc.clone()))?;
+            }
+            Some(Update::Closed) => return Ok(true),
+            None => {}
+        }
+    }
+    Ok(false)
+}
+
+async fn follow(
+    endpoint: Endpoint,
+    session: SessionId,
+    first: Option<SessionConnection>,
+    to: mpsc::UnboundedSender<Message>,
+) {
+    let mut connected = first;
+    let mut failures = 0;
+    while !to.is_closed() {
+        let mut current = match connected.take() {
+            Some(current) => current,
+            None => match attach(&endpoint, &session).await {
+                Ok((current, live)) => {
+                    let _ = to.send(Message::Snapshot(Box::new(live.0), current.rpc.clone()));
+                    current
+                }
+                Err(e) => {
+                    let _ = to.send(Message::Disconnected(format!("{e:#}")));
+                    sleep(RETRY[failures.min(RETRY.len() - 1)]).await;
+                    failures += 1;
+                    continue;
+                }
+            },
+        };
+        failures = 0;
+        if let Ok(true) = relay(&mut current, &to).await {
+            let _ = to.send(Message::Stopped);
+            return;
+        }
+        let _ = to.send(Message::Disconnected("the connection was lost".into()));
+        sleep(RETRY[0]).await;
+    }
+}
+
+impl Connection {
+    pub async fn open(
+        endpoint: Endpoint,
+        session: SessionId,
+        messages: mpsc::UnboundedSender<Message>,
+    ) -> Result<Self> {
+        let (current, live) = attach(&endpoint, &session).await?;
+        messages.send(Message::Snapshot(Box::new(live.0), current.rpc.clone()))?;
+        let follower = tokio::spawn(follow(
+            endpoint.clone(),
+            session.clone(),
+            Some(current),
+            messages.clone(),
+        ))
+        .abort_handle();
+        Ok(Self {
+            endpoint,
+            messages,
+            follower,
+            session,
+        })
+    }
+
+    pub fn switch(&mut self, session: SessionId) {
+        self.follower.abort();
+        self.session = session.clone();
+        let task = follow(self.endpoint.clone(), session, None, self.messages.clone());
+        self.follower = tokio::spawn(task).abort_handle();
+    }
+
+    pub fn list_sessions(&self) {
+        let (endpoint, messages) = (self.endpoint.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            let sessions = async { anyhow::Ok(endpoint.connect().await?.list().await?) }.await;
+            messages.send(sessions.map_or_else(|e| Message::Error(format!("{e:#}")), Message::Sessions))
+        });
+    }
+
+    pub fn create_session(&self, cwd: String, model: Option<String>) {
+        let (endpoint, messages) = (self.endpoint.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            let sessions = async {
+                let broker = endpoint.connect().await?;
+                broker
+                    .create(CreateParams {
+                        cwd: Some(cwd),
+                        model,
+                        ..Default::default()
+                    })
+                    .await?;
+                anyhow::Ok(broker.list().await?)
+            };
+            messages.send(
+                sessions
+                    .await
+                    .map_or_else(|e| Message::Error(format!("{e:#}")), Message::Sessions),
+            )
+        });
+    }
+
+    pub fn list_commands(&self, rpc: &RpcClient) {
+        let (rpc, messages) = (rpc.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            if let Ok(commands) = rpc.call(methods::COMMAND_LIST, Empty {}).await {
+                let _ = messages.send(Message::Commands(commands));
+            }
+        });
+    }
+
+    pub fn call(&self, rpc: &RpcClient, method: &'static str, params: Value) {
+        let (rpc, messages) = (rpc.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            match rpc.call::<Value>(method, params).await {
+                Ok(result) => match result["output"].as_str() {
+                    Some(output) if !output.is_empty() => messages.send(Message::Output(output.into())),
+                    _ => Ok(()),
+                },
+                Err(e) => messages.send(Message::Error(e.message)),
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub fn detached() -> (Self, mpsc::UnboundedReceiver<Message>) {
+        let (messages, inbox) = mpsc::unbounded_channel();
+        let paths = rholet_store::Paths {
+            config_dir: "/nonexistent".into(),
+            data_dir: "/nonexistent".into(),
+            state_dir: "/nonexistent".into(),
+            runtime_dir: "/nonexistent".into(),
+        };
+        let endpoint = Endpoint::Local(rholet_client::LocalBroker::new(paths, "/nonexistent".into()));
+        let follower = tokio::spawn(async {}).abort_handle();
+        (
+            Self {
+                endpoint,
+                messages,
+                follower,
+                session: "s".into(),
+            },
+            inbox,
+        )
+    }
+}

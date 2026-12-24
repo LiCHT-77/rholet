@@ -1,0 +1,410 @@
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+
+export interface Disposable {
+  dispose(): void;
+}
+
+export interface CallOptions {
+  signal?: AbortSignal;
+}
+
+/** Runs once per session process, when the plugin loads. */
+export type Setup = (rholet: Rholet) => void | Promise<void>;
+export function definePlugin(setup: Setup): Setup;
+
+export interface Rholet {
+  readonly plugin: { readonly name: string; readonly version: string };
+  /** `plugins.<name>.config` from config.toml. */
+  readonly config: any;
+  readonly paths: { readonly config: string };
+  readonly session: {
+    readonly id: string;
+    readonly cwd: string;
+    readonly parent: string | null;
+    /** 0 for a session started by a user, 1 for its subagents, and so on. */
+    readonly depth: number;
+    readonly created_at: number;
+    readonly model?: string;
+    readonly title?: string;
+  };
+  readonly tools: {
+    register(tool: Tool): Disposable;
+    list(): ToolDefinition[];
+  };
+  readonly providers: { register(provider: Provider): Disposable };
+  /** Active only when `slots.loop` in config.toml names this plugin. */
+  readonly loop: { register(loop: { run(turn: Turn): Promise<void> }): Disposable };
+  /** Active only when `slots.context` in config.toml names this plugin. */
+  readonly context: {
+    register(context: {
+      build(request: { messages: ModelMessage[] }, options: { signal: AbortSignal }): Promise<Context> | Context;
+    }): Disposable;
+  };
+  /** Active only when `slots.permissions` in config.toml names this plugin. */
+  readonly permissions: { register(policy: PermissionPolicy): Disposable };
+  readonly commands: {
+    register(command: Command): Disposable;
+    list(): { name: string; description: string; plugin: string }[];
+  };
+  readonly hooks: {
+    on<K extends keyof Hooks>(
+      name: K,
+      handler: (
+        payload: Hooks[K]["payload"],
+        options: { signal: AbortSignal },
+      ) => Hooks[K]["patch"] | void | Promise<Hooks[K]["patch"] | void>,
+    ): Disposable;
+  };
+  readonly events: {
+    /** `type` is an event type of the public API, or `*` for all of them. */
+    on(type: string, handler: (event: SessionEvent) => void | Promise<void>): Disposable;
+    /** Sends a `custom` event to every connected client. */
+    emit(name: string, payload?: Json): void;
+  };
+  /** Methods clients reach through `plugin.call`. */
+  readonly rpc: {
+    expose(method: string, handler: (params: any, options: { signal: AbortSignal }) => unknown): Disposable;
+  };
+  /** Values stored with the session. They survive a restart of the session process. */
+  readonly state: {
+    get<T = any>(key: string): T | undefined;
+    set(key: string, value: unknown): void;
+    delete(key: string): void;
+  };
+  readonly model: {
+    /** Calls a model without touching the conversation. */
+    complete(request: CompletionRequest, options?: CallOptions): Promise<ChatMessage>;
+    list(): Promise<string[]>;
+  };
+  readonly approvals: {
+    /** Waits until a client answers, for as long as that takes. */
+    request(request: { title: string; detail?: string; reason?: string }, options?: CallOptions): Promise<Decision>;
+  };
+  readonly sessions: Sessions;
+  readonly fs: FileSystem;
+  readonly process: Processes;
+  readonly http: { fetch(url: string, options?: FetchOptions): Promise<Response> };
+  readonly ui: { notify(text: string, level?: "info" | "warning" | "error"): void };
+  /** Writes to the log file of the session process. */
+  readonly log: Record<"debug" | "info" | "warn" | "error", (...args: unknown[]) => void>;
+  /** The conversation so far. */
+  messages(): ModelMessage[];
+  updateSession(patch: { title?: string; model?: string }): void;
+  env(name: string): string | undefined;
+  sleep(ms: number, options?: CallOptions): Promise<void>;
+}
+
+export type Block =
+  | { type: "text"; text: string }
+  | { type: "thinking"; text: string; provider_data?: any }
+  | { type: "image"; media_type: string; data: string }
+  | { type: "tool_call"; id: string; name: string; input: any };
+
+export type ToolCall = Extract<Block, { type: "tool_call" }>;
+
+export interface ToolResult {
+  call_id: string;
+  name: string;
+  content: Block[];
+  is_error: boolean;
+}
+
+export type ModelMessage =
+  | { role: "user"; id: string; blocks: Block[] }
+  | { role: "assistant"; id: string; blocks: Block[] }
+  | { role: "tool"; results: ToolResult[] };
+
+export interface Usage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  blocks: Block[];
+  created_at: number;
+  model?: string;
+  usage?: Usage;
+  stop_reason?: string;
+}
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  /** JSON Schema of the input object. */
+  parameters: any;
+  parallel: boolean;
+}
+
+export type ToolOutput = string | { content: string | Block[]; is_error?: boolean };
+
+export interface Tool {
+  name: string;
+  description: string;
+  /** JSON Schema of the input object. Input that does not match never reaches `run`. */
+  parameters: any;
+  /** Whether calls may run at the same time as other parallel calls. */
+  parallel?: boolean;
+  /** What the call would touch. Without it the permission policy sees kind `other`. */
+  permission?(input: any): Access | Promise<Access>;
+  run(input: any, context: ToolContext): ToolOutput | Promise<ToolOutput>;
+}
+
+export interface ToolContext {
+  readonly callId: string;
+  readonly signal: AbortSignal;
+  /** Shows live output to clients. The model only sees the returned value. */
+  output(text: string): void;
+}
+
+export interface Access {
+  kind: "none" | "read" | "write" | "execute" | "network" | "other";
+  /** One line that tells the user what the call does. */
+  title?: string;
+  detail?: string;
+  path?: string;
+  command?: string;
+}
+
+export interface PermissionRequest {
+  tool: string;
+  input: any;
+  access: Access;
+}
+
+export interface PermissionPolicy {
+  decide(
+    request: PermissionRequest,
+    options: { signal: AbortSignal },
+  ): PermissionDecision | Promise<PermissionDecision>;
+  /** Called with the user's answer after `decide` returned `ask`. */
+  resolved?(answer: PermissionRequest & { decision: Decision }): void | Promise<void>;
+}
+
+export type PermissionDecision = { action: "allow" } | { action: "ask" | "deny"; reason?: string };
+export type Decision = "allow" | "allow_always" | "deny";
+
+export interface Context {
+  system: string;
+  messages: ModelMessage[];
+}
+
+export interface Turn {
+  readonly id: string;
+  /** Aborted when the user cancels the turn. */
+  readonly signal: AbortSignal;
+  messages(): ModelMessage[];
+  /** The context plugin's view of the conversation. */
+  context(): Promise<Context>;
+  /** Moves prompts sent during the turn into the conversation. Returns how many there were. */
+  takeQueued(): Promise<number>;
+  /** Streams a model response into the conversation. A failed attempt leaves nothing behind. */
+  generate(request: CompletionRequest): Promise<ChatMessage>;
+  /** Checks permission, runs the tool, and records the result. */
+  runTool(call: ToolCall): Promise<ToolResult>;
+}
+
+export interface CompletionRequest {
+  /** `provider/model`. Defaults to the session's model. */
+  model?: string;
+  system?: string;
+  messages: ModelMessage[];
+  tools?: ToolDefinition[];
+  max_tokens?: number;
+}
+
+export interface ProviderRequest {
+  /** The model without the provider prefix. */
+  model: string;
+  system: string;
+  messages: ModelMessage[];
+  tools: ToolDefinition[];
+  max_tokens?: number;
+}
+
+export type StreamEvent =
+  | { type: "text"; text: string }
+  | { type: "thinking"; text: string }
+  /** Closes the open thinking block with data to send back on later requests. */
+  | { type: "thinking_data"; provider_data: any }
+  | { type: "tool_call"; id: string; name: string; input: any }
+  | ({ type: "usage" } & Partial<Usage>)
+  | { type: "stop"; reason: string };
+
+export interface Provider {
+  /** The part of `provider/model` before the slash. */
+  id: string;
+  /** Errors with `retryable: true` are retried by the agent loop. */
+  stream(request: ProviderRequest, options: { signal: AbortSignal }): AsyncIterable<StreamEvent>;
+  /** Model names without the provider prefix. */
+  models?(options: { signal: AbortSignal }): Promise<string[]> | string[];
+}
+
+export interface Command {
+  name: string;
+  description?: string;
+  /** The returned text is shown to whoever ran the command. */
+  run(args: string, options: { signal: AbortSignal }): string | void | Promise<string | void>;
+}
+
+export interface Hooks {
+  "prompt.submit": { payload: { text: string }; patch: { text?: string; deny?: string } };
+  "turn.before": { payload: { turn_id: string }; patch: {} };
+  "turn.after": { payload: { turn_id: string; outcome: TurnOutcome }; patch: {} };
+  "model.before": { payload: Required<Omit<CompletionRequest, "max_tokens">>; patch: Partial<CompletionRequest> };
+  "tool.before": {
+    payload: { call_id: string; name: string; input: any };
+    patch: { input?: any; deny?: string };
+  };
+  "tool.after": {
+    payload: { call_id: string; name: string; input: any; content: Block[]; is_error: boolean };
+    patch: { content?: Block[]; is_error?: boolean };
+  };
+}
+
+export type TurnOutcome =
+  | { type: "completed" | "cancelled" | "interrupted" }
+  | { type: "failed"; error: string };
+
+export interface SessionEvent {
+  seq: number;
+  at: number;
+  type: string;
+  [key: string]: any;
+}
+
+export interface SessionSummary {
+  id: string;
+  cwd: string;
+  title: string | null;
+  model: string | null;
+  parent: string | null;
+  depth: number;
+  created_at: number;
+  updated_at: number;
+  message_count: number;
+  status: "idle" | "running" | "waiting_approval" | "stopped";
+}
+
+export interface Sessions {
+  list(): Promise<SessionSummary[]>;
+  /** A session with a `parent` stops, and is deleted, together with it. */
+  create(params?: { cwd?: string; model?: string; title?: string; parent?: string }): Promise<{ session_id: string }>;
+  stop(id: string): Promise<void>;
+  delete(id: string): Promise<void>;
+  /** Connects to another session as an ordinary client of the public API. */
+  connect(id: string): Promise<SessionConnection>;
+}
+
+export interface SessionConnection {
+  call<T = any>(method: string, params?: Json | object, options?: CallOptions): Promise<T>;
+  /** Events after a `session.subscribe` call. Ends when the session stops. */
+  events(options?: CallOptions): AsyncIterable<SessionEvent>;
+  close(): void;
+}
+
+/** Relative paths start at the session's working directory. */
+export interface FileSystem {
+  readText(path: string): Promise<string>;
+  readBase64(path: string): Promise<string>;
+  /** Creates missing parent directories. */
+  writeText(path: string, text: string): Promise<void>;
+  stat(path: string): Promise<{ type: "file" | "directory"; size: number; modified_at: number } | null>;
+  list(path: string): Promise<{ name: string; type: "file" | "directory" }[]>;
+  mkdir(path: string): Promise<void>;
+  remove(path: string): Promise<void>;
+  /** The absolute path with symlinks followed, also for a file that does not exist yet. */
+  resolve(path: string): Promise<string>;
+  /** Honors .gitignore. A pattern without a slash matches at any depth. */
+  glob(
+    pattern: string,
+    options?: { path?: string; limit?: number } & CallOptions,
+  ): Promise<{ paths: string[]; truncated: boolean }>;
+  /** Honors .gitignore and skips binary files. */
+  grep(
+    pattern: string,
+    options?: { path?: string; glob?: string; ignoreCase?: boolean; limit?: number } & CallOptions,
+  ): Promise<{ matches: { path: string; line: number; text: string }[]; truncated: boolean }>;
+}
+
+export type SpawnOptions = ({ command: string; args?: string[] } | { shell: string }) & {
+  cwd?: string;
+  env?: Record<string, string>;
+};
+
+export interface ProcessResult {
+  code: number | null;
+  signal: number | null;
+  stdout: string;
+  stderr: string;
+  /** Whether output beyond `maxOutput` characters per stream was dropped from its start. */
+  truncated: boolean;
+  timedOut: boolean;
+}
+
+export type OutputChunk = { stream: "stdout" | "stderr"; text: string; exit?: undefined };
+
+export interface Processes {
+  run(
+    options: SpawnOptions & {
+      input?: string;
+      timeoutMs?: number;
+      maxOutput?: number;
+      onOutput?(chunk: OutputChunk): void;
+    } & CallOptions,
+  ): Promise<ProcessResult>;
+  spawn(options: SpawnOptions): Promise<ChildProcess>;
+}
+
+export interface ChildProcess {
+  readonly pid: number;
+  read(options?: CallOptions): Promise<OutputChunk | { exit: { code: number | null; signal: number | null } }>;
+  write(text: string): Promise<void>;
+  closeStdin(): Promise<void>;
+  /** Asks the process group to stop, and forces it after two seconds. */
+  kill(): Promise<void>;
+  /** Kills the process group if it still runs and releases the handle. */
+  dispose(): void;
+}
+
+export interface FetchOptions extends CallOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+}
+
+export interface Response {
+  readonly status: number;
+  readonly ok: boolean;
+  /** Names are lower case. */
+  readonly headers: Record<string, string>;
+  text(): Promise<string>;
+  json(): Promise<any>;
+  chunks(): AsyncIterable<string>;
+  lines(): AsyncIterable<string>;
+  /** Server-sent events. */
+  events(): AsyncIterable<{ event: string; data: string }>;
+}
+
+declare global {
+  interface AbortSignal {
+    readonly aborted: boolean;
+    readonly reason: any;
+    addEventListener(type: "abort", listener: () => void): void;
+    removeEventListener(type: "abort", listener: () => void): void;
+    throwIfAborted(): void;
+  }
+  class AbortController {
+    readonly signal: AbortSignal;
+    abort(reason?: unknown): void;
+  }
+  const console: Record<"debug" | "info" | "log" | "warn" | "error", (...args: unknown[]) => void>;
+  function setTimeout(callback: (...args: any[]) => void, ms?: number, ...args: any[]): number;
+  function setInterval(callback: (...args: any[]) => void, ms?: number, ...args: any[]): number;
+  function clearTimeout(id: number | undefined): void;
+  function clearInterval(id: number | undefined): void;
+}

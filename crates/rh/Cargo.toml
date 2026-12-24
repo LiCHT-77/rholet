@@ -1,0 +1,28 @@
+[package]
+name = "rh"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+rholet-client.workspace = true
+rholet-plugin.workspace = true
+rholet-protocol.workspace = true
+rholet-session.workspace = true
+rholet-store.workspace = true
+rholet-tui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

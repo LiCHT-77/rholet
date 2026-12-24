@@ -1,0 +1,229 @@
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn run_prints_the_answer_and_nothing_else_on_stdout() {
+    let home = Home::new("").await;
+    let output = home.rh(&["run", "hello", "there"]).await;
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "echo: hello there\n");
+    assert_eq!(home.json(&["list", "--json"]).await[0]["status"], "stopped");
+
+    let mut command = home.command(&["run", "--json"]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"from stdin\n").unwrap();
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.last().unwrap()["type"], "turn.finished");
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64())
+    );
+}
+
+#[tokio::test]
+async fn run_continues_sessions_answers_approvals_and_reports_failure() {
+    let home = Home::new("").await;
+    let id = home.ok(&["new", "--title", "mine"]).await;
+    let call = r#"call write {"path": "x", "content": "1"}"#;
+    assert_eq!(
+        home.ok(&["run", "-s", &id, "--on-approval", "deny", call]).await,
+        "done: denied by the user"
+    );
+    assert_eq!(
+        home.ok(&["run", "-s", &id[..20], "--on-approval", "allow", call])
+            .await,
+        "done: wrote x"
+    );
+    let list = home.json(&["list", "--json"]).await;
+    assert_eq!(
+        (&list[0]["title"], &list[0]["status"]),
+        (&json!("mine"), &json!("idle"))
+    );
+
+    home.ok(&["send", &id, "/model nobody/x"]).await;
+    let output = home.rh(&["run", "-s", &id, "hi"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no plugin provides the models of nobody"));
+}
+
+#[tokio::test]
+async fn approvals_can_be_found_and_answered_from_scripts() {
+    let home = Home::new("").await;
+    let id = home
+        .ok(&["new", r#"call write {"path": "x", "content": "1"}"#])
+        .await;
+    eventually("the approval shows up", async || {
+        !home.ok(&["approvals"]).await.is_empty()
+    })
+    .await;
+    let approval: Value = serde_json::from_str(&home.ok(&["approvals", "--json"]).await).unwrap();
+    assert_eq!(
+        (&approval["session_id"], &approval["title"]),
+        (&json!(id), &json!("write x"))
+    );
+    home.ok(&["approve", &id]).await;
+    assert_eq!(home.ok(&["send", "--wait", &id, "next"]).await, "echo: next");
+    assert_eq!(home.read("x").unwrap(), "1");
+    assert!(!home.rh(&["approve", &id]).await.status.success());
+}
+
+#[tokio::test]
+async fn connect_speaks_json_rpc_on_stdio_including_batches() {
+    let home = Home::new("").await;
+    let id = home.ok(&["new"]).await;
+    let mut command = home.command(&["connect", &id]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let batch =
+        r#"[{"jsonrpc":"2.0","id":1,"method":"approval.list"},{"jsonrpc":"2.0","id":2,"method":"x"}]"#;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{batch}\n").as_bytes())
+        .unwrap();
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply[0], json!({"jsonrpc": "2.0", "id": 1, "result": []}));
+    assert_eq!(reply[1]["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn a_project_config_counts_only_once_the_directory_is_trusted() {
+    let home = Home::new("").await;
+    home.write(".rholet/config.toml", "model = \"openai/project\"\n");
+    let model = async || {
+        home.json(&["call", &home.ok(&["new"]).await, "session.get"])
+            .await["state"]
+            .clone()
+    };
+    let state = model().await;
+    assert_eq!(state["model"], "anthropic/test");
+    assert!(state["notices"][0]["text"].as_str().unwrap().contains("rh trust"));
+    home.ok(&["trust"]).await;
+    assert_eq!(model().await["model"], "openai/project");
+    assert!(home.ok(&["config", "show"]).await.contains("openai/project"));
+    home.ok(&["trust", "--remove"]).await;
+    assert_eq!(model().await["model"], "anthropic/test");
+}
+
+#[tokio::test]
+async fn a_new_plugin_works_right_after_installing_it() {
+    let home = Home::new("").await;
+    home.ok(&["plugin", "new", "greeter"]).await;
+    home.ok(&["plugin", "install", "greeter"]).await;
+    assert_eq!(
+        home.ok(&["run", r#"call greet {"name": "you"}"#]).await,
+        "done: Hello, you!"
+    );
+    home.ok(&["plugin", "disable", "greeter"]).await;
+    assert_eq!(
+        home.ok(&["run", r#"call greet {"name": "you"}"#]).await,
+        "done: there is no tool named greet"
+    );
+    let plugins = home.json(&["plugin", "list", "--json"]).await;
+    let greeter = plugins
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "greeter")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&greeter["source"], &greeter["enabled"]),
+        (&json!("installed"), &json!(false))
+    );
+    home.ok(&["plugin", "remove", "greeter"]).await;
+    assert!(exists(home.project().join("greeter/index.ts")));
+}
+
+#[tokio::test]
+async fn a_websocket_remote_needs_the_token_and_then_works_like_a_local_one() {
+    use std::io::{BufRead, BufReader};
+    let home = Home::new("").await;
+    let mut server = home.command(&["serve", "--listen", "127.0.0.1:0"]);
+    let mut server = Server(server.stdout(Stdio::piped()).spawn().unwrap());
+    let mut url = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    let url = url.trim();
+    let token = home.ok(&["serve", "--print-token"]).await;
+
+    let refused = home.rh(&["--remote", url, "--token", "wrong", "list"]).await;
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("401"));
+    let remote = ["--remote", url, "--token", &token];
+    let rh = |args: &[&str]| {
+        [&remote[..], args]
+            .concat()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let ok = async |args: &[&str]| {
+        let args = rh(args);
+        home.ok(&args.iter().map(String::as_str).collect::<Vec<_>>())
+            .await
+    };
+    let project = home.project();
+    let id = ok(&["new", "-C", project.to_str().unwrap()]).await;
+    assert_eq!(ok(&["run", "-s", &id, "over ws"]).await, "echo: over ws");
+    drop(server);
+    assert_eq!(
+        home.ok(&["send", "--wait", &id, "without it"]).await,
+        "echo: without it"
+    );
+    assert_eq!(
+        fs::metadata(home.paths().token_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn an_ssh_remote_runs_rh_on_the_other_side() {
+    let home = Home::new("").await;
+    let bin = home.path("bin");
+    fs::create_dir(&bin).unwrap();
+    let ssh = "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\n\
+               [ \"$1\" = me@there ] || { echo \"Could not resolve hostname $1\" >&2; exit 255; }\nshift\nexec \"$@\"\n";
+    fs::write(bin.join("ssh"), ssh).unwrap();
+    fs::set_permissions(bin.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = async |host: &str| {
+        let mut command = home.command(&["--remote", host, "--remote-rh", RH, "run", "over ssh"]);
+        command.env("PATH", &path);
+        home.output(command).await
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&run("ssh://me@there").await.stdout),
+        "echo: over ssh\n"
+    );
+    let failed = run("ssh://me@nowhere").await;
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Could not resolve hostname"));
+}

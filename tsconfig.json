@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "es2024",
+    "lib": ["es2024"],
+    "module": "preserve",
+    "moduleDetection": "force",
+    "strict": true,
+    "noEmit": true,
+    "types": [],
+    "skipLibCheck": false,
+    "paths": { "@rholet/sdk": ["./sdk/index.d.ts"] }
+  },
+  "include": ["plugins/**/*.ts", "sdk/index.d.ts"]
+}

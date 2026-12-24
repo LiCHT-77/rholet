@@ -1,0 +1,18 @@
+[package]
+name = "rholet-bench"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rholet-client.workspace = true
+rholet-protocol.workspace = true
+rholet-store.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

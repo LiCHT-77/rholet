@@ -1,0 +1,320 @@
+use crate::{RpcClient, Wire, rpc::answer};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::future::join_all;
+use rholet_protocol::{
+    ErrorObject, Event, EventEnvelope, Message, RpcResult, SessionId, SessionMeta, SessionStatus,
+    SessionSummary,
+    method::{CreateParams, DiscoverResult, Empty, SessionParams, SessionRef, broker as methods, session},
+    now_ms,
+    rpc::parse_params,
+};
+use rholet_store::{Index, Journal, LiveSession, Paths, lock, paths::create_private_dir};
+use rustix::process::{Pid, Signal, kill_process};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{fs, io::ErrorKind, path::PathBuf, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::UnixStream,
+    process::Command,
+    time::{Instant, sleep, timeout},
+};
+
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const SUMMARY_TIMEOUT: Duration = Duration::from_millis(500);
+const POLL: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartReport {
+    Ready,
+    Failed(String),
+}
+
+#[derive(Clone)]
+pub struct LocalBroker {
+    paths: Paths,
+    exe: PathBuf,
+}
+
+impl LocalBroker {
+    pub fn new(paths: Paths, exe: PathBuf) -> Self {
+        Self { paths, exe }
+    }
+
+    async fn index<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Index) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || f(&Index::open(&paths)?)).await?
+    }
+
+    async fn resolve(&self, params: SessionParams) -> Result<SessionId> {
+        self.index(move |index| index.resolve(&params.session_id)).await
+    }
+
+    fn probe(&self, id: &SessionId) -> Option<LiveSession> {
+        lock::probe(&self.paths.lock_file(id))
+    }
+
+    async fn indexed(&self) -> Result<Vec<SessionSummary>> {
+        let mut sessions = self.index(Index::list).await?;
+        for session in &mut sessions {
+            if self.probe(&session.meta.id).is_none() {
+                session.status = SessionStatus::Stopped;
+            }
+        }
+        Ok(sessions)
+    }
+
+    pub async fn list(&self) -> Result<Vec<SessionSummary>> {
+        let current = self.indexed().await?.into_iter().map(async |indexed| {
+            if indexed.status == SessionStatus::Stopped {
+                return indexed;
+            }
+            timeout(SUMMARY_TIMEOUT, self.summary(&indexed.meta.id))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(indexed)
+        });
+        let mut sessions = join_all(current).await;
+        sessions.sort_by(|a, b| (b.updated_at, &b.meta.id.0).cmp(&(a.updated_at, &a.meta.id.0)));
+        Ok(sessions)
+    }
+
+    async fn summary(&self, id: &SessionId) -> Option<SessionSummary> {
+        let stream = UnixStream::connect(self.probe(id)?.socket).await.ok()?;
+        let (client, _notifications) = RpcClient::new(Wire::from_unix(stream));
+        client.call(session::SUMMARY, Empty {}).await.ok()
+    }
+
+    pub async fn create(&self, params: CreateParams) -> Result<SessionId> {
+        let cwd = match params.cwd {
+            Some(cwd) => PathBuf::from(cwd),
+            None => std::env::current_dir()?,
+        };
+        let cwd = fs::canonicalize(&cwd).with_context(|| format!("cannot open {}", cwd.display()))?;
+        ensure!(cwd.is_dir(), "{} is not a directory", cwd.display());
+        let depth = match params.parent.clone() {
+            None => 0,
+            Some(parent) => {
+                let found = self.index(move |index| index.get(&parent)).await?;
+                found.context("the parent session does not exist")?.meta.depth + 1
+            }
+        };
+        let meta = SessionMeta {
+            id: SessionId::generate(),
+            cwd: cwd
+                .to_str()
+                .context("the working directory is not valid UTF-8")?
+                .into(),
+            created_at: now_ms(),
+            title: params.title,
+            model: params.model,
+            parent: params.parent,
+            depth,
+        };
+        let id = meta.id.clone();
+        create_private_dir(&self.paths.session_dir(&id))?;
+        let created = EventEnvelope {
+            seq: 1,
+            at: meta.created_at,
+            event: Event::SessionCreated { meta: meta.clone() },
+        };
+        Journal::open(&self.paths.journal_file(&id))?.0.append(&created)?;
+        let summary = SessionSummary {
+            status: SessionStatus::Idle,
+            updated_at: meta.created_at,
+            message_count: 0,
+            meta,
+        };
+        self.index(move |index| index.upsert(&summary)).await?;
+        self.start(&id).await?;
+        Ok(id)
+    }
+
+    pub async fn start(&self, id: &SessionId) -> Result<PathBuf> {
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            if let Some(live) = self.probe(id) {
+                return Ok(live.socket);
+            }
+            match self.spawn(id).await? {
+                StartReport::Ready => {}
+                // Losing the race for the lock means someone else is starting the session.
+                StartReport::Failed(reason) => {
+                    ensure!(self.probe(id).is_some(), "cannot start the session: {reason}")
+                }
+            }
+            ensure!(Instant::now() < deadline, "the session did not start in time");
+        }
+    }
+
+    async fn spawn(&self, id: &SessionId) -> Result<StartReport> {
+        let log = self.paths.log_file(id);
+        create_private_dir(log.parent().expect("a log file has a directory"))?;
+        let log = fs::OpenOptions::new().create(true).append(true).open(&log)?;
+        let mut child = Command::new(&self.exe)
+            .args(["session-host", id.as_str()])
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(log)
+            .spawn()
+            .with_context(|| format!("cannot run {}", self.exe.display()))?;
+        let mut line = String::new();
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
+        timeout(START_TIMEOUT, stdout.read_line(&mut line))
+            .await
+            .context("the session process did not report in time")??;
+        serde_json::from_str(&line).with_context(|| {
+            format!(
+                "the session process died; see {}",
+                self.paths.log_file(id).display()
+            )
+        })
+    }
+
+    pub async fn connect(&self, id: &SessionId) -> Result<Wire> {
+        for _ in 0..3 {
+            match UnixStream::connect(self.start(id).await?).await {
+                Ok(stream) => return Ok(Wire::from_unix(stream)),
+                Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                    sleep(POLL * 10).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("the session keeps refusing connections")
+    }
+
+    pub async fn stop(&self, id: &SessionId) -> Result<()> {
+        let Some(live) = self.probe(id) else { return Ok(()) };
+        if let Ok(stream) = UnixStream::connect(&live.socket).await {
+            let (client, _notifications) = RpcClient::new(Wire::from_unix(stream));
+            let _ = client.call::<Value>(session::SHUTDOWN, Empty {}).await;
+        }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while self.probe(id).is_some() {
+            if Instant::now() > deadline {
+                let pid = Pid::from_raw(live.pid as i32).context("invalid pid")?;
+                kill_process(pid, Signal::KILL)?;
+                return Ok(());
+            }
+            sleep(POLL).await;
+        }
+        Ok(())
+    }
+
+    async fn children(&self, id: &SessionId) -> Result<Vec<SessionSummary>> {
+        let mut sessions = self.indexed().await?;
+        sessions.retain(|s| s.meta.parent.as_ref() == Some(id));
+        Ok(sessions)
+    }
+
+    pub async fn stop_children(&self, id: &SessionId) -> Result<()> {
+        for child in self
+            .children(id)
+            .await?
+            .iter()
+            .filter(|s| s.status != SessionStatus::Stopped)
+        {
+            self.stop(&child.meta.id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete(&self, id: &SessionId) -> Result<()> {
+        self.stop(id).await?;
+        for child in self.children(id).await? {
+            Box::pin(self.delete(&child.meta.id)).await?;
+        }
+        fs::remove_dir_all(self.paths.session_dir(id))?;
+        let _ = fs::remove_file(self.paths.log_file(id));
+        let id = id.clone();
+        self.index(move |index| index.delete(&id)).await
+    }
+
+    async fn handle(&self, method: String, params: Value) -> RpcResult {
+        fn done(value: impl Serialize) -> RpcResult {
+            serde_json::to_value(value).map_err(ErrorObject::internal)
+        }
+        let failed = |e: anyhow::Error| ErrorObject::internal(format!("{e:#}"));
+        let target = async |params| {
+            let params = parse_params(params)?;
+            self.resolve(params)
+                .await
+                .map_err(|e| ErrorObject::not_found(e.to_string()))
+        };
+        match method.as_str() {
+            methods::DISCOVER => done(DiscoverResult::new(methods::ALL)),
+            methods::LIST => done(self.list().await.map_err(failed)?),
+            methods::CREATE => {
+                let session_id = self.create(parse_params(params)?).await.map_err(failed)?;
+                done(SessionRef { session_id })
+            }
+            methods::START => {
+                let session_id = target(params).await?;
+                self.start(&session_id).await.map_err(failed)?;
+                done(SessionRef { session_id })
+            }
+            methods::STOP => done(self.stop(&target(params).await?).await.map_err(failed)?),
+            methods::DELETE => done(self.delete(&target(params).await?).await.map_err(failed)?),
+            methods::ATTACH => Err(ErrorObject::new(
+                ErrorObject::INVALID_REQUEST,
+                "sessions.attach takes over the connection and cannot be part of a batch or a notification",
+            )),
+            _ => Err(ErrorObject::method_not_found(&method)),
+        }
+    }
+
+    pub async fn serve(&self, mut wire: Wire) {
+        while let Some(line) = wire.rx.recv().await {
+            if let Ok(Message::Request { id, method, params }) = Message::parse(&line)
+                && method == methods::ATTACH
+            {
+                let opened = async {
+                    let params = parse_params(params)?;
+                    let session = self
+                        .resolve(params)
+                        .await
+                        .map_err(|e| ErrorObject::not_found(e.to_string()))?;
+                    let wire = self
+                        .connect(&session)
+                        .await
+                        .map_err(|e| ErrorObject::internal(format!("{e:#}")))?;
+                    Ok::<_, ErrorObject>((session, wire))
+                }
+                .await;
+                let (result, session) = match opened {
+                    Ok((session_id, wire)) => (
+                        serde_json::to_value(SessionRef { session_id }).map_err(ErrorObject::internal),
+                        Some(wire),
+                    ),
+                    Err(e) => (Err(e), None),
+                };
+                if wire
+                    .tx
+                    .send(Message::Response { id, result }.to_line())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if let Some(session) = session {
+                    return wire.bridge(session).await;
+                }
+                continue;
+            }
+            let reply = answer(&line, |method, params| self.handle(method, params)).await;
+            if let Some(reply) = reply
+                && wire.tx.send(reply).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+}

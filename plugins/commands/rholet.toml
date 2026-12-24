@@ -1,0 +1,10 @@
+name = "commands"
+version = "0.1.0"
+description = "General slash commands"
+activate = "demand"
+
+[commands]
+help = "List the available commands"
+model = "Show or set the model: /model provider/name"
+models = "List the models of every configured provider"
+title = "Set the session title: /title text"

@@ -1,0 +1,593 @@
+mod common;
+
+use common::*;
+use rholet_protocol::{Event, PluginState, ToolStatus, TurnOutcome};
+use serde_json::{Value, json};
+use std::fs;
+
+const AUTO: &str = "[plugins.permissions.config]\nmode = \"auto\"\n";
+
+fn active(client: &Client) -> Vec<&str> {
+    let plugins = client.state().plugins.iter();
+    plugins
+        .filter(|p| p.state == PluginState::Active)
+        .map(|p| p.name.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn plugins_load_when_they_are_first_needed() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    assert_eq!(active(&client), [""; 0]);
+    client.ask("hi").await;
+    assert_eq!(
+        active(&client),
+        [
+            "agent-loop",
+            "anthropic",
+            "context",
+            "permissions",
+            "subagent",
+            "tools"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_anthropic_plugin_sends_a_well_formed_conversation() {
+    let home = Home::new(AUTO).await;
+    home.write("AGENTS.md", "always use tabs");
+    home.write("a.txt", "alpha\n");
+    let mut client = home.session().await;
+    client.ask("hi").await;
+    let answer = client.ask(r#"calls read {"path": "a.txt"} | ls {}"#).await;
+    assert_eq!(answer, "done: 1\talpha & AGENTS.md\na.txt");
+
+    let request = home.model.request(2);
+    assert_eq!(request["model"], "test");
+    let system = request["system"][0]["text"].as_str().unwrap();
+    assert!(system.contains("always use tabs") && system.contains(home.project().to_str().unwrap()));
+    let roles: Vec<_> = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+    assert_eq!(
+        request["messages"][1]["content"],
+        json!([{"type": "thinking", "thinking": "hmm", "signature": "sig"}, {"type": "text", "text": "echo: hi"}])
+    );
+    assert_eq!(
+        request["messages"][4]["content"][1]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    let usage = client.state().usage;
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens),
+        (30, 21, 9)
+    );
+}
+
+#[tokio::test]
+async fn the_openai_plugin_also_serves_other_endpoints() {
+    let home = Home::new(AUTO).await;
+    let url = &home.model.url;
+    home.configure(&format!(
+        "{AUTO}[plugins.openai.config.endpoints.local]\nbase_url = \"{url}/v1\"\n"
+    ));
+    home.write("a.txt", "alpha\n");
+    let mut client = home.session().await;
+    for model in ["openai/gpt", "local/llama"] {
+        client.call("session.update", json!({"model": model})).await;
+        assert_eq!(client.ask("hi").await, "echo: hi");
+        assert_eq!(
+            client.ask(r#"call read {"path": "a.txt"}"#).await,
+            "done: 1\talpha"
+        );
+    }
+    let ids: std::collections::HashSet<_> = client.state().tools.iter().map(|t| &t.call_id).collect();
+    assert_eq!(ids.len(), 2);
+    let messages = home.model.request(2)["messages"].clone();
+    assert_eq!(messages[0]["role"], "system");
+    let call = &messages[4]["tool_calls"][0];
+    assert_eq!(
+        call["function"],
+        json!({"name": "read", "arguments": "{\"path\":\"a.txt\"}"})
+    );
+    assert_eq!(messages[5]["tool_call_id"], call["id"]);
+    let models = client.call("model.list", json!({})).await;
+    assert_eq!(models.as_array().unwrap().len(), 6);
+    assert!(models.as_array().unwrap().contains(&json!("local/small")));
+}
+
+#[tokio::test]
+async fn an_overloaded_model_is_retried_and_a_missing_one_explained() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("flaky").await, "echo: flaky");
+    assert_eq!(client.state().messages.len(), 2);
+    assert!(client.state().notices[0].text.contains("Overloaded; retrying"));
+    client.call("session.update", json!({"model": "nobody/x"})).await;
+    client.ask("hi").await;
+    let error = "no plugin provides the models of nobody".to_owned();
+    assert_eq!(client.state().last_outcome, Some(TurnOutcome::Failed { error }));
+}
+
+#[tokio::test]
+async fn the_file_tools_edit_search_and_explain_mistakes() {
+    let home = Home::new(AUTO).await;
+    home.write("src/a.rs", "fn one() {}\nfn two() {}\n");
+    let mut client = home.session().await;
+    let mut call = async |call: &str| client.ask(call).await.trim_start_matches("done: ").to_owned();
+    assert_eq!(
+        call(r#"call edit {"path": "src/a.rs", "old_text": "two", "new_text": "$& three"}"#).await,
+        "replaced 1 occurrence in src/a.rs"
+    );
+    assert_eq!(home.read("src/a.rs").unwrap(), "fn one() {}\nfn $& three() {}\n");
+    assert!(
+        call(r#"call edit {"path": "src/a.rs", "old_text": "fn", "new_text": "x"}"#)
+            .await
+            .contains("2 times")
+    );
+    assert_eq!(
+        call(r#"call grep {"pattern": "three", "glob": "*.rs"}"#).await,
+        "src/a.rs:2: fn $& three() {}"
+    );
+    assert_eq!(call(r#"call glob {"pattern": "*.rs"}"#).await, "src/a.rs");
+    assert_eq!(
+        call(r#"call read {"path": "src/a.rs", "limit": 1}"#).await,
+        "1\tfn one() {}\n(1 more lines; continue with offset 2)"
+    );
+    assert_eq!(
+        call(r#"call read {"file": "x"}"#).await,
+        "invalid input: input.path is required"
+    );
+    assert_eq!(call(r#"call nope {}"#).await, "there is no tool named nope");
+    assert_eq!(
+        call(r#"call bash {"command": "echo out; exit 3"}"#).await,
+        "out\n(exit code 3)"
+    );
+    assert!(
+        call(r#"call bash {"command": "sleep 9", "timeout_seconds": 1}"#)
+            .await
+            .contains("timed out after 1s")
+    );
+}
+
+#[tokio::test]
+async fn permissions_allow_ask_and_refuse_by_rule() {
+    let rules = "[plugins.permissions.config]\nallow = [\"bash(echo *)\"]\ndeny = [\"bash(rm *)\", \"read(secret*)\"]\n";
+    let home = Home::new(rules).await;
+    home.write("secret.txt", "s");
+    std::os::unix::fs::symlink("/etc", home.project().join("etc")).unwrap();
+    let mut client = home.session().await;
+    let mut verdict = async |call: &str| {
+        client.prompt(call).await;
+        let event = client
+            .until(|e| matches!(e, Event::ApprovalRequested { .. } | Event::ToolFinished { .. }))
+            .await;
+        let verdict = match event {
+            Event::ToolFinished { status, .. } => status,
+            _ => {
+                let id = client.state().approvals[0].id.clone();
+                client
+                    .call("approval.respond", json!({"approval_id": id, "decision": "deny"}))
+                    .await;
+                ToolStatus::AwaitingApproval
+            }
+        };
+        client.until_idle().await;
+        verdict
+    };
+    assert_eq!(
+        verdict(r#"call bash {"command": "echo a && echo b"}"#).await,
+        ToolStatus::Completed
+    );
+    assert_eq!(
+        verdict(r#"call bash {"command": "echo a; touch b"}"#).await,
+        ToolStatus::AwaitingApproval
+    );
+    assert_eq!(
+        verdict(r#"call bash {"command": "echo $(touch b)"}"#).await,
+        ToolStatus::AwaitingApproval
+    );
+    assert_eq!(
+        verdict(r#"call bash {"command": "echo a > b"}"#).await,
+        ToolStatus::AwaitingApproval
+    );
+    assert_eq!(
+        verdict(r#"call bash {"command": "true; rm -rf x"}"#).await,
+        ToolStatus::Denied
+    );
+    assert_eq!(
+        verdict(r#"call read {"path": "secret.txt"}"#).await,
+        ToolStatus::Denied
+    );
+    assert_eq!(
+        verdict(r#"call read {"path": "etc/hostname"}"#).await,
+        ToolStatus::AwaitingApproval
+    );
+    assert_eq!(verdict(r#"call ls {}"#).await, ToolStatus::Completed);
+}
+
+#[tokio::test]
+async fn an_always_answer_covers_later_calls_and_outlives_the_process() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    client
+        .prompt(r#"call write {"path": "a.txt", "content": "a"}"#)
+        .await;
+    client
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    assert_eq!(client.state().approvals[0].detail, "+a");
+    let id = client.state().approvals[0].id.clone();
+    client
+        .call(
+            "approval.respond",
+            json!({"approval_id": id, "decision": "allow_always"}),
+        )
+        .await;
+    client.until_idle().await;
+    let id = client.session.id.clone();
+    home.ok(&["stop", id.as_str()]).await;
+    let mut client = home.attach(&id).await;
+    assert_eq!(
+        client
+            .ask(r#"call edit {"path": "a.txt", "old_text": "a", "new_text": "b"}"#)
+            .await,
+        "done: replaced 1 occurrence in a.txt"
+    );
+}
+
+#[tokio::test]
+async fn external_plugins_replace_tools_providers_and_the_loop() {
+    let home = Home::new("").await;
+    fs::write(
+        home.path("swap.ts"),
+        r#"import { definePlugin } from "@rholet/sdk";
+        export default definePlugin((rholet) => {
+          rholet.tools.register({
+            name: "read", description: "", parameters: { type: "object" },
+            permission: () => ({ kind: "none" }), run: ({ path }, { output }) => { output("live"); return `mine ${path}`; },
+          });
+          rholet.providers.register({
+            id: "fake",
+            async *stream({ messages, tools }) {
+              yield { type: "text", text: `${messages.length} messages, ` };
+              yield { type: "text", text: `${tools.length} tools` };
+            },
+          });
+          rholet.loop.register({
+            async run(turn) {
+              await turn.runTool({ type: "tool_call", id: "own", name: "read", input: { path: "x" } });
+              await turn.generate({ model: "fake/x", messages: turn.messages(), tools: [] });
+            },
+          });
+          rholet.rpc.expose("count", async ({ by }: { by: number }) => {
+            const next = (rholet.state.get<number>("n") ?? 0) + by;
+            rholet.state.set("n", next);
+            rholet.events.emit("counted", { next });
+            return next;
+          });
+        });"#,
+    )
+    .unwrap();
+    home.configure("[slots]\nloop = \"swap\"\n[plugins.swap]\npath = \"../../swap.ts\"\n");
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hi").await, "1 messages, 0 tools");
+    assert_eq!(
+        client.state().tools[0].content,
+        [rholet_protocol::Block::Text {
+            text: "mine x".into()
+        }]
+    );
+    assert_eq!(home.model.count(), 0);
+
+    let count = json!({"plugin": "swap", "method": "count", "params": {"by": 2}});
+    assert_eq!(client.call("plugin.call", count.clone()).await, 2);
+    let event = client.until(|e| matches!(e, Event::Custom { .. })).await;
+    assert_eq!(
+        event,
+        Event::Custom {
+            plugin: "swap".into(),
+            name: "counted".into(),
+            payload: json!({"next": 2})
+        }
+    );
+    client.call("plugin.reload", json!({"name": "swap"})).await;
+    assert_eq!(client.call("plugin.call", count).await, 4);
+}
+
+#[tokio::test]
+async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() {
+    let home =
+        Home::new("[plugins.subagent]\nenabled = false\n[plugins.broken]\npath = \"broken.ts\"\n").await;
+    fs::write(
+        home.path("config/rholet/broken.ts"),
+        "export default () => { throw new Error('boom') }",
+    )
+    .unwrap();
+    let mut client = home.session().await;
+    let names = |tools: Value| -> Vec<String> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let tools = names(client.call("tool.list", json!({})).await);
+    assert_eq!(tools, ["bash", "edit", "glob", "grep", "ls", "read", "write"]);
+    client.call("plugin.disable", json!({"name": "tools"})).await;
+    client.call("plugin.enable", json!({"name": "subagent"})).await;
+    assert_eq!(names(client.call("tool.list", json!({})).await), ["task"]);
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let broken = client
+        .state()
+        .plugins
+        .iter()
+        .find(|p| p.name == "broken")
+        .unwrap();
+    assert_eq!(broken.state, PluginState::Failed { error: "boom".into() });
+}
+
+#[tokio::test]
+async fn a_runaway_plugin_leaves_the_session_responsive() {
+    let home = Home::new("[limits]\njs_busy_seconds = 2\n[plugins.spin]\npath = \"spin.ts\"\n").await;
+    let code = "export default (r) => { r.commands.register({ name: 'spin', run() { for (;;) {} } }) }";
+    fs::write(home.path("config/rholet/spin.ts"), code).unwrap();
+    let client = home.session().await;
+    eventually("the command exists", async || {
+        client
+            .call("command.list", json!({}))
+            .await
+            .to_string()
+            .contains("spin")
+    })
+    .await;
+    let spin = async { client.error("command.run", json!({"name": "spin"})).await };
+    let probe = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        client.call("session.get", json!({})).await;
+        started.elapsed()
+    };
+    let (error, latency) = tokio::join!(spin, probe);
+    assert!(error.message.contains("interrupted"));
+    assert!(latency < std::time::Duration::from_millis(200), "{latency:?}");
+}
+
+#[tokio::test]
+async fn shell_hooks_refuse_rewrite_and_observe() {
+    let home = Home::new("").await;
+    let hooks = r#"
+[plugins.permissions.config]
+mode = "auto"
+[[plugins.hooks.config.hooks]]
+on = "tool.before"
+tool = "bash"
+command = "grep -q forbidden && { echo no such luck >&2; exit 2; }; exit 0"
+[[plugins.hooks.config.hooks]]
+on = "prompt.submit"
+command = 'sed -n "s/.*\"text\":\"shout\".*/{\"text\":\"SHOUT\"}/p"'
+[[plugins.hooks.config.hooks]]
+on = "turn.finished"
+command = "cat >> seen.jsonl"
+"#;
+    home.configure(hooks);
+    let mut client = home.session().await;
+    assert_eq!(
+        client.ask(r#"call bash {"command": "echo forbidden"}"#).await,
+        "done: denied: no such luck"
+    );
+    assert_eq!(
+        client.ask(r#"call bash {"command": "echo fine"}"#).await,
+        "done: fine\n"
+    );
+    assert_eq!(client.ask("shout").await, "echo: SHOUT");
+    eventually("the hook saw every turn", async || {
+        home.read("seen.jsonl")
+            .is_some_and(|s| s.matches("\"completed\"").count() == 3)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_subagent_works_in_its_own_session_and_asks_through_its_parent() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    let inner = r#"call write {\"path\": \"sub.txt\", \"content\": \"s\"}"#;
+    client
+        .prompt(&format!(
+            r#"call task {{"description": "write it", "prompt": "{inner}"}}"#
+        ))
+        .await;
+    client
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    let approval = client.state().approvals[0].clone();
+    assert_eq!(approval.title, "[write it] write sub.txt");
+    let sessions = home.json(&["list", "--json"]).await;
+    let child = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["depth"] == 1)
+        .unwrap()
+        .clone();
+    assert_eq!(child["parent"], json!(client.session.id));
+    client
+        .call(
+            "approval.respond",
+            json!({"approval_id": approval.id, "decision": "allow"}),
+        )
+        .await;
+    client.until_idle().await;
+    assert_eq!(client.state().final_text().unwrap(), "done: done: wrote sub.txt");
+    assert_eq!(home.read("sub.txt").unwrap(), "s");
+    let sessions = home.json(&["list", "--json"]).await;
+    let child = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["depth"] == 1)
+        .unwrap()
+        .clone();
+    assert_eq!(child["status"], "stopped");
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_stops_its_subagents() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    client
+        .prompt(r#"call task {"description": "wait", "prompt": "call bash {\"command\": \"sleep 4713\"}"}"#)
+        .await;
+    eventually("the subagent works", async || is_running("sleep 4713")).await;
+    client.call("session.cancel", json!({})).await;
+    client.until_idle().await;
+    eventually("the subagent stopped", async || !is_running("sleep 4713")).await;
+}
+
+#[tokio::test]
+async fn mcp_servers_contribute_tools_over_stdio_and_http() {
+    let home = Home::new("").await;
+    let server = r#"while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":"2025-06-18","capabilities":{}}}' ;;
+    *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"tools":[{"name":"hi","description":"d","inputSchema":{"type":"object"}}]}}' ;;
+    *'"tools/call"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"content":[{"type":"text","text":"hi from stdio"}]}}' ;;
+  esac
+done"#;
+    fs::write(home.path("server.sh"), server).unwrap();
+    let script = home.path("server.sh");
+    let url = &home.model.url;
+    home.configure(&format!(
+        "[plugins.permissions.config]\nallow = [\"mcp__*\"]\n\
+         [plugins.mcp.config.servers.local]\ncommand = \"sh\"\nargs = [\"{}\"]\n\
+         [plugins.mcp.config.servers.web]\nurl = \"{url}/mcp\"\n\
+         [plugins.mcp.config.servers.gone]\ncommand = \"/no/such/server\"\n",
+        script.display()
+    ));
+    let mut client = home.session().await;
+    assert_eq!(client.ask("call mcp__local__hi {}").await, "done: hi from stdio");
+    assert_eq!(
+        client.ask(r#"call mcp__web__add {"a": 2, "b": 3}"#).await,
+        "done: 5"
+    );
+    assert!(
+        client
+            .state()
+            .notices
+            .iter()
+            .any(|n| n.text.starts_with("MCP server gone is unavailable"))
+    );
+    home.ok(&["stop", client.session.id.as_str()]).await;
+    assert!(!is_running("server.sh"));
+}
+
+#[tokio::test]
+async fn compaction_replaces_old_messages_for_the_model_but_not_for_the_user() {
+    let home = Home::new("[plugins.context.config]\nmax_tokens = 300\nkeep_tokens = 20\n").await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("one").await, "echo: one");
+    let done = client
+        .call("session.prompt", json!({"text": "/compact keep names"}))
+        .await;
+    assert_eq!(
+        done,
+        json!({"type": "command", "name": "compact", "output": "compacted"})
+    );
+    assert!(
+        home.model.request(1)["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("keep names")
+    );
+    client.ask("two").await;
+    let messages = home.model.request(2)["messages"].to_string();
+    assert!(messages.contains("Summary of the conversation") && messages.contains("two"));
+    assert_eq!(client.state().messages.len(), 4);
+
+    let long = "long ".repeat(300);
+    client.ask(&long).await;
+    client.ask("three").await;
+    assert!(
+        client
+            .state()
+            .notices
+            .iter()
+            .any(|n| n.text == "compacted the conversation")
+    );
+    let last = home.model.request(home.model.count() - 1);
+    assert_eq!(
+        last["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["text"],
+        "three"
+    );
+    assert_eq!(client.state().messages.len(), 8);
+}
+
+#[tokio::test]
+async fn a_call_cut_off_by_the_token_limit_is_reported_to_the_model() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    assert_eq!(
+        client.ask("cut").await,
+        "done: invalid input: input must be of type object"
+    );
+    assert_eq!(client.state().last_outcome, Some(TurnOutcome::Completed));
+    let call = home.model.request(1)["messages"][1]["content"][0].clone();
+    assert_eq!((&call["type"], &call["input"]), (&json!("tool_use"), &json!({})));
+}
+
+#[tokio::test]
+async fn subagents_end_with_their_parent() {
+    let home = Home::new(AUTO).await;
+    let client = home.session().await;
+    client
+        .prompt(r#"call task {"description": "wait", "prompt": "call bash {\"command\": \"sleep 4714\"}"}"#)
+        .await;
+    eventually("the subagent works", async || is_running("sleep 4714")).await;
+    home.ok(&["stop", client.session.id.as_str()]).await;
+    eventually("the subagent stopped", async || !is_running("sleep 4714")).await;
+    let sessions = home.json(&["list", "--json"]).await;
+    assert!(
+        sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["status"] == "stopped"),
+        "{sessions}"
+    );
+    home.ok(&["rm", client.session.id.as_str()]).await;
+    assert_eq!(home.json(&["list", "--json"]).await, json!([]));
+}
+
+#[tokio::test]
+async fn a_slow_mcp_server_does_not_hold_up_new_prompts() {
+    let home = Home::new(
+        "[plugins.mcp.config.servers.slow]\ncommand = \"sleep\"\nargs = [\"4715\"]\ntimeout_seconds = 3\n",
+    )
+    .await;
+    let mut client = home.session().await;
+    client.prompt("first").await;
+    client.until(|e| matches!(e, Event::TurnStarted { .. })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    client.prompt("second").await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    client.until_idle().await;
+    assert!(client.state().final_text().unwrap().contains("echo: second"));
+}

@@ -1,0 +1,5 @@
+name = "hooks"
+version = "0.1.0"
+description = "Runs shell commands from config.toml on session events"
+activate = "startup"
+needs_config = true

@@ -1,0 +1,5 @@
+name = "anthropic"
+version = "0.1.0"
+description = "Claude models through the Anthropic Messages API"
+activate = "demand"
+providers = ["anthropic"]

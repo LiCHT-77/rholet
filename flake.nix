@@ -1,0 +1,139 @@
+{
+  description = "Rholet: local-first coding agent, one process per session";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      inherit (nixpkgs) lib;
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+      forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      rustSource = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./rustfmt.toml
+          ./crates
+          ./plugins
+          ./sdk
+        ];
+      };
+
+      # What the tests run next to rh.
+      testTools =
+        pkgs: with pkgs; [
+          git
+          procps
+          tmux
+        ];
+
+      rholet =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "rholet";
+          version = (lib.importTOML ./Cargo.toml).workspace.package.version;
+          src = rustSource;
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [
+            pkgs.buildPackages.cmake
+            pkgs.buildPackages.installShellFiles
+          ];
+          # System libraries would no longer be part of the binary.
+          dontCargoUseSystemLibs = true;
+          cargoBuildFlags = [ "--package=rh" ];
+          doCheck = false;
+          postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+            export HOME=$TMPDIR
+            for shell in bash fish zsh; do
+              installShellCompletion --cmd rh --$shell <($out/bin/rh completions $shell)
+            done
+          '';
+          meta = {
+            description = "Local-first coding agent, one process per session";
+            mainProgram = "rh";
+          };
+        };
+    in
+    {
+      packages = forAllSystems (
+        pkgs:
+        {
+          default = rholet pkgs;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          static = rholet pkgs.pkgsStatic;
+        }
+      );
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          cargoCheck =
+            name: command:
+            (rholet pkgs).overrideAttrs (old: {
+              pname = "rholet-${name}";
+              nativeBuildInputs =
+                old.nativeBuildInputs
+                ++ testTools pkgs
+                ++ [
+                  pkgs.clippy
+                  pkgs.rustfmt
+                ];
+              buildPhase = ''
+                export HOME=$TMPDIR
+                ${command}
+              '';
+              installPhase = "touch $out";
+              postInstall = "";
+              dontFixup = true;
+            });
+        in
+        {
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          clippy = cargoCheck "clippy" "cargo clippy --workspace --all-targets --offline -- -D warnings";
+          fmt = cargoCheck "fmt" "cargo fmt --all --check";
+          test = cargoCheck "test" "cargo test --workspace --offline";
+          types = pkgs.runCommand "rholet-types" { nativeBuildInputs = [ pkgs.typescript ]; } ''
+            tsc -p ${
+              lib.fileset.toSource {
+                root = ./.;
+                fileset = lib.fileset.unions [
+                  ./plugins
+                  ./sdk
+                  ./tsconfig.json
+                ];
+              }
+            }
+            touch $out
+          '';
+        }
+      );
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages =
+            testTools pkgs
+            ++ (with pkgs; [
+              cargo
+              clippy
+              cmake
+              jq
+              rust-analyzer
+              rustc
+              rustfmt
+              typescript
+            ]);
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+        };
+      });
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+    };
+}

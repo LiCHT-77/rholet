@@ -1,0 +1,276 @@
+use crate::{hub::Hub, registry::Registry};
+use anyhow::Result;
+use rholet_client::{LocalBroker, Notification, RpcClient};
+use rholet_plugin::{PluginHost, PluginSpec};
+use rholet_protocol::{
+    Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, Notice, NoticeId, NoticeLevel,
+    PromptId, QueuedPrompt, RpcResult, TurnId,
+    method::{ApprovalParams, CommandInfo, PromptParams, PromptResult, UpdateParams},
+    now_ms,
+    state::Block,
+};
+use rholet_store::{Config, Paths};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, OnceLock},
+};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+pub struct Session {
+    pub hub: Hub,
+    pub paths: Paths,
+    pub broker: LocalBroker,
+    pub config: Mutex<Arc<Config>>,
+    pub specs: Mutex<BTreeMap<String, PluginSpec>>,
+    pub registry: Mutex<Registry>,
+    pub host: OnceLock<PluginHost>,
+    pub loading: tokio::sync::Mutex<()>,
+    pub turn: Mutex<Option<ActiveTurn>>,
+    pub work: Notify,
+    pub approvals: Mutex<HashMap<ApprovalId, ApprovalSlot>>,
+    pub streams: Mutex<HashMap<u32, Stream>>,
+    pub outputs: Mutex<HashMap<CallId, String>>,
+    pub flushes: mpsc::UnboundedSender<CallId>,
+    pub connections: Mutex<HashMap<u32, Connection>>,
+    pub listening: Notify,
+    pub shutdown: CancellationToken,
+}
+
+#[derive(Clone)]
+pub struct ActiveTurn {
+    pub id: TurnId,
+    pub cancel: CancellationToken,
+}
+
+pub enum ApprovalSlot {
+    Waiting(oneshot::Sender<ApprovalParams>),
+    Answered(ApprovalParams),
+}
+
+pub struct Stream {
+    pub message: ChatMessage,
+    pub live: bool,
+}
+
+pub struct Connection {
+    pub plugin: String,
+    pub rpc: RpcClient,
+    pub notifications: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Notification>>>,
+}
+
+impl Session {
+    pub fn config(&self) -> Arc<Config> {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub fn notify(&self, source: &str, level: NoticeLevel, text: impl Into<String>) {
+        let notice = Notice {
+            id: NoticeId::generate(),
+            level,
+            source: source.into(),
+            text: text.into(),
+            created_at: now_ms(),
+        };
+        self.hub.commit(Event::Notice { notice });
+    }
+
+    pub async fn prompt(self: &Arc<Self>, params: PromptParams) -> RpcResult<PromptResult> {
+        if let Some(line) = params.text.strip_prefix('/') {
+            let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            if self.commands().iter().any(|c| c.name == name) {
+                let output = self.run_command(name, args).await?;
+                return Ok(PromptResult::Command {
+                    name: name.into(),
+                    output,
+                });
+            }
+        }
+        if params.text.trim().is_empty() && params.images.is_empty() {
+            return Err(ErrorObject::invalid_params("the prompt is empty"));
+        }
+        self.activate_startup().await;
+        let payload = json!({"text": params.text});
+        let submitted = self.run_hooks("prompt.submit", payload, &self.shutdown).await;
+        let text = submitted.map_err(|reason| ErrorObject::new(ErrorObject::CONFLICT, reason))?["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let mut blocks: Vec<_> = params
+            .images
+            .into_iter()
+            .map(|image| Block::Image {
+                media_type: image.media_type,
+                data: image.data,
+            })
+            .collect();
+        if !text.is_empty() {
+            blocks.push(Block::Text { text });
+        }
+        let prompt = QueuedPrompt {
+            id: PromptId::generate(),
+            blocks,
+        };
+        let prompt_id = prompt.id.clone();
+        self.hub.commit(Event::PromptQueued { prompt });
+        self.work.notify_one();
+        Ok(PromptResult::Queued { prompt_id })
+    }
+
+    pub async fn stop_children(&self) {
+        let id = self.hub.read(|s| s.meta.id.clone());
+        if let Err(e) = self.broker.stop_children(&id).await {
+            tracing::error!("cannot stop the sessions started by this one: {e:#}");
+        }
+    }
+
+    pub fn cancel(&self, clear_queue: bool) -> bool {
+        if clear_queue {
+            for prompt in self.hub.read(|s| s.queue.clone()) {
+                self.hub.commit(Event::PromptDequeued { prompt_id: prompt.id });
+            }
+        }
+        let turn = self.turn.lock().unwrap().clone();
+        if let Some(turn) = &turn {
+            turn.cancel.cancel();
+        }
+        turn.is_some()
+    }
+
+    pub fn update(&self, UpdateParams { title, model }: UpdateParams) -> RpcResult<()> {
+        if model.as_deref().is_some_and(|m| {
+            !m.split_once('/')
+                .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+        }) {
+            return Err(ErrorObject::invalid_params(
+                "a model is written as provider/model",
+            ));
+        }
+        self.hub.commit_if(|state| {
+            let title = title.filter(|t| state.meta.title.as_ref() != Some(t));
+            let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
+            (title.is_some() || model.is_some()).then_some(Event::SessionUpdated { title, model })
+        });
+        Ok(())
+    }
+
+    pub fn commands(&self) -> Vec<CommandInfo> {
+        let mut commands = BTreeMap::new();
+        for spec in self.available() {
+            for (name, description) in &spec.manifest.commands {
+                let info = CommandInfo {
+                    name: name.clone(),
+                    description: description.clone(),
+                    plugin: spec.manifest.name.clone(),
+                };
+                commands.insert(name.clone(), info);
+            }
+        }
+        for entry in self
+            .registry
+            .lock()
+            .unwrap()
+            .unique(crate::registry::Kind::Command)
+        {
+            let info = CommandInfo {
+                name: entry.offer.name.clone(),
+                description: entry.offer.spec["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                plugin: entry.plugin,
+            };
+            commands.insert(entry.offer.name, info);
+        }
+        commands.into_values().collect()
+    }
+
+    pub async fn request_approval(
+        &self,
+        approval: Approval,
+        cancel: &CancellationToken,
+    ) -> Option<ApprovalParams> {
+        let id = approval.id.clone();
+        let answer = {
+            let mut slots = self.approvals.lock().unwrap();
+            match slots.remove(&id) {
+                Some(ApprovalSlot::Answered(answer)) => Err(answer),
+                _ => {
+                    let (reply, answer) = oneshot::channel();
+                    slots.insert(id.clone(), ApprovalSlot::Waiting(reply));
+                    Ok(answer)
+                }
+            }
+        };
+        let waiting = match answer {
+            Err(answer) => return Some(answer),
+            Ok(waiting) => waiting,
+        };
+        self.hub.commit_if(|state| {
+            (!state.approvals.contains(&approval)).then_some(Event::ApprovalRequested { approval })
+        });
+        let guard = Withdraw {
+            session: self,
+            id: &id,
+        };
+        let answer = tokio::select! {
+            answer = waiting => answer.ok(),
+            () = cancel.cancelled() => None,
+        };
+        drop(guard);
+        answer
+    }
+
+    pub fn respond(&self, params: ApprovalParams) -> RpcResult<()> {
+        let resolved = Event::ApprovalResolved {
+            approval_id: params.approval_id.clone(),
+            decision: params.decision,
+        };
+        let mut slots = self.approvals.lock().unwrap();
+        let pending = |id: &ApprovalId| self.hub.read(|s| s.approvals.iter().any(|a| &a.id == id));
+        if !pending(&params.approval_id) {
+            return Err(ErrorObject::not_found(
+                "the approval does not exist or was already answered",
+            ));
+        }
+        match slots.remove(&params.approval_id) {
+            Some(ApprovalSlot::Waiting(reply)) => {
+                let _ = reply.send(params);
+            }
+            _ => {
+                slots.insert(params.approval_id.clone(), ApprovalSlot::Answered(params));
+            }
+        }
+        self.hub.commit(resolved);
+        Ok(())
+    }
+}
+
+struct Withdraw<'a> {
+    session: &'a Session,
+    id: &'a ApprovalId,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        self.session.approvals.lock().unwrap().remove(self.id);
+        self.session.hub.commit_if(|state| {
+            state
+                .approvals
+                .iter()
+                .any(|a| &a.id == self.id)
+                .then(|| Event::ApprovalResolved {
+                    approval_id: self.id.clone(),
+                    decision: Decision::Deny,
+                })
+        });
+    }
+}
+
+pub async fn write_index(session: Arc<Session>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        rholet_store::Index::open(&session.paths)?.upsert(&session.hub.summary())
+    })
+    .await?
+}
