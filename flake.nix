@@ -21,7 +21,6 @@
           ./Cargo.lock
           ./rustfmt.toml
           ./crates
-          ./editors
           ./plugins
           ./sdk
         ];
@@ -31,7 +30,6 @@
       testTools =
         pkgs: with pkgs; [
           git
-          neovim
           procps
           tmux
         ];
@@ -68,11 +66,6 @@
         pkgs:
         {
           default = rholet pkgs;
-          nvim = pkgs.vimUtils.buildVimPlugin {
-            pname = "rholet-nvim";
-            version = "0.1.0";
-            src = ./editors/nvim;
-          };
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           static = rholet pkgs.pkgsStatic;

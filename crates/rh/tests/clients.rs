@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use rholet_protocol::Event;
 use serde_json::json;
-use std::{path::Path, process::Command};
+use std::process::Command;
 
 struct Terminal {
     socket: std::path::PathBuf,
@@ -78,46 +78,38 @@ fn environment(command: &Command) -> String {
     vars.collect::<Vec<_>>().join(" ")
 }
 
-fn neovim() -> String {
-    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../editors/nvim");
-    let plugin = std::fs::canonicalize(plugin).unwrap();
-    format!(
-        "nvim --clean --cmd 'set rtp+={}' -c 'runtime plugin/rholet.lua' -c 'lua require(\"rholet\").setup({{command={{\"{RH}\"}}}})'",
-        plugin.display()
-    )
-}
-
 #[tokio::test]
-async fn the_tui_and_neovim_share_a_session_and_survive_each_other() {
+async fn two_terminals_share_a_session_and_survive_each_other() {
     let home = Home::new("").await;
-    let tui = Terminal::open(&home, "tui.sock", RH);
-    tui.shows("idle").await;
-    tui.type_line("hello from the tui");
-    tui.shows("echo: hello from the tui").await;
+    let first = Terminal::open(&home, "first.sock", RH);
+    first.shows("idle").await;
+    first.type_line("hello from the first");
+    first.shows("echo: hello from the first").await;
 
-    let nvim = Terminal::open(&home, "nvim.sock", &neovim());
-    nvim.type_line(":Rholet");
-    nvim.shows("echo: hello from the tui").await;
-    nvim.type_line(r#":RholetSend call write {"path": "n.txt", "content": "from nvim"}"#);
-    tui.shows("Allow this?").await;
-    tui.shows("+from nvim").await;
-    nvim.shows("[approval]").await;
+    let attach = format!("{RH} attach");
+    let second = Terminal::open(&home, "second.sock", &attach);
+    second.shows("echo: hello from the first").await;
+    second.type_line(r#"call write {"path": "n.txt", "content": "from the second"}"#);
+    first.shows("Allow this?").await;
+    first.shows("+from the second").await;
+    second.shows("Allow this?").await;
 
     let sessions = home.json(&["list", "--json"]).await;
     let id = sessions[0]["id"].as_str().unwrap().to_owned();
-    let pid = tui.tmux(&["display-message", "-p", "#{pane_pid}"]);
+    let pid = first.tmux(&["display-message", "-p", "#{pane_pid}"]);
     kill(pid.trim().parse().unwrap(), "KILL");
-    nvim.type_line(":RholetApprove");
-    nvim.shows("done: wrote n.txt").await;
-    assert_eq!(home.read("n.txt").unwrap(), "from nvim");
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    second.tmux(&["send-keys", "y"]);
+    second.shows("done: wrote n.txt").await;
+    assert_eq!(home.read("n.txt").unwrap(), "from the second");
 
-    let tui = Terminal::open(&home, "tui2.sock", &format!("{RH} attach"));
-    tui.shows("done: wrote n.txt").await;
-    tui.type_line("/model");
-    tui.shows("anthropic/test").await;
-    tui.tmux(&["send-keys", "C-d"]);
-    nvim.type_line(":RholetSend still here");
-    nvim.shows("echo: still here").await;
+    let first = Terminal::open(&home, "again.sock", &attach);
+    first.shows("done: wrote n.txt").await;
+    first.type_line("/model");
+    first.shows("anthropic/test").await;
+    first.tmux(&["send-keys", "C-d"]);
+    second.type_line("still here");
+    second.shows("echo: still here").await;
     assert_eq!(home.json(&["list", "--json"]).await[0]["id"], json!(id));
 }
 
