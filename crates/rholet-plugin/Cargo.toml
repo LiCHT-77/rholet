@@ -1,0 +1,30 @@
+[package]
+name = "rholet-plugin"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+ignore.workspace = true
+oxc.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rholet-protocol.workspace = true
+rholet-store.workspace = true
+rquickjs.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+ulid.workspace = true

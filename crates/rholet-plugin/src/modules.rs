@@ -1,0 +1,92 @@
+use crate::transpile::transpile;
+use rquickjs::{
+    Ctx, Error, Module, Result,
+    loader::{ImportAttributes, Loader, Resolver},
+    module::Declared,
+};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+const SDK: &str = "@rholet/sdk";
+const SDK_CODE: &str = include_str!("../../../sdk/index.js");
+const EXTENSIONS: [&str; 4] = ["ts", "mts", "js", "mjs"];
+
+pub struct PluginModules;
+
+impl Resolver for PluginModules {
+    fn resolve<'js>(
+        &mut self,
+        _: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _: Option<ImportAttributes<'js>>,
+    ) -> Result<String> {
+        if name == SDK {
+            return Ok(name.into());
+        }
+        let fail = |message: String| Error::new_resolving_message(base, name, message);
+        if !(name.starts_with("./") || name.starts_with("../") || name.starts_with('/')) {
+            return Err(fail(format!(
+                "only relative paths and {SDK} can be imported; bundle npm packages into the plugin"
+            )));
+        }
+        let target = normalize(&Path::new(base).parent().unwrap_or(Path::new("/")).join(name));
+        candidates(&target)
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| fail(format!("{} does not exist", target.display())))
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// TypeScript sources import `./x.js` to mean `./x.ts`, and may leave the extension out.
+fn candidates(target: &Path) -> Vec<PathBuf> {
+    let appended = |ext: &str| PathBuf::from(format!("{}.{ext}", target.display()));
+    std::iter::once(target.to_owned())
+        .chain(
+            EXTENSIONS
+                .iter()
+                .map(|ext| target.with_extension(ext))
+                .filter(|_| target.extension().is_some()),
+        )
+        .chain(EXTENSIONS.iter().map(|ext| appended(ext)))
+        .chain(EXTENSIONS.iter().map(|ext| target.join(format!("index.{ext}"))))
+        .collect()
+}
+
+impl Loader for PluginModules {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _: Option<ImportAttributes<'js>>,
+    ) -> Result<Module<'js, Declared>> {
+        if name == SDK {
+            return Module::declare(ctx.clone(), name, SDK_CODE);
+        }
+        let fail = |e: anyhow::Error| Error::new_loading_message(name, format!("{e:#}"));
+        let source = fs::read_to_string(name).map_err(|e| fail(e.into()))?;
+        let code = if name.ends_with(".json") {
+            format!("export default {source}")
+        } else {
+            transpile(Path::new(name), &source).map_err(fail)?
+        };
+        Module::declare(ctx.clone(), name, code)
+    }
+}
