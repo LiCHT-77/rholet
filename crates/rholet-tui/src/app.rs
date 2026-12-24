@@ -1,0 +1,290 @@
+use crate::{
+    connection::{Connection, Message},
+    editor::Editor,
+    view::Cache,
+};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use rholet_client::{Live, RpcClient};
+use rholet_protocol::{
+    Approval, Decision, Notice, NoticeId, NoticeLevel, SessionStatus, SessionSummary,
+    method::{CommandInfo, session as methods},
+    now_ms,
+};
+use serde_json::json;
+
+const WHEEL: usize = 3;
+const MIN_APPROVAL_AGE_MS: u64 = 300;
+
+pub enum Link {
+    Up(RpcClient),
+    Down(String),
+    Stopped,
+}
+
+pub enum Overlay {
+    Help,
+    Sessions {
+        list: Vec<SessionSummary>,
+        selected: usize,
+    },
+}
+
+pub struct App {
+    pub connection: Connection,
+    pub live: Option<Live>,
+    pub link: Link,
+    pub editor: Editor,
+    pub overlay: Option<Overlay>,
+    pub local: Vec<Notice>,
+    pub commands: Vec<CommandInfo>,
+    pub scroll: usize,
+    pub height: usize,
+    pub expanded: bool,
+    pub frame: usize,
+    pub quit: bool,
+    pub cache: Cache,
+    pub approval_seen: Option<(rholet_protocol::ApprovalId, u64)>,
+}
+
+impl App {
+    pub fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            live: None,
+            link: Link::Down("connecting".into()),
+            editor: Editor::default(),
+            overlay: None,
+            local: Vec::new(),
+            commands: Vec::new(),
+            scroll: 0,
+            height: 0,
+            expanded: false,
+            frame: 0,
+            quit: false,
+            cache: Cache::default(),
+            approval_seen: None,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|l| l.0.status == SessionStatus::Running)
+    }
+
+    pub fn tick(&mut self) {
+        self.frame += 1;
+    }
+
+    pub fn approval(&self) -> Option<&Approval> {
+        self.live.as_ref()?.0.state.approvals.first()
+    }
+
+    fn say(&mut self, level: NoticeLevel, text: String) {
+        self.local.push(Notice {
+            id: NoticeId::generate(),
+            level,
+            source: "rh".into(),
+            text,
+            created_at: now_ms(),
+        });
+        self.scroll = 0;
+    }
+
+    pub fn on_message(&mut self, message: Message) {
+        match message {
+            Message::Snapshot(snapshot, rpc) => {
+                self.live = Some(Live(*snapshot));
+                self.connection.list_commands(&rpc);
+                self.link = Link::Up(rpc);
+            }
+            Message::Event(event) => {
+                if let Some(live) = &mut self.live {
+                    live.apply(&event);
+                }
+            }
+            Message::Disconnected(reason) => self.link = Link::Down(reason),
+            Message::Stopped => self.link = Link::Stopped,
+            Message::Sessions(list) => self.overlay = Some(Overlay::Sessions { list, selected: 0 }),
+            Message::Commands(commands) => self.commands = commands,
+            Message::Output(text) => self.say(NoticeLevel::Info, text),
+            Message::Error(text) => self.say(NoticeLevel::Error, text),
+        }
+        let shown = self.approval().map(|a| a.id.clone());
+        if self.approval_seen.as_ref().map(|(id, _)| id) != shown.as_ref() {
+            self.approval_seen = shown.map(|id| (id, now_ms()));
+        }
+    }
+
+    pub fn on_terminal(&mut self, event: Event) {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
+            Event::Paste(text) => self.editor.insert(&text),
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll += WHEEL,
+                MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(WHEEL),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, method: &'static str, params: serde_json::Value) {
+        match &self.link {
+            Link::Up(rpc) => self.connection.call(rpc, method, params),
+            _ => self.say(NoticeLevel::Error, "not connected to the session".into()),
+        }
+    }
+
+    fn respond(&mut self, decision: Decision) {
+        let Some((id, seen)) = self.approval_seen.clone() else {
+            return;
+        };
+        if now_ms().saturating_sub(seen) >= MIN_APPROVAL_AGE_MS {
+            self.call(
+                methods::APPROVAL_RESPOND,
+                json!({"approval_id": id, "decision": decision}),
+            );
+        }
+    }
+
+    fn submit(&mut self) {
+        if self.editor.text().trim().is_empty() {
+            return;
+        }
+        if let Link::Down(_) = self.link {
+            return self.say(NoticeLevel::Error, "not connected to the session".into());
+        }
+        let text = self.editor.take();
+        self.scroll = 0;
+        match text.trim() {
+            "/quit" => self.quit = true,
+            "/keys" => self.overlay = Some(Overlay::Help),
+            "/sessions" => self.connection.list_sessions(),
+            "/new" => {
+                if let Some(live) = &self.live {
+                    let meta = &live.0.state.meta;
+                    self.connection
+                        .create_session(meta.cwd.clone(), meta.model.clone());
+                }
+            }
+            _ => self.call(methods::PROMPT, json!({"text": text})),
+        }
+    }
+
+    fn switch(&mut self, session: rholet_protocol::SessionId) {
+        self.connection.switch(session);
+        self.live = None;
+        self.link = Link::Down("connecting".into());
+        self.local.clear();
+        self.cache = Cache::default();
+        self.scroll = 0;
+    }
+
+    fn on_overlay_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Sessions { list, selected }) = &mut self.overlay else {
+            self.overlay = None;
+            return;
+        };
+        match key.code {
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected = (*selected + 1).min(list.len().saturating_sub(1)),
+            KeyCode::Enter => {
+                let chosen = list.get(*selected).map(|s| s.meta.id.clone());
+                self.overlay = None;
+                if let Some(id) = chosen {
+                    self.switch(id);
+                }
+            }
+            KeyCode::Esc => self.overlay = None,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.overlay = None,
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) {
+        if self.overlay.is_some() {
+            return self.on_overlay_key(key);
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let deciding = self.editor.is_empty() && self.approval().is_some();
+        match key.code {
+            KeyCode::Char('y') if deciding && !control => self.respond(Decision::Allow),
+            KeyCode::Char('a') if deciding && !control => self.respond(Decision::AllowAlways),
+            KeyCode::Char('n') if deciding && !control => self.respond(Decision::Deny),
+            KeyCode::Char('r') if matches!(self.link, Link::Stopped) && self.editor.is_empty() => {
+                self.switch(self.connection.session.clone());
+            }
+            KeyCode::Enter if newline => self.editor.insert("\n"),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Tab => self.complete(),
+            KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
+                self.call(methods::CANCEL, json!({}));
+            }
+            KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
+            KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
+            KeyCode::Char(c) if control => match c {
+                'c' => self.editor.clear(),
+                'j' => self.editor.insert("\n"),
+                'a' => self.editor.home(),
+                'e' => self.editor.end(),
+                'b' => self.editor.left(),
+                'f' => self.editor.right(),
+                'd' => self.editor.delete(),
+                'h' => self.editor.backspace(),
+                'w' => self.editor.delete_word(),
+                'u' => self.editor.delete_to_line_start(),
+                'k' => self.editor.delete_to_line_end(),
+                'o' => self.expanded = !self.expanded,
+                's' => self.connection.list_sessions(),
+                _ => {}
+            },
+            KeyCode::Char(c) => self.editor.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Backspace => self.editor.backspace(),
+            KeyCode::Delete => self.editor.delete(),
+            KeyCode::Left => self.editor.left(),
+            KeyCode::Right => self.editor.right(),
+            KeyCode::Home => self.editor.home(),
+            KeyCode::End => self.editor.end(),
+            KeyCode::Up => self.editor.up(),
+            KeyCode::Down => self.editor.down(),
+            KeyCode::PageUp => self.scroll += self.height,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.height),
+            KeyCode::F(1) => self.overlay = Some(Overlay::Help),
+            _ => {}
+        }
+    }
+
+    pub fn suggestions(&self) -> Vec<CommandInfo> {
+        let Some(typed) = self
+            .editor
+            .text()
+            .strip_prefix('/')
+            .filter(|t| !t.contains(char::is_whitespace))
+        else {
+            return Vec::new();
+        };
+        let own = [
+            ("keys", "Show the keyboard shortcuts"),
+            ("new", "Start another session here"),
+            ("quit", "Leave; the session goes on"),
+            ("sessions", "Open another session"),
+        ];
+        let own = own.map(|(name, description)| CommandInfo {
+            name: name.into(),
+            description: description.into(),
+            plugin: "rh".into(),
+        });
+        let mut all: Vec<_> = self.commands.iter().cloned().chain(own).collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all.retain(|c| c.name.starts_with(typed));
+        all
+    }
+
+    fn complete(&mut self) {
+        if let Some(command) = self.suggestions().first() {
+            self.editor.set(format!("/{} ", command.name));
+        }
+    }
+}
