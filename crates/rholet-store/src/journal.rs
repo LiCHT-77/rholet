@@ -67,12 +67,12 @@ impl Journal {
         let temp = self.path.with_extension("compact");
         let result = (|| {
             let mut file = OpenOptions::new()
-                .write(true)
+                .append(true)
                 .create(true)
-                .truncate(true)
                 .mode(0o600)
                 .open(&temp)
                 .with_context(|| format!("cannot open {}", temp.display()))?;
+            file.set_len(0)?;
             let mut len = 0;
             for event in events {
                 let line = format!("{}\n", serde_json::to_string(event)?);
@@ -87,11 +87,7 @@ impl Journal {
             {
                 let _ = dir.sync_all();
             }
-            self.file = OpenOptions::new()
-                .read(true)
-                .append(true)
-                .open(&self.path)
-                .with_context(|| format!("cannot open {}", self.path.display()))?;
+            self.file = file;
             self.len = len;
             self.compacted_len = len;
             Ok(())
@@ -328,10 +324,15 @@ mod tests {
         let state = fold(&events).unwrap();
         let compacted = compact_events(&state, 21, 22);
         journal.rewrite(&compacted).unwrap();
+        assert_eq!(journal.len(), journal.compacted_len());
+        journal
+            .append_line(r#"{"seq":22,"at":23,"type":"session.updated","title":"after"}"#)
+            .unwrap();
 
+        let mut state = state;
+        state.meta.title = Some("after".into());
         let (_, reopened) = Journal::open(&path).unwrap();
         assert_eq!(fold(&reopened), Some(state));
         assert!(journal.len() < before);
-        assert_eq!(journal.len(), journal.compacted_len());
     }
 }
