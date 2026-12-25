@@ -14,6 +14,7 @@ use serde_json::json;
 
 const WHEEL: usize = 3;
 const MIN_APPROVAL_AGE_MS: u64 = 300;
+const MAX_LOCAL_NOTICES: usize = 200;
 
 pub enum Link {
     Up(RpcClient),
@@ -85,6 +86,9 @@ impl App {
     }
 
     fn say(&mut self, level: NoticeLevel, text: String) {
+        if self.local.len() == MAX_LOCAL_NOTICES {
+            self.local.remove(0);
+        }
         self.local.push(Notice {
             id: NoticeId::generate(),
             level,

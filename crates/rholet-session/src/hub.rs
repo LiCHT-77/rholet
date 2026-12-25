@@ -2,7 +2,7 @@ use rholet_protocol::{
     Event, EventEnvelope, Message, SessionState, SessionStatus, SessionSummary, Snapshot,
     method::notification, now_ms,
 };
-use rholet_store::Journal;
+use rholet_store::{Journal, journal::compact_events};
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -12,6 +12,10 @@ use tokio::sync::{Notify, mpsc, watch};
 
 const MAX_QUEUED_EVENTS: usize = 4096;
 const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(not(test))]
+const COMPACT_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(test)]
+const COMPACT_JOURNAL_BYTES: u64 = 1024;
 
 pub struct Hub {
     inner: Mutex<Inner>,
@@ -71,6 +75,14 @@ impl Hub {
             inner.updated_at = envelope.at;
             if let Err(e) = journal.append_line(&line) {
                 tracing::error!("cannot write the journal: {e:#}");
+            }
+            let large = journal.len() >= COMPACT_JOURNAL_BYTES;
+            let worth_rewriting = journal.len() >= journal.compacted_len().saturating_mul(2);
+            if large && worth_rewriting && inner.state.status() == SessionStatus::Idle {
+                let events = compact_events(&inner.state, inner.seq, envelope.at);
+                if let Err(e) = journal.rewrite(&events) {
+                    tracing::error!("cannot compact the journal: {e:#}");
+                }
             }
             self.index_dirty.notify_one();
         }
@@ -251,7 +263,7 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rholet_protocol::{Notice, NoticeLevel, SessionMeta};
+    use rholet_protocol::{Notice, NoticeLevel, SessionMeta, TurnOutcome};
 
     fn hub(dir: &std::path::Path) -> Hub {
         let meta = SessionMeta {
@@ -310,6 +322,31 @@ mod tests {
             slow.next().await.unwrap(),
             format!("snapshot {}", MAX_QUEUED_EVENTS + 3)
         );
+    }
+
+    #[test]
+    fn an_idle_large_journal_is_compacted_without_changing_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j");
+        let hub = hub(dir.path());
+        for i in 0..100 {
+            hub.commit(Event::SessionUpdated {
+                title: Some(format!("title {i}")),
+                model: None,
+            });
+        }
+        hub.commit(Event::TurnStarted { turn_id: "t".into() });
+        hub.commit(Event::TurnFinished {
+            turn_id: "t".into(),
+            outcome: TurnOutcome::Completed,
+        });
+
+        assert!(std::fs::metadata(&path).unwrap().len() < COMPACT_JOURNAL_BYTES);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines = text.lines().count();
+        assert!(lines < 20, "the journal still has {lines} lines");
+        let (_, events) = Journal::open(&path).unwrap();
+        assert_eq!(rholet_store::journal::fold(&events), Some(hub.snapshot().state));
     }
 
     #[test]

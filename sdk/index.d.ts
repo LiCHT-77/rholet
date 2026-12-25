@@ -37,7 +37,14 @@ export interface Rholet {
   /** Active only when `slots.context` in config.json names this plugin. */
   readonly context: {
     register(context: {
-      build(request: { messages: ModelMessage[] }, options: { signal: AbortSignal }): Promise<Context> | Context;
+      build(
+        request: {
+          messages: ModelMessage[];
+          /** True when the host omitted everything through the previous `covers_until`. */
+          covered?: boolean;
+        },
+        options: { signal: AbortSignal },
+      ): Promise<Context> | Context;
     }): Disposable;
   };
   /** Active only when `slots.permissions` in config.json names this plugin. */
@@ -199,6 +206,8 @@ export type Decision = "allow" | "allow_always" | "deny";
 export interface Context {
   system: string;
   messages: ModelMessage[];
+  /** The newest source message represented by this context. The host may omit everything through it next time. */
+  covers_until?: string;
 }
 
 export interface Turn {
@@ -206,6 +215,8 @@ export interface Turn {
   /** Aborted when the user cancels the turn. */
   readonly signal: AbortSignal;
   messages(): ModelMessage[];
+  /** Tool calls of the newest assistant response that do not have a result yet. */
+  openCalls(): ToolCall[];
   /** The context plugin's view of the conversation. */
   context(): Promise<Context>;
   /** Moves prompts sent during the turn into the conversation. Returns how many there were. */
@@ -220,7 +231,8 @@ export interface CompletionRequest {
   /** `provider/model`. Defaults to the session's model. */
   model?: string;
   system?: string;
-  messages: ModelMessage[];
+  /** Omit this in a turn to use the context plugin's view without copying it through the loop. */
+  messages?: ModelMessage[];
   tools?: ToolDefinition[];
   max_tokens?: number;
 }

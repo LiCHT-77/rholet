@@ -301,8 +301,18 @@ impl SessionState {
     /// The conversation as a provider sees it: every assistant message that called tools is
     /// followed by the results that exist so far.
     pub fn model_messages(&self) -> Vec<ModelMessage> {
-        let mut out = Vec::with_capacity(self.messages.len());
-        for message in &self.messages {
+        self.model_messages_after(None).0
+    }
+
+    /// The model conversation after `cover`, without cloning the covered prefix. The boolean is
+    /// false when the cover is not in the conversation and the full conversation was returned.
+    pub fn model_messages_after(&self, cover: Option<&MessageId>) -> (Vec<ModelMessage>, bool) {
+        let position = cover.and_then(|id| self.messages.iter().position(|m| &m.id == id));
+        let start = position.map_or(0, |i| i + 1);
+        let tools: std::collections::HashMap<_, _> =
+            self.tools.iter().map(|run| (run.call_id.as_str(), run)).collect();
+        let mut out = Vec::with_capacity(self.messages.len() - start);
+        for message in &self.messages[start..] {
             let (id, blocks) = (message.id.clone(), message.blocks.clone());
             if message.role == Role::User {
                 out.push(ModelMessage::User { id, blocks });
@@ -311,7 +321,9 @@ impl SessionState {
             let results: Vec<_> = blocks
                 .iter()
                 .filter_map(|b| match b {
-                    Block::ToolCall { id, .. } => self.tool(id).filter(|r| r.status.is_finished()),
+                    Block::ToolCall { id, .. } => {
+                        tools.get(id.as_str()).copied().filter(|r| r.status.is_finished())
+                    }
                     _ => None,
                 })
                 .map(|run| ToolResult {
@@ -326,7 +338,7 @@ impl SessionState {
                 out.push(ModelMessage::Tool { results });
             }
         }
-        out
+        (out, cover.is_some_and(|_| position.is_some()))
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -404,6 +416,25 @@ mod tests {
                 {"call_id": "1", "name": "read", "content": [{"type": "text", "text": "no"}], "is_error": true}
             ]})
         );
+    }
+
+    #[test]
+    fn model_messages_can_start_after_a_covered_message() {
+        let mut s = state();
+        fold(
+            &mut s,
+            json!([
+                {"type": "message.finished", "message": {"id": "old", "role": "assistant", "created_at": 1, "blocks": []}},
+                {"type": "message.finished", "message": {"id": "new", "role": "user", "created_at": 2, "blocks": []}},
+            ]),
+        );
+        let (messages, covered) = s.model_messages_after(Some(&"old".into()));
+        assert!(covered);
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(&messages[0], ModelMessage::User { id, .. } if id.as_str() == "new"));
+        let (messages, covered) = s.model_messages_after(Some(&"missing".into()));
+        assert!(!covered);
+        assert_eq!(messages.len(), 2);
     }
 
     #[test]

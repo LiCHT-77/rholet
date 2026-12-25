@@ -142,13 +142,13 @@ fn ssh(destination: &str, port: Option<u16>, rh: &str, complaints: Arc<Mutex<Str
 
 pub struct Broker {
     rpc: RpcClient,
-    notifications: mpsc::UnboundedReceiver<Notification>,
+    notifications: mpsc::Receiver<Notification>,
 }
 
 pub struct SessionConnection {
     pub id: SessionId,
     pub rpc: RpcClient,
-    pub notifications: mpsc::UnboundedReceiver<Notification>,
+    pub notifications: mpsc::Receiver<Notification>,
 }
 
 impl Broker {

@@ -400,6 +400,7 @@
                 id: turn_id,
                 signal,
                 messages: () => opSync("messages"),
+                openCalls: () => opSync("turn.open_calls", { turn_id }),
                 context: () => op("turn.context", { turn_id }),
                 takeQueued: () => op("turn.take_queued", { turn_id }),
                 generate: (request) => op("turn.generate", { turn_id, request }),

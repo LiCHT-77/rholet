@@ -330,9 +330,12 @@ impl Session {
     }
 
     pub fn dispatch_events(self: &Arc<Self>) {
+        const MAX_LISTENER_INVOCATIONS: usize = 64;
+
         let Some(mut events) = self.hub.tap() else { return };
         let session = self.clone();
         tokio::spawn(async move {
+            let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_LISTENER_INVOCATIONS));
             while let Some(event) = events.recv().await {
                 let kind = event.event.kind();
                 let listeners: Vec<_> = {
@@ -344,8 +347,16 @@ impl Session {
                         .collect()
                 };
                 for listener in listeners {
+                    let Ok(permit) = in_flight.clone().try_acquire_owned() else {
+                        tracing::warn!(
+                            plugin = listener.plugin,
+                            "dropping {kind} because too many event listeners are still running"
+                        );
+                        continue;
+                    };
                     let (session, event) = (session.clone(), json!(*event));
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) = session.invoke(&listener, "run", event, &session.shutdown).await {
                             tracing::warn!(plugin = listener.plugin, "an event listener failed: {e}");
                         }

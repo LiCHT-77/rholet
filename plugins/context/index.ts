@@ -85,13 +85,15 @@ export default definePlugin((rholet) => {
     return found;
   };
 
-  const visible = (messages: ModelMessage[]): ModelMessage[] => {
+  const visible = (messages: ModelMessage[], covered = false): ModelMessage[] => {
     const compaction = rholet.state.get<Compaction>("compaction");
-    const last = messages.findIndex((message) => message.role !== "tool" && message.id === compaction?.covers_until);
-    if (!compaction || last < 0) return messages;
-    const rest = messages.slice(messages[last + 1]?.role === "tool" ? last + 2 : last + 1);
+    if (!compaction) return messages;
     const text = `Summary of the conversation so far:\n\n${compaction.summary}`;
-    return [{ role: "user", id: "summary", blocks: [{ type: "text", text }] }, ...rest];
+    const summary: ModelMessage = { role: "user", id: "summary", blocks: [{ type: "text", text }] };
+    const last = messages.findIndex((message) => message.role !== "tool" && message.id === compaction.covers_until);
+    const rest = last < 0 ? messages : messages.slice(messages[last + 1]?.role === "tool" ? last + 2 : last + 1);
+    if (covered) return [summary, ...rest];
+    return last < 0 ? messages : [summary, ...rest];
   };
 
   /** Where a tail of about `keep` tokens begins. A result never loses the call it belongs to. */
@@ -107,7 +109,10 @@ export default definePlugin((rholet) => {
   };
 
   const compact = async (covered: ModelMessage[], focus: string, signal: AbortSignal) => {
-    const last = covered.filter((message) => message.role !== "tool").at(-1);
+    let last: string | undefined;
+    for (const message of covered) {
+      if (message.role !== "tool" && message.id !== "summary") last = message.id;
+    }
     if (covered.length < 2 || !last) return false;
     const answer = await rholet.model.complete(
       {
@@ -121,13 +126,13 @@ export default definePlugin((rholet) => {
       .map((block) => block.text)
       .join("\n");
     if (!summary.trim()) throw new Error("the model returned an empty summary");
-    rholet.state.set("compaction", { summary, covers_until: last.id } satisfies Compaction);
+    rholet.state.set("compaction", { summary, covers_until: last } satisfies Compaction);
     return true;
   };
 
   rholet.context.register({
-    async build({ messages }, { signal }) {
-      const current = visible(messages);
+    async build({ messages, covered }, { signal }) {
+      const current = visible(messages, covered);
       if (estimate(current) > max_tokens) {
         try {
           if (await compact(current.slice(0, tailStart(current, keep_tokens)), "", signal)) rholet.ui.notify("compacted the conversation");
@@ -139,7 +144,8 @@ export default definePlugin((rholet) => {
       const environment = `<environment>\nWorking directory: ${rholet.session.cwd}\nDate: ${new Date().toISOString().slice(0, 10)}\n</environment>`;
       return {
         system: [system_prompt, environment, ...(await instructions())].join("\n\n"),
-        messages: visible(messages),
+        messages: visible(messages, covered),
+        covers_until: rholet.state.get<Compaction>("compaction")?.covers_until,
       };
     },
   });

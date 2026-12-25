@@ -10,8 +10,8 @@ use ratatui::{
     widgets::{Block as Border, Clear, Paragraph},
 };
 use rholet_protocol::{
-    Approval, Block, ChatMessage, MessageId, Notice, NoticeLevel, Role, SessionState, SessionStatus, ToolRun,
-    ToolStatus, TurnOutcome,
+    Approval, Block, CallId, ChatMessage, MessageId, Notice, NoticeLevel, Role, SessionState, SessionStatus,
+    ToolRun, ToolStatus, TurnOutcome,
 };
 use std::{
     collections::HashMap,
@@ -45,14 +45,28 @@ pub struct Cache {
     messages: HashMap<MessageId, (u64, Vec<Line<'static>>)>,
 }
 
-fn fingerprint(message: &ChatMessage, state: &SessionState, width: usize, expanded: bool) -> u64 {
+type ToolIndex<'a> = HashMap<&'a str, &'a ToolRun>;
+
+fn tool_index(state: &SessionState) -> ToolIndex<'_> {
+    state
+        .tools
+        .iter()
+        .map(|run| (run.call_id.as_str(), run))
+        .collect()
+}
+
+fn indexed_tool<'a>(tools: &ToolIndex<'a>, id: &CallId) -> Option<&'a ToolRun> {
+    tools.get(id.as_str()).copied()
+}
+
+fn fingerprint(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, expanded: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
     (width, expanded, message.blocks.len(), &message.stop_reason).hash(&mut hasher);
     for block in &message.blocks {
         match block {
             Block::Text { text } | Block::Thinking { text, .. } => text.len().hash(&mut hasher),
             Block::ToolCall { id, .. } => {
-                if let Some(run) = state.tool(id) {
+                if let Some(run) = indexed_tool(tools, id) {
                     (
                         run.status as u8,
                         run.output.len(),
@@ -125,7 +139,7 @@ fn is_cancelled(message: &ChatMessage) -> bool {
 
 fn message_lines(
     message: &ChatMessage,
-    state: &SessionState,
+    tools: &ToolIndex<'_>,
     width: usize,
     expanded: bool,
 ) -> Vec<Line<'static>> {
@@ -148,7 +162,7 @@ fn message_lines(
             (Block::Image { media_type, .. }, _) => {
                 lines.push(Line::styled(format!("  [{media_type}]"), DIM))
             }
-            (Block::ToolCall { id, name, .. }, _) => match state.tool(id) {
+            (Block::ToolCall { id, name, .. }, _) => match indexed_tool(tools, id) {
                 Some(run) => lines.extend(tool_lines(run, width, expanded)),
                 None => lines.push(Line::styled(format!("● {name}"), DIM)),
             },
@@ -174,40 +188,59 @@ fn notice_lines(notice: &Notice, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn transcript(app: &mut App, width: usize) -> Vec<Line<'static>> {
+enum Piece {
+    Message(usize),
+    Owned(Vec<Line<'static>>),
+}
+
+fn piece_lines<'a>(piece: &'a Piece, cache: &'a Cache, state: &'a SessionState) -> &'a [Line<'static>] {
+    match piece {
+        Piece::Owned(lines) => lines.as_slice(),
+        Piece::Message(index) => cache.messages[&state.messages[*index].id].1.as_slice(),
+    }
+}
+
+fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'static>> {
     let Some(live) = &app.live else { return Vec::new() };
     let state = &live.0.state;
+    let tools = tool_index(state);
     let mut notices: Vec<_> = state.notices.iter().chain(&app.local).collect();
     notices.sort_by_key(|n| n.created_at);
     let mut notices = notices.into_iter().peekable();
-    let mut lines = Vec::new();
-    for message in &state.messages {
+    let mut pieces = Vec::new();
+    for (index, message) in state.messages.iter().enumerate() {
         while let Some(notice) = notices.next_if(|n| n.created_at < message.created_at) {
-            lines.extend(notice_lines(notice, width));
+            pieces.push(Piece::Owned(notice_lines(notice, width)));
         }
-        let print = fingerprint(message, state, width, app.expanded);
+        let print = fingerprint(message, &tools, width, app.expanded);
         let cached = app.cache.messages.entry(message.id.clone()).or_default();
         if cached.0 != print {
-            *cached = (print, message_lines(message, state, width, app.expanded));
+            *cached = (print, message_lines(message, &tools, width, app.expanded));
         }
-        lines.extend(cached.1.iter().cloned());
+        pieces.push(Piece::Message(index));
     }
     for notice in notices {
-        lines.extend(notice_lines(notice, width));
+        pieces.push(Piece::Owned(notice_lines(notice, width)));
     }
     match &state.last_outcome {
         _ if state.turn.is_some() => {}
         Some(TurnOutcome::Failed { error }) => {
-            lines.extend(styled(error, Style::new().fg(Color::Red), width, "✗ ", "  "));
+            pieces.push(Piece::Owned(styled(
+                error,
+                Style::new().fg(Color::Red),
+                width,
+                "✗ ",
+                "  ",
+            )));
         }
         Some(TurnOutcome::Interrupted) => {
-            lines.push(Line::styled(
+            pieces.push(Piece::Owned(vec![Line::styled(
                 "✗ the session process stopped during this turn",
                 Color::Red,
-            ));
+            )]));
         }
         Some(TurnOutcome::Cancelled) if !state.messages.last().is_some_and(is_cancelled) => {
-            lines.push(Line::styled("(cancelled)", DIM));
+            pieces.push(Piece::Owned(vec![Line::styled("(cancelled)", DIM)]));
         }
         _ => {}
     }
@@ -216,18 +249,58 @@ fn transcript(app: &mut App, width: usize) -> Vec<Line<'static>> {
             Block::Text { text } => Some(text.as_str()),
             _ => None,
         });
-        lines.extend(styled(text.unwrap_or("[image]"), DIM, width, "› ", "  "));
+        pieces.push(Piece::Owned(styled(
+            text.unwrap_or("[image]"),
+            DIM,
+            width,
+            "› ",
+            "  ",
+        )));
     }
     if let Some(approval) = state.approvals.first() {
         let detail = detail_lines(approval, width);
         if detail.len() > MAX_DETAIL_ROWS {
-            lines.extend(detail);
+            pieces.push(Piece::Owned(detail));
         }
     }
-    while lines.last().is_some_and(|l| l.width() == 0) {
-        lines.pop();
+
+    let current: std::collections::HashSet<_> = state.messages.iter().map(|m| &m.id).collect();
+    app.cache.messages.retain(|id, _| current.contains(id));
+
+    let mut total = 0;
+    for piece in &pieces {
+        total += piece_lines(piece, &app.cache, state).len();
     }
-    lines
+    let mut trailing = 0;
+    'trailing: for piece in pieces.iter().rev() {
+        for line in piece_lines(piece, &app.cache, state).iter().rev() {
+            if line.width() != 0 {
+                break 'trailing;
+            }
+            trailing += 1;
+        }
+    }
+    total -= trailing;
+    app.scroll = app.scroll.min(total.saturating_sub(height));
+    let end = total - app.scroll;
+    let start = end.saturating_sub(height);
+
+    let mut visible = Vec::new();
+    let mut offset = 0;
+    for piece in &pieces {
+        let lines = piece_lines(piece, &app.cache, state);
+        let next = offset + lines.len();
+        if next > start && offset < end {
+            let from = start.max(offset) - offset;
+            let to = end.min(next) - offset;
+            visible.extend(lines[from..to].iter().cloned());
+        }
+        offset = next;
+        if offset >= end {
+            break;
+        }
+    }
+    visible
 }
 
 fn detail_lines(approval: &Approval, width: usize) -> Vec<Line<'static>> {
@@ -351,12 +424,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     ])
     .areas(area);
 
-    let lines = transcript(app, width);
     let height = body.height as usize;
     app.height = height;
-    app.scroll = app.scroll.min(lines.len().saturating_sub(height));
-    let end = lines.len() - app.scroll;
-    let visible = lines[end.saturating_sub(height)..end].to_vec();
+    let visible = transcript_window(app, width, height);
     frame.render_widget(Paragraph::new(visible), body);
 
     if approval_rows > 0 {

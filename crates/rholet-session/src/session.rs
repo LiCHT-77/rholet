@@ -3,8 +3,8 @@ use anyhow::Result;
 use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::{PluginHost, PluginSpec};
 use rholet_protocol::{
-    Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, Notice, NoticeId, NoticeLevel,
-    PromptId, QueuedPrompt, RpcResult, TurnId,
+    Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, MessageId, Notice, NoticeId,
+    NoticeLevel, PromptId, QueuedPrompt, RpcResult, TurnId,
     method::{ApprovalParams, CommandInfo, PromptParams, PromptResult, UpdateParams},
     now_ms,
     state::Block,
@@ -34,6 +34,7 @@ pub struct Session {
     pub outputs: Mutex<HashMap<CallId, String>>,
     pub flushes: mpsc::UnboundedSender<CallId>,
     pub connections: Mutex<HashMap<u32, Connection>>,
+    pub context_cover: Mutex<Option<(u32, MessageId)>>,
     pub listening: Notify,
     pub shutdown: CancellationToken,
 }
@@ -57,7 +58,7 @@ pub struct Stream {
 pub struct Connection {
     pub plugin: String,
     pub rpc: RpcClient,
-    pub notifications: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Notification>>>,
+    pub notifications: Arc<tokio::sync::Mutex<mpsc::Receiver<Notification>>>,
 }
 
 impl Session {

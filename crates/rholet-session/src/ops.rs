@@ -194,6 +194,13 @@ impl HostOps for Session {
                     .remove(plugin, args["id"].as_u64().unwrap_or_default() as u32);
             }
             "messages" => return Ok(json!(self.hub.read(|s| s.model_messages()))),
+            "turn.open_calls" => {
+                let turn_id = TurnId(text(&args, "turn_id")?);
+                if self.turn.lock().unwrap().as_ref().is_none_or(|t| t.id != turn_id) {
+                    return Err(PluginError::aborted());
+                }
+                return Ok(json!(self.open_calls()));
+            }
             "session.meta" => return Ok(json!(self.hub.read(|s| s.meta.clone()))),
             "session.update" => {
                 let params: UpdateParams = parse(args)?;

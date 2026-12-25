@@ -73,6 +73,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         streams: Default::default(),
         outputs: Default::default(),
         connections: Default::default(),
+        context_cover: Default::default(),
         flushes,
         listening: Notify::new(),
         shutdown: CancellationToken::new(),

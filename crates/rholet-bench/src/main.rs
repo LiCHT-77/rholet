@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use rholet_client::{Endpoint, Live, LocalBroker, SessionConnection, Update};
-use rholet_protocol::{Event, SessionId, method::CreateParams};
+use rholet_protocol::{
+    Event, SessionId,
+    method::{CreateParams, session as session_methods},
+};
 use rholet_store::{Paths, lock};
 use serde_json::{Value, json};
 use std::{
@@ -39,6 +42,15 @@ struct Args {
     /// Seconds to watch an idle session
     #[arg(long, default_value_t = 10)]
     idle: u64,
+    /// Extra turns to run in one session
+    #[arg(long, default_value_t = 0)]
+    turns: usize,
+    /// Megabytes of superseded journal updates to write
+    #[arg(long, default_value_t = 0)]
+    journal_mb: u64,
+    /// Compact the context at this many estimated tokens
+    #[arg(long)]
+    context_tokens: Option<u64>,
 }
 
 /// Linux reports CPU time to user space in this unit on every architecture.
@@ -47,6 +59,7 @@ const CLOCK_TICKS: u64 = 100;
 struct Usage {
     memory_kib: u64,
     cpu: Duration,
+    fds: usize,
 }
 
 fn usage(pid: u32) -> Result<Usage> {
@@ -67,9 +80,11 @@ fn usage(pid: u32) -> Result<Usage> {
             .take(2)
             .map(|n| n.parse::<u64>())
             .sum::<Result<_, _>>()?;
+        let fds = fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |entries| entries.count());
         return Ok(Usage {
             memory_kib,
             cpu: Duration::from_millis(ticks * 1000 / CLOCK_TICKS),
+            fds,
         });
     }
     let output = Command::new("ps")
@@ -85,6 +100,7 @@ fn usage(pid: u32) -> Result<Usage> {
     Ok(Usage {
         memory_kib,
         cpu: Duration::from_secs_f64(seconds),
+        fds: 0,
     })
 }
 
@@ -174,7 +190,94 @@ impl Bench {
         );
 
         while session.notifications.try_recv().is_ok() {}
-        self.fan_out(id, &session, args).await
+        self.fan_out(id, &session, args).await?;
+
+        if args.turns > 0 {
+            self.turns(id, &session, args.turns).await?;
+        }
+        if args.journal_mb > 0 {
+            self.journal(id, &session, args.journal_mb).await?;
+        }
+        Ok(())
+    }
+
+    async fn turns(&self, id: &SessionId, session: &SessionConnection, turns: usize) -> Result<()> {
+        let before = self.usage(id)?;
+        let journal_before = fs::metadata(self.paths.journal_file(id))?.len();
+        let started = Instant::now();
+        let mut latencies = Vec::with_capacity(turns);
+        for i in 0..turns {
+            let sent = Instant::now();
+            session
+                .rpc
+                .call::<Value>(session_methods::PROMPT, json!({"text": format!("turn {i}")}))
+                .await?;
+            session
+                .rpc
+                .call::<Value>(session_methods::WAIT, json!({}))
+                .await?;
+            latencies.push(sent.elapsed());
+        }
+        let elapsed = started.elapsed();
+        report("time for one turn as the session grows", latencies.clone());
+        if turns >= 4 {
+            let half = turns / 2;
+            report("first half of the turns", latencies[..half].to_vec());
+            report("second half of the turns", latencies[half..].to_vec());
+        }
+        let after = self.usage(id)?;
+        let journal_after = fs::metadata(self.paths.journal_file(id))?.len();
+        println!(
+            "{:<44} {:>12.1} MiB  +{} KiB journal, {} fds, {} turns in {:.3}s",
+            "memory after a long session (PSS)",
+            after.memory_kib as f64 / 1024.0,
+            journal_after.saturating_sub(journal_before) / 1024,
+            after.fds,
+            turns,
+            elapsed.as_secs_f64()
+        );
+        println!(
+            "{:<44} {:>12.1} KiB  over {} turns",
+            "memory growth per turn",
+            (after.memory_kib as f64 - before.memory_kib as f64) / turns as f64,
+            turns
+        );
+        Ok(())
+    }
+
+    async fn journal(&self, id: &SessionId, session: &SessionConnection, mb: u64) -> Result<()> {
+        let filler = "x".repeat(16 * 1024);
+        let target = mb * 1024 * 1024;
+        let path = self.paths.journal_file(id);
+        let updates = target.div_ceil(filler.len() as u64);
+        for update in 0..updates {
+            session
+                .rpc
+                .call::<Value>(
+                    session_methods::UPDATE,
+                    json!({"title": format!("{update}:{}", filler)}),
+                )
+                .await?;
+        }
+        let compacted = fs::metadata(&path)?.len();
+        println!(
+            "{:<44} {:>12.1} MiB  after {} MiB of superseded updates",
+            "journal after compaction",
+            compacted as f64 / 1024.0 / 1024.0,
+            mb
+        );
+
+        let broker = self.endpoint.connect().await?;
+        broker.stop(id.as_str()).await?;
+        let started = Instant::now();
+        let restarted = self.attach(id).await?;
+        Live::subscribe(&restarted.rpc).await?;
+        println!(
+            "{:<44} {:>12.3} ms",
+            "restart with a compacted journal",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
     }
 
     async fn fan_out(&self, id: &SessionId, sender: &SessionConnection, args: &Args) -> Result<()> {
@@ -241,13 +344,18 @@ async fn main() -> Result<()> {
         runtime_dir: home.path().join("run/rholet"),
     };
     fs::write(home.path().join("bench.ts"), PLUGIN)?;
-    let config = serde_json::json!({
+    let mut config = serde_json::json!({
         "model": "bench/x",
         "plugins": {
             "bench": {"path": "../../bench.ts", "config": {}},
             "permissions": {"config": {"mode": "auto"}},
         }
     });
+    if let Some(max_tokens) = args.context_tokens {
+        config["plugins"]["context"] = serde_json::json!({
+            "config": {"max_tokens": max_tokens, "keep_tokens": (max_tokens / 4).max(1)}
+        });
+    }
     fs::write(paths.config_file(), serde_json::to_string_pretty(&config)?)?;
     let wrapper = write_wrapper(home.path(), &rh)?;
     let bench = Bench {
