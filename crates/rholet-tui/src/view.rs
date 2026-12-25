@@ -374,14 +374,15 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(shown).block(border.border_style(DIM)), input);
 
     let selected = app.selected_suggestion();
+    let visible_rows = hints.height as usize;
     let first = selected
-        .saturating_sub(suggestion_rows / 2)
-        .min(suggestions.len().saturating_sub(suggestion_rows));
+        .saturating_sub(visible_rows / 2)
+        .min(suggestions.len().saturating_sub(visible_rows));
     let hint_lines = suggestions
         .iter()
         .enumerate()
         .skip(first)
-        .take(suggestion_rows)
+        .take(visible_rows)
         .map(|(i, c)| {
             let chosen = i == selected;
             let name = format!("/{:<12}", c.name);
@@ -680,6 +681,23 @@ mod tests {
         assert!(f.screen().contains("→ /zzz"));
         f.key(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(f.app.editor.text(), "/zzz ");
+    }
+
+    #[tokio::test]
+    async fn the_selected_command_stays_visible_in_a_short_terminal() {
+        let mut f = Fixture::new(50, 8).await;
+        let commands = json!([
+            {"name": "aaa", "description": "First", "plugin": "commands"},
+            {"name": "zzz", "description": "Last", "plugin": "commands"}
+        ]);
+        f.app
+            .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
+        f.type_text("/");
+        for _ in 0..5 {
+            f.key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(f.app.selected_suggestion(), 5);
+        assert!(f.screen().contains("→ /zzz"));
     }
 
     #[tokio::test]
