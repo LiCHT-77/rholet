@@ -20,6 +20,10 @@
           ./Cargo.toml
           ./Cargo.lock
           ./rustfmt.toml
+          ./LICENSE-APACHE
+          ./LICENSE-MIT
+          ./about.hbs
+          ./about.toml
           ./crates
           ./plugins
           ./sdk
@@ -33,6 +37,26 @@
           procps
           tmux
         ];
+
+      thirdPartyLicenses =
+        pkgs:
+        pkgs.stdenvNoCC.mkDerivation {
+          name = "rholet-third-party-licenses";
+          src = rustSource;
+          cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.cargo-about
+            pkgs.rustPlatform.cargoSetupHook
+          ];
+          buildPhase = ''
+            cargo about generate --offline --locked --fail -m crates/rh/Cargo.toml about.hbs -o $out
+            cat $NIX_BUILD_TOP/cargo-vendor-dir/aws-lc-sys-*/aws-lc/LICENSE >> $out
+            tar -xOf ${pkgs.musl.src} musl-${pkgs.musl.version}/COPYRIGHT >> $out
+          '';
+          dontInstall = true;
+          dontFixup = true;
+        };
 
       rholet =
         pkgs:
@@ -49,7 +73,11 @@
           dontCargoUseSystemLibs = true;
           cargoBuildFlags = [ "--package=rh" ];
           doCheck = false;
-          postInstall = lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+          postInstall = ''
+            install -Dm644 -t $out/share/doc/rholet LICENSE-APACHE LICENSE-MIT
+            install -Dm644 ${thirdPartyLicenses pkgs.buildPackages} $out/share/doc/rholet/THIRD-PARTY-LICENSES
+          ''
+          + lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
             export HOME=$TMPDIR
             for shell in bash fish zsh; do
               installShellCompletion --cmd rh --$shell <($out/bin/rh completions $shell)
@@ -73,6 +101,7 @@
         pkgs:
         {
           default = rholet pkgs;
+          licenses = thirdPartyLicenses pkgs;
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           static = rholet pkgs.pkgsStatic;
