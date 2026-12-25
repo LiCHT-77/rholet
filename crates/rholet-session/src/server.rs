@@ -336,11 +336,11 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
                     session
                         .hub
                         .wait_for(|s| {
-                            if let Some(error) = &s.persistence_error {
-                                return persistence_failure(error);
-                            }
                             if s.queue.iter().any(|prompt| prompt.id == prompt_id) {
-                                return None;
+                                return s
+                                    .persistence_error
+                                    .as_deref()
+                                    .and_then(|error| persistence_failure(error));
                             }
                             let Some(message) = s
                                 .messages
@@ -363,11 +363,17 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
                                     turn_id: None,
                                 });
                             };
-                            s.turn_outcomes.get(&turn_id).map(|outcome| WaitResult {
-                                outcome: Some(outcome.clone()),
-                                text: s.final_text_for_turn(&turn_id),
-                                turn_id: Some(turn_id.clone()),
-                            })
+                            if let Some(outcome) = s.turn_outcomes.get(&turn_id) {
+                                return Some(WaitResult {
+                                    outcome: Some(outcome.clone()),
+                                    text: s.final_text_for_turn(&turn_id),
+                                    turn_id: Some(turn_id.clone()),
+                                });
+                            }
+                            if let Some(error) = &s.persistence_error {
+                                return persistence_failure(error);
+                            }
+                            None
                         })
                         .await
                 }
