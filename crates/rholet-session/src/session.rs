@@ -132,20 +132,20 @@ impl Session {
         }
     }
 
-    pub fn cancel(&self, clear_queue: bool) -> bool {
+    pub fn cancel(&self, clear_queue: bool) -> Result<bool, String> {
         if clear_queue {
             for prompt in self.hub.read(|s| s.queue.clone()) {
-                let _ = self.hub.commit(Event::PromptDequeued {
+                self.hub.commit(Event::PromptDequeued {
                     prompt_id: prompt.id,
                     turn_id: None,
-                });
+                })?;
             }
         }
         let turn = self.turn.lock().unwrap().clone();
         if let Some(turn) = &turn {
             turn.cancel.cancel();
         }
-        turn.is_some()
+        Ok(turn.is_some())
     }
 
     pub fn update(&self, UpdateParams { title, model }: UpdateParams) -> RpcResult<()> {

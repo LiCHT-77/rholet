@@ -295,7 +295,7 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
         methods::PROMPT => done(session.prompt(parse_params(params)?).await?),
         methods::CANCEL => {
             let params: rholet_protocol::method::CancelParams = parse_params(params)?;
-            done(json!({"cancelled": session.cancel(params.clear_queue)}))
+            done(json!({"cancelled": session.cancel(params.clear_queue).map_err(ErrorObject::internal)?}))
         }
         methods::UPDATE => done(session.update(parse_params(params)?)?),
         methods::WAIT => {

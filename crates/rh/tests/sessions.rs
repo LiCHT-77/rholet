@@ -125,6 +125,16 @@ async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
         home.json(&["list", "--json"]).await[0]["status"] == "failed"
     })
     .await;
+    let cancel = session
+        .rpc
+        .call::<Value>("session.cancel", json!({"clear_queue": true}))
+        .await
+        .unwrap_err();
+    assert!(
+        cancel.message.contains("journal is unusable"),
+        "{}",
+        cancel.message
+    );
 
     home.ok(&["stop", id.as_str()]).await;
     let (_, events) = rholet_store::Journal::open(&home.paths().journal_file(&id)).unwrap();
