@@ -160,6 +160,7 @@ pub async fn discover_provider(
     for spec in &specs {
         let result = host.load(spec.clone(), info(spec, &config, paths, &cwd)).await;
         if let Err(e) = result {
+            ops.registry.lock().unwrap().remove_plugin(&spec.manifest.name);
             load_errors.push((spec.manifest.name.clone(), e));
         }
     }
