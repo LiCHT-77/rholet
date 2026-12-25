@@ -278,7 +278,7 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
         }
         methods::EVENTS => {
             let params: EventsParams = parse_params(params)?;
-            match session.hub.events_after(params.after.unwrap_or(0), params.limit) {
+            match session.hub.events_after(params.after, params.limit) {
                 Ok(page) => done(page),
                 Err(error) => Err(ErrorObject::internal(error)),
             }

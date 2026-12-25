@@ -167,12 +167,10 @@ async fn durable_events_can_be_replayed_for_resynchronization() {
     let mut client = home.session().await;
     assert_eq!(client.ask("one").await, "echo: one");
 
-    let first = client
-        .call("session.events", json!({"after": 0, "limit": 1}))
-        .await;
+    let first = client.call("session.events", json!({"limit": 1})).await;
     assert_eq!(first["events"].as_array().unwrap().len(), 1);
     assert_eq!(first["has_more"], true);
-    let cursor = first["next_after"].as_u64().unwrap();
+    let cursor = first["next_after"].as_str().unwrap().to_owned();
 
     let rest = client
         .call("session.events", json!({"after": cursor, "limit": 1000}))

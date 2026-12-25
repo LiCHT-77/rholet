@@ -376,7 +376,9 @@ export interface Sessions {
 
 export interface SessionConnection {
   /** Public session RPC. `session.events` with `{ after, limit }` replays durable state transitions
-   * after a missed notification; volatile streaming text is intentionally not replayable. */
+   * after a missed notification; pass the opaque `next_after` cursor returned by the previous page.
+   * If journal compaction resets it, `cursor_reset` is true and the page restarts from the current
+   * generation. Volatile streaming text is intentionally not replayable. */
   call<T = any>(method: string, params?: Json | object, options?: CallOptions): Promise<T>;
   /** Events after a `session.subscribe` call. Ends when the session stops. */
   events(options?: CallOptions): AsyncIterable<SessionEvent>;

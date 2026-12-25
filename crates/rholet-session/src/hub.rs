@@ -125,10 +125,11 @@ impl Hub {
             };
             if large && worth_rewriting && inner.state.status() == SessionStatus::Idle {
                 let events = compact_events(&inner.state, inner.seq, envelope.at);
-                if let Some(journal) = inner.journal.as_mut()
-                    && let Err(e) = journal.rewrite(&events)
-                {
-                    tracing::error!("cannot compact the journal: {e:#}");
+                if let Some(journal) = inner.journal.as_mut() {
+                    let generation = journal.generation() + 1;
+                    if let Err(e) = journal.rewrite(&events, generation) {
+                        tracing::error!("cannot compact the journal: {e:#}");
+                    }
                 }
             }
             self.index_dirty.notify_one();
@@ -215,15 +216,28 @@ impl Hub {
 
     /// Durable events after a cursor, replayed from the journal. Streaming deltas and other
     /// volatile events are intentionally absent; state transitions are the resynchronization primitive.
-    pub fn events_after(&self, after: u64, limit: Option<usize>) -> Result<EventsPage, String> {
+    pub fn events_after(
+        &self,
+        after: Option<rholet_protocol::EventCursor>,
+        limit: Option<usize>,
+    ) -> Result<EventsPage, String> {
         let limit = limit.unwrap_or(100).clamp(1, 1000);
-        let (events, has_more) = Journal::events_after(&self.journal_path, after, limit, HISTORY_BUDGET)
-            .map_err(|e| format!("cannot read the session journal: {e:#}"))?;
-        let next_after = has_more.then(|| events.last().map(|event| event.seq)).flatten();
+        let (events, has_more, generation, cursor_reset) =
+            Journal::events_after(&self.journal_path, after, limit, HISTORY_BUDGET)
+                .map_err(|e| format!("cannot read the session journal: {e:#}"))?;
+        let sequence = events.last().map_or_else(
+            || {
+                after
+                    .filter(|_| !cursor_reset)
+                    .map_or(0, |cursor| cursor.sequence)
+            },
+            |event| event.seq,
+        );
         Ok(EventsPage {
             events,
             has_more,
-            next_after,
+            next_after: rholet_protocol::EventCursor::new(generation, sequence),
+            cursor_reset,
         })
     }
 
@@ -514,8 +528,18 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let lines = text.lines().count();
         assert!(lines < 20, "the journal still has {lines} lines");
-        let (_, events) = Journal::open(&path).unwrap();
+        let (journal, events) = Journal::open(&path).unwrap();
+        assert!(journal.generation() >= 1);
         assert_eq!(rholet_store::journal::fold(&events), Some(hub.snapshot().state));
+
+        let replay = hub
+            .events_after(Some(rholet_protocol::EventCursor::new(0, 1)), Some(2))
+            .unwrap();
+        assert!(replay.cursor_reset);
+        assert!(matches!(replay.events[0].event, Event::SessionCreated { .. }));
+        assert_eq!(replay.next_after.generation, journal.generation());
+        let continuation = hub.events_after(Some(replay.next_after), Some(20)).unwrap();
+        assert!(!continuation.cursor_reset);
     }
 
     #[test]

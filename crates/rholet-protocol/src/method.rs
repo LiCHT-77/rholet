@@ -125,11 +125,60 @@ pub struct WaitParams {
     pub prompt_id: Option<PromptId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventCursor {
+    pub generation: u64,
+    pub sequence: u64,
+}
+
+impl EventCursor {
+    pub fn new(generation: u64, sequence: u64) -> Self {
+        Self { generation, sequence }
+    }
+}
+
+impl std::fmt::Display for EventCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.generation, self.sequence)
+    }
+}
+
+impl std::str::FromStr for EventCursor {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (generation, sequence) = text
+            .split_once(':')
+            .ok_or_else(|| "an event cursor is written as generation:sequence".to_owned())?;
+        Ok(Self {
+            generation: generation
+                .parse()
+                .map_err(|_| "an event cursor has an invalid generation".to_owned())?,
+            sequence: sequence
+                .parse()
+                .map_err(|_| "an event cursor has an invalid sequence".to_owned())?,
+        })
+    }
+}
+
+impl Serialize for EventCursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for EventCursor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct EventsParams {
-    /// Return durable events with a sequence number above this cursor.
-    pub after: Option<u64>,
+    /// Return durable events after this opaque cursor. Omit it to replay the current journal generation.
+    pub after: Option<EventCursor>,
     /// Maximum number of events. The server may return fewer to stay within the wire size limit.
     pub limit: Option<usize>,
 }
@@ -139,9 +188,12 @@ pub struct EventsPage {
     /// Durable events in ascending sequence order. Volatile streaming events are not replayable.
     pub events: Vec<crate::EventEnvelope>,
     pub has_more: bool,
-    /// Pass this sequence number as `after` to fetch the next page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_after: Option<u64>,
+    /// Pass this opaque cursor as `after` to fetch the next page.
+    pub next_after: EventCursor,
+    /// True when `after` belonged to a journal generation replaced by compaction. In that case this
+    /// page restarts at the beginning of the current generation instead of silently skipping or
+    /// replaying events under a stale sequence number.
+    pub cursor_reset: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

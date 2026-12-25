@@ -217,11 +217,10 @@ impl Session {
                             &listener.plugin,
                             rholet_protocol::NoticeLevel::Warning,
                             format!(
-                                "the {} event listener missed {} at sequence {}: {e}; resynchronize with session.events using after={}",
+                                "the {} event listener missed {} at sequence {}: {e}; resynchronize by replaying session.events from the beginning",
                                 listener.offer.name,
                                 event.event.kind(),
-                                event.seq,
-                                event.seq.saturating_sub(1)
+                                event.seq
                             ),
                         );
                     }
@@ -412,11 +411,10 @@ impl Session {
                                         &listener.plugin,
                                         rholet_protocol::NoticeLevel::Warning,
                                         format!(
-                                            "the {} event listener is too slow and missed {} at sequence {}; resynchronize with session.events using after={}",
+                                            "the {} event listener is too slow and missed {} at sequence {}; resynchronize by replaying session.events from the beginning",
                                             listener.offer.name,
                                             event.event.kind(),
-                                            event.seq,
-                                            event.seq.saturating_sub(1)
+                                            event.seq
                                         ),
                                     );
                                 }
