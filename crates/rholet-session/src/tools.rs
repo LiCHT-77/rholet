@@ -115,7 +115,9 @@ impl Session {
             output: String::new(),
             content: Vec::new(),
         };
-        self.hub.commit(Event::ToolStarted { run });
+        self.hub
+            .commit(Event::ToolStarted { run })
+            .map_err(PluginError::new)?;
         let (status, content) = match ready {
             Err(finished) => finished,
             Ok(tool) => match self.permit(&call, &title, access, cancel).await {
@@ -128,7 +130,8 @@ impl Session {
         } else {
             (status, content)
         };
-        self.finish_tool(&call.id, status, content.clone());
+        self.finish_tool(&call.id, status, content.clone())
+            .map_err(PluginError::new)?;
         if status == ToolStatus::Cancelled {
             return Err(PluginError::aborted());
         }
@@ -216,11 +219,16 @@ impl Session {
                 .unwrap_or_else(now_ms),
         };
         let waiting = ToolStatus::AwaitingApproval;
-        self.hub.commit(Event::ToolStatusChanged {
-            call_id: call.id.clone(),
-            status: waiting,
-        });
-        let answer = self.request_approval(approval, cancel).await;
+        self.hub
+            .commit(Event::ToolStatusChanged {
+                call_id: call.id.clone(),
+                status: waiting,
+            })
+            .map_err(|error| message(ToolStatus::Failed, error))?;
+        let answer = self
+            .request_approval(approval, cancel)
+            .await
+            .map_err(|error| message(ToolStatus::Failed, error))?;
         let answer = answer.ok_or_else(|| message(ToolStatus::Cancelled, "cancelled by the user"))?;
         if let Some(policy) = policy.filter(|p| p.offer.handlers.contains_key("resolved")) {
             let mut resolved = request;
@@ -245,10 +253,12 @@ impl Session {
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Finished {
-        self.hub.commit(Event::ToolStatusChanged {
+        if let Err(error) = self.hub.commit(Event::ToolStatusChanged {
             call_id: call.id.clone(),
             status: ToolStatus::Running,
-        });
+        }) {
+            return message(ToolStatus::Failed, error);
+        }
         let args = json!({"input": call.input, "call_id": call.id});
         let output = self.invoke(tool, "run", args, cancel).await;
         let output = output.and_then(|value| match value {
@@ -291,7 +301,12 @@ impl Session {
         )
     }
 
-    pub fn finish_tool(&self, call_id: &CallId, status: ToolStatus, content: Vec<Block>) {
+    pub fn finish_tool(
+        &self,
+        call_id: &CallId,
+        status: ToolStatus,
+        content: Vec<Block>,
+    ) -> Result<bool, String> {
         self.outputs.lock().unwrap().remove(call_id);
         self.hub.commit_if(|s| {
             let open = s.tool(call_id).is_some_and(|run| !run.status.is_finished());
@@ -300,7 +315,7 @@ impl Session {
                 status,
                 content,
             })
-        });
+        })
     }
 
     pub fn open_calls(&self) -> Vec<ToolCall> {
@@ -356,9 +371,9 @@ impl Session {
         for (run, started) in open {
             let call_id = run.call_id.clone();
             if !started {
-                self.hub.commit(Event::ToolStarted { run });
+                let _ = self.hub.commit(Event::ToolStarted { run });
             }
-            self.finish_tool(&call_id, status, vec![Block::Text { text: reason.into() }]);
+            let _ = self.finish_tool(&call_id, status, vec![Block::Text { text: reason.into() }]);
         }
     }
 }

@@ -24,6 +24,9 @@ pub enum SessionStatus {
     Idle,
     Running,
     WaitingApproval,
+    /// The in-memory session can no longer be trusted because its journal rejected a write.
+    /// Restarting the session process restores the last persisted state.
+    Failed,
     Stopped,
 }
 
@@ -80,6 +83,12 @@ pub struct ChatMessage {
     pub role: Role,
     pub blocks: Vec<Block>,
     pub created_at: u64,
+    /// The queued prompt this user message was made from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<PromptId>,
+    /// The turn in which this message was consumed or generated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,7 +176,14 @@ pub enum TurnOutcome {
     Completed,
     Cancelled,
     Interrupted,
-    Failed { error: String },
+    /// The loop stopped before the request was fully processed, for example at a step or
+    /// output-token limit. `reason` is stable machine-readable text such as `max_steps`.
+    Incomplete {
+        reason: String,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,7 +235,15 @@ pub struct SessionState {
     #[serde(flatten)]
     pub meta: SessionMeta,
     pub turn: Option<TurnId>,
+    #[serde(default)]
+    pub last_turn: Option<TurnId>,
     pub last_outcome: Option<TurnOutcome>,
+    /// Outcomes by turn, so a client can correlate a prompt with its own turn even when a
+    /// later turn has already finished.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turn_outcomes: BTreeMap<TurnId, TurnOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_error: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolRun>,
     pub approvals: Vec<Approval>,
@@ -236,6 +260,24 @@ pub struct Snapshot {
     pub seq: u64,
     pub status: SessionStatus,
     pub state: SessionState,
+    /// Whether older messages were omitted to keep this snapshot within the wire size limit.
+    #[serde(default)]
+    pub has_history: bool,
+    /// Pass this message id as `before` to `session.history` for the omitted older messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_before: Option<MessageId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryPage {
+    /// Messages in ascending order, ending immediately before the requested cursor.
+    pub messages: Vec<ChatMessage>,
+    /// Tool runs referenced by the returned messages.
+    pub tools: Vec<ToolRun>,
+    pub has_more: bool,
+    /// Pass this message id as `before` to fetch the next older page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<MessageId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

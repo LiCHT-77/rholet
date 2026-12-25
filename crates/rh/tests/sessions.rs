@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use rholet_protocol::{Event, SessionStatus, ToolStatus, TurnOutcome};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 #[tokio::test]
@@ -86,6 +86,167 @@ async fn an_approval_survives_a_crash_and_the_turn_continues_with_the_answer() {
     assert_eq!(home.read("crash.txt").unwrap(), "yes\n");
     assert_eq!(client.state().last_outcome, Some(TurnOutcome::Completed));
     assert_eq!(client.state().tools.len(), 1);
+}
+
+#[tokio::test]
+async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let broker = home.endpoint_with_file_size_limit(1).connect().await.unwrap();
+    let id = broker
+        .create(rholet_protocol::method::CreateParams {
+            cwd: Some(home.project().to_str().unwrap().to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let session = broker.attach(id.as_str()).await.unwrap();
+    session
+        .rpc
+        .call::<Value>(
+            r#"session.prompt"#,
+            json!({"text": r#"call write {"path": "x", "content": "1"}"#}),
+        )
+        .await
+        .unwrap();
+    let waited = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.rpc.call::<Value>("session.wait", json!({})),
+    )
+    .await
+    .expect("the failure does not hang the caller")
+    .unwrap();
+    assert_eq!(waited["outcome"]["type"], "failed");
+    assert!(waited["outcome"]["error"].as_str().unwrap().contains("journal"));
+    let snapshot = session.rpc.call::<Value>("session.get", json!({})).await.unwrap();
+    assert_eq!(snapshot["status"], "failed");
+    assert!(snapshot["state"]["persistence_error"].is_string());
+    assert!(!exists(home.project().join("x")));
+    eventually("the failure is visible to the CLI", async || {
+        home.json(&["list", "--json"]).await[0]["status"] == "failed"
+    })
+    .await;
+
+    home.ok(&["stop", id.as_str()]).await;
+    let (_, events) = rholet_store::Journal::open(&home.paths().journal_file(&id)).unwrap();
+    let persisted = rholet_store::journal::fold(&events).unwrap();
+    assert_eq!(
+        persisted.queue.len(),
+        1,
+        "the unconsumed prompt remains journaled"
+    );
+    assert!(
+        persisted
+            .messages
+            .iter()
+            .all(|m| m.role != rholet_protocol::Role::Assistant),
+        "the assistant message that could not be saved is absent"
+    );
+
+    let restored = home.attach(&id).await;
+    eventually("the journaled prompt resumes after restart", async || {
+        exists(home.project().join("x"))
+    })
+    .await;
+    let completed = restored.call("session.wait", json!({})).await;
+    assert_eq!(completed["outcome"]["type"], "completed");
+}
+
+#[tokio::test]
+async fn durable_events_can_be_replayed_for_resynchronization() {
+    let home = Home::new("{}").await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("one").await, "echo: one");
+
+    let first = client
+        .call("session.events", json!({"after": 0, "limit": 1}))
+        .await;
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["has_more"], true);
+    let cursor = first["next_after"].as_u64().unwrap();
+
+    let rest = client
+        .call("session.events", json!({"after": cursor, "limit": 1000}))
+        .await;
+    let mut seqs = vec![first["events"][0]["seq"].as_u64().unwrap()];
+    seqs.extend(
+        rest["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["seq"].as_u64().unwrap()),
+    );
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!seqs.windows(2).any(|pair| pair[0] == pair[1]));
+    let types: Vec<_> = rest["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert!(types.contains(&"turn.finished"));
+    assert!(types.contains(&"message.finished"));
+    assert!(!types.contains(&"message.delta"));
+}
+
+#[tokio::test]
+async fn prompts_are_correlated_with_the_turn_that_consumed_them() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    let first = client.prompt("slow").await["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .until(|e| matches!(e, Event::PromptDequeued { turn_id: Some(_), .. }))
+        .await;
+    let second = client.prompt("next").await["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.call("session.cancel", json!({"clear_queue": false})).await;
+    client
+        .until(|e| {
+            matches!(
+                e,
+                Event::TurnFinished {
+                    outcome: TurnOutcome::Cancelled,
+                    ..
+                }
+            )
+        })
+        .await;
+    client
+        .until(|e| {
+            matches!(
+                e,
+                Event::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )
+        })
+        .await;
+
+    let users: Vec<_> = client
+        .state()
+        .messages
+        .iter()
+        .filter(|m| m.role == rholet_protocol::Role::User)
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0].prompt_id.as_ref().unwrap().as_str(), first);
+    assert_eq!(users[1].prompt_id.as_ref().unwrap().as_str(), second);
+    let first_turn = users[0].turn_id.clone().unwrap();
+    let second_turn = users[1].turn_id.clone().unwrap();
+    assert_ne!(first_turn, second_turn);
+
+    let first_wait = client.call("session.wait", json!({"prompt_id": first})).await;
+    assert_eq!(first_wait["turn_id"], json!(first_turn.as_str()));
+    assert_eq!(first_wait["outcome"]["type"], "cancelled");
+    let second_wait = client.call("session.wait", json!({"prompt_id": second})).await;
+    assert_eq!(second_wait["turn_id"], json!(second_turn.as_str()));
+    assert_eq!(second_wait["outcome"]["type"], "completed");
+    assert_eq!(second_wait["text"], "echo: next");
 }
 
 #[tokio::test]

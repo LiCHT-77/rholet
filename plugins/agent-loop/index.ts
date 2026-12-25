@@ -42,21 +42,27 @@ export default definePlugin((rholet) => {
     if (text) rholet.updateSession({ title: [...text].slice(0, TITLE_LENGTH).join("") });
   };
 
+  const incomplete = (reason: string): never => {
+    throw Object.assign(new Error(reason), { name: "TurnIncompleteError" });
+  };
+
   rholet.loop.register({
     async run(turn) {
       if (!rholet.session.title) setTitle(turn);
       await runTools(turn, openCalls(turn));
       for (let step = 0; step < max_steps; step++) {
         const message = await generate(turn);
-        const calls = openCalls(turn);
-        await runTools(turn, calls);
         if (message.stop_reason === "max_tokens") {
           rholet.ui.notify("the response was cut off at the output token limit", "warning");
+          incomplete("max_tokens");
         }
+        const calls = openCalls(turn);
+        await runTools(turn, calls);
         const steered = await turn.takeQueued();
         if (calls.length === 0 && steered === 0) return;
       }
       rholet.ui.notify(`stopped after ${max_steps} steps`, "warning");
+      incomplete("max_steps");
     },
   });
 });

@@ -367,6 +367,7 @@ fn status_line(app: &App) -> Line<'static> {
             spans.push(match live.0.status {
                 SessionStatus::Running => format!("{} working", SPINNER[app.frame % SPINNER.len()]).yellow(),
                 SessionStatus::WaitingApproval => "? approval".magenta(),
+                SessionStatus::Failed => "journal failed; restart the session".red(),
                 SessionStatus::Idle | SessionStatus::Stopped => "idle".green(),
             });
         }
@@ -493,6 +494,7 @@ fn draw_overlay(overlay: &mut Overlay, frame: &mut Frame, area: Rect) {
                     SessionStatus::Idle => "idle".green(),
                     SessionStatus::Running => "running".yellow(),
                     SessionStatus::WaitingApproval => "approval".magenta(),
+                    SessionStatus::Failed => "failed".red(),
                     SessionStatus::Stopped => Span::styled("stopped", DIM),
                 };
                 let padding = " ".repeat(10 - status.content.width());
@@ -568,6 +570,8 @@ mod tests {
                 seq: 0,
                 status: SessionStatus::Idle,
                 state,
+                has_history: false,
+                history_before: None,
             };
             app.on_message(Message::Snapshot(Box::new(snapshot), rpc));
             assert!(server.rx.recv().await.unwrap().contains("command.list"));

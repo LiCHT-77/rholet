@@ -8,7 +8,10 @@ use rholet_client::{LocalBroker, Wire, broker::StartReport, rpc::answer};
 use rholet_plugin::Activate;
 use rholet_protocol::{
     Decision, ErrorObject, Event, Message, RpcResult, SessionId, ToolStatus, TurnId, TurnOutcome,
-    method::{CommandParams, DiscoverResult, PluginCallParams, PluginParams, WaitResult, session as methods},
+    method::{
+        CommandParams, DiscoverResult, EventsParams, HistoryParams, PluginCallParams, PluginParams,
+        WaitParams, WaitResult, session as methods,
+    },
     rpc::parse_params,
 };
 use rholet_store::{Journal, Paths, SessionLock, journal::fold, paths::create_runtime_dir};
@@ -73,6 +76,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         streams: Default::default(),
         outputs: Default::default(),
         connections: Default::default(),
+        event_lanes: Default::default(),
         context_cover: Default::default(),
         flushes,
         listening: Notify::new(),
@@ -84,10 +88,13 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
     if session.hub.read(|s| s.meta.model.is_none())
         && let Some(model) = session.config().model.clone()
     {
-        session.hub.commit(Event::SessionUpdated {
-            title: None,
-            model: Some(model),
-        });
+        session
+            .hub
+            .commit(Event::SessionUpdated {
+                title: None,
+                model: Some(model),
+            })
+            .map_err(|e| anyhow::anyhow!(e))?;
     }
     let resumed = recover(&session);
 
@@ -109,7 +116,7 @@ fn recover(session: &Session) -> Option<TurnId> {
             waiting = true;
         } else {
             let approval_id = approval.id.clone();
-            session.hub.commit(Event::ApprovalResolved {
+            let _ = session.hub.commit(Event::ApprovalResolved {
                 approval_id,
                 decision: Decision::Deny,
             });
@@ -117,7 +124,7 @@ fn recover(session: &Session) -> Option<TurnId> {
     }
     let reason = "the session process stopped while this ran, so its effects are unknown";
     for run in state.tools.iter().filter(|run| run.status == ToolStatus::Running) {
-        session.finish_tool(&run.call_id, ToolStatus::Interrupted, vec![text_block(reason)]);
+        let _ = session.finish_tool(&run.call_id, ToolStatus::Interrupted, vec![text_block(reason)]);
     }
     let turn_id = state.turn?;
     if waiting {
@@ -127,7 +134,7 @@ fn recover(session: &Session) -> Option<TurnId> {
         ToolStatus::Interrupted,
         "the session process stopped before this ran",
     );
-    session.hub.commit(Event::TurnFinished {
+    let _ = session.hub.commit(Event::TurnFinished {
         turn_id,
         outcome: TurnOutcome::Interrupted,
     });
@@ -142,13 +149,7 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     let shutdown = session.shutdown.clone();
     let turns = tokio::spawn(session.clone().run_turns(resumed));
     tokio::spawn(keep_index(session.clone()));
-    tokio::spawn({
-        let session = session.clone();
-        async move {
-            session.listening.notified().await;
-            session.dispatch_events();
-        }
-    });
+    session.dispatch_events();
     if session
         .available()
         .iter()
@@ -266,6 +267,22 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
     match method.as_str() {
         methods::DISCOVER => done(DiscoverResult::new(methods::ALL)),
         methods::GET => done(session.hub.snapshot()),
+        methods::HISTORY => {
+            let params: HistoryParams = parse_params(params)?;
+            match session.hub.history(params.before.as_ref(), params.limit) {
+                Some(page) => done(page),
+                None => Err(ErrorObject::invalid_params(
+                    "before does not name a message in this session",
+                )),
+            }
+        }
+        methods::EVENTS => {
+            let params: EventsParams = parse_params(params)?;
+            match session.hub.events_after(params.after.unwrap_or(0), params.limit) {
+                Ok(page) => done(page),
+                Err(error) => Err(ErrorObject::internal(error)),
+            }
+        }
         methods::SUMMARY => done(session.hub.summary()),
         methods::SUBSCRIBE => Err(ErrorObject::new(
             ErrorObject::INVALID_REQUEST,
@@ -282,11 +299,80 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
         }
         methods::UPDATE => done(session.update(parse_params(params)?)?),
         methods::WAIT => {
-            session.hub.idle().await;
-            done(session.hub.read(|s| WaitResult {
-                outcome: s.last_outcome.clone(),
-                text: s.final_text(),
-            }))
+            let params: WaitParams = parse_params(params)?;
+            let persistence_failure = |error: &str| {
+                Some(WaitResult {
+                    outcome: Some(TurnOutcome::Failed {
+                        error: format!("the session journal is unusable: {error}"),
+                    }),
+                    text: None,
+                    turn_id: None,
+                })
+            };
+            let result = match params.prompt_id {
+                None => {
+                    session
+                        .hub
+                        .wait_for(|s| {
+                            if let Some(error) = &s.persistence_error {
+                                return persistence_failure(error);
+                            }
+                            (s.status() == rholet_protocol::SessionStatus::Idle).then(|| {
+                                let turn_id = s.last_turn.clone();
+                                let text = turn_id
+                                    .as_ref()
+                                    .and_then(|id| s.final_text_for_turn(id))
+                                    .or_else(|| s.final_text());
+                                WaitResult {
+                                    outcome: s.last_outcome.clone(),
+                                    text,
+                                    turn_id,
+                                }
+                            })
+                        })
+                        .await
+                }
+                Some(prompt_id) => {
+                    session
+                        .hub
+                        .wait_for(|s| {
+                            if let Some(error) = &s.persistence_error {
+                                return persistence_failure(error);
+                            }
+                            if s.queue.iter().any(|prompt| prompt.id == prompt_id) {
+                                return None;
+                            }
+                            let Some(message) = s
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.prompt_id.as_ref() == Some(&prompt_id))
+                            else {
+                                return Some(WaitResult {
+                                    outcome: Some(TurnOutcome::Cancelled),
+                                    text: None,
+                                    turn_id: None,
+                                });
+                            };
+                            let Some(turn_id) = message.turn_id.clone() else {
+                                return Some(WaitResult {
+                                    outcome: Some(TurnOutcome::Failed {
+                                        error: "the prompt is not associated with a turn".into(),
+                                    }),
+                                    text: None,
+                                    turn_id: None,
+                                });
+                            };
+                            s.turn_outcomes.get(&turn_id).map(|outcome| WaitResult {
+                                outcome: Some(outcome.clone()),
+                                text: s.final_text_for_turn(&turn_id),
+                                turn_id: Some(turn_id.clone()),
+                            })
+                        })
+                        .await
+                }
+            };
+            done(result)
         }
         methods::SHUTDOWN => {
             tokio::spawn(async move {

@@ -51,10 +51,16 @@ impl Session {
         loop {
             while self.hub.read(|s| !s.queue.is_empty()) {
                 let turn_id = TurnId::generate();
-                self.hub.commit(Event::TurnStarted {
+                if let Err(error) = self.hub.commit(Event::TurnStarted {
                     turn_id: turn_id.clone(),
-                });
-                self.take_queued();
+                }) {
+                    tracing::error!("cannot start a turn: {error}");
+                    return;
+                }
+                if let Err(error) = self.take_queued(&turn_id) {
+                    tracing::error!("cannot record the queued input: {error}");
+                    return;
+                }
                 self.run_turn(turn_id).await;
             }
             tokio::select! {
@@ -76,14 +82,18 @@ impl Session {
         let outcome = match result {
             _ if cancelled => TurnOutcome::Cancelled,
             Ok(()) => TurnOutcome::Completed,
+            Err(e) if e.name == "TurnIncompleteError" => TurnOutcome::Incomplete { reason: e.message },
             Err(e) => TurnOutcome::Failed { error: e.message },
         };
         self.settle_calls(ToolStatus::Cancelled, "the turn ended before this call ran");
         *self.turn.lock().unwrap() = None;
-        self.hub.commit(Event::TurnFinished {
+        if let Err(error) = self.hub.commit(Event::TurnFinished {
             turn_id: id.clone(),
             outcome: outcome.clone(),
-        });
+        }) {
+            tracing::error!("cannot finish the turn in the journal: {error}");
+            return;
+        }
         let _ = self
             .run_hooks(
                 "turn.after",
@@ -113,7 +123,7 @@ impl Session {
             .map(drop)
     }
 
-    pub fn take_queued(&self) -> usize {
+    pub fn take_queued(&self, turn_id: &TurnId) -> Result<usize, String> {
         let queue = self.hub.read(|s| s.queue.clone());
         for prompt in &queue {
             // The message first: a crash between the two repeats a prompt instead of losing it.
@@ -122,16 +132,19 @@ impl Session {
                 role: Role::User,
                 blocks: prompt.blocks.clone(),
                 created_at: now_ms(),
+                prompt_id: Some(prompt.id.clone()),
+                turn_id: Some(turn_id.clone()),
                 model: None,
                 usage: None,
                 stop_reason: None,
             };
-            self.hub.commit(Event::MessageFinished { message });
+            self.hub.commit(Event::MessageFinished { message })?;
             self.hub.commit(Event::PromptDequeued {
                 prompt_id: prompt.id.clone(),
-            });
+                turn_id: Some(turn_id.clone()),
+            })?;
         }
-        queue.len()
+        Ok(queue.len())
     }
 
     pub async fn build_context(self: &Arc<Self>, cancel: &CancellationToken) -> OpResult {
@@ -167,6 +180,7 @@ impl Session {
         self: &Arc<Self>,
         mut request: GenerateRequest,
         live: bool,
+        turn_id: Option<TurnId>,
         cancel: &CancellationToken,
     ) -> OpResult<ChatMessage> {
         static NEXT_STREAM: AtomicU32 = AtomicU32::new(1);
@@ -190,16 +204,14 @@ impl Session {
             }
             let payload = json!({
                 "model": model, "system": request.system, "messages": request.messages, "tools": request.tools,
+                "max_tokens": request.max_tokens,
             });
             let mut patched = self
                 .run_hooks("model.before", payload, cancel)
                 .await
                 .map_err(PluginError::new)?;
             model = patched["model"].as_str().unwrap_or(&model).to_owned();
-            request = GenerateRequest {
-                max_tokens: request.max_tokens,
-                ..serde_json::from_value(patched.take())?
-            };
+            request = serde_json::from_value(patched.take())?;
         }
         let (provider, name) = model
             .split_once('/')
@@ -211,15 +223,19 @@ impl Session {
             role: Role::Assistant,
             blocks: Vec::new(),
             created_at: now_ms(),
+            prompt_id: None,
+            turn_id,
             model: Some(model.clone()),
             usage: None,
             stop_reason: None,
         };
         let message_id = message.id.clone();
         if live {
-            self.hub.commit(Event::MessageStarted {
-                message: message.clone(),
-            });
+            self.hub
+                .commit(Event::MessageStarted {
+                    message: message.clone(),
+                })
+                .map_err(PluginError::new)?;
         }
         let stream = OpenStream {
             session: self,
@@ -238,9 +254,11 @@ impl Session {
         let error = match result {
             Ok(_) if !message.blocks.is_empty() => {
                 if live {
-                    self.hub.commit(Event::MessageFinished {
-                        message: message.clone(),
-                    });
+                    self.hub
+                        .commit(Event::MessageFinished {
+                            message: message.clone(),
+                        })
+                        .map_err(PluginError::new)?;
                 }
                 return Ok(message);
             }
@@ -260,7 +278,7 @@ impl Session {
             } else {
                 Event::MessageDiscarded { message_id }
             };
-            self.hub.commit(event);
+            self.hub.commit(event).map_err(PluginError::new)?;
         }
         Err(error)
     }

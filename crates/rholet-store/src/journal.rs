@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rholet_protocol::{Event, EventEnvelope, SessionState, SessionSummary, TurnId};
+use rholet_protocol::{Event, EventEnvelope, SessionState, SessionSummary};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -55,12 +55,55 @@ impl Journal {
         self.len
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     pub fn compacted_len(&self) -> u64 {
         self.compacted_len
+    }
+
+    /// Reads complete durable journal entries above a sequence cursor. Volatile events never enter
+    /// the journal, so sequence gaps in the result are normal.
+    pub fn events_after(
+        path: &Path,
+        after: u64,
+        limit: usize,
+        byte_budget: usize,
+    ) -> Result<(Vec<EventEnvelope>, bool)> {
+        let mut file = File::open(path)?;
+        let mut text = Vec::new();
+        file.read_to_end(&mut text)?;
+        let complete = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let mut events = Vec::new();
+        let mut bytes = 1024;
+        let mut has_more = false;
+        for line in text[..complete]
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let envelope: EventEnvelope = serde_json::from_slice(line)
+                .with_context(|| format!("{} is not a journal entry", path.display()))?;
+            if envelope.seq <= after {
+                continue;
+            }
+            let cost = line.len() + 1;
+            if !events.is_empty() && (events.len() >= limit || bytes + cost > byte_budget) {
+                has_more = true;
+                break;
+            }
+            if events.len() >= limit {
+                has_more = true;
+                break;
+            }
+            bytes += cost;
+            events.push(envelope);
+        }
+        Ok((events, has_more))
     }
 
     pub fn rewrite(&mut self, events: &[EventEnvelope]) -> Result<()> {
@@ -166,13 +209,12 @@ pub fn compact_events(state: &SessionState, seq: u64, at: u64) -> Vec<EventEnvel
             .cloned()
             .map(|notice| Event::Notice { notice }),
     );
-    if let Some(outcome) = &state.last_outcome {
-        let turn_id = TurnId::generate();
+    for (turn_id, outcome) in &state.turn_outcomes {
         events.push(Event::TurnStarted {
             turn_id: turn_id.clone(),
         });
         events.push(Event::TurnFinished {
-            turn_id,
+            turn_id: turn_id.clone(),
             outcome: outcome.clone(),
         });
     }
@@ -202,6 +244,7 @@ pub fn summarize(path: &Path) -> Result<Option<SessionSummary>> {
         updated_at: events.last().map_or(0, |e| e.at),
         message_count: state.messages.len() as u64,
         meta: state.meta,
+        persistence_error: None,
     }))
 }
 

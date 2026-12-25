@@ -6,6 +6,8 @@ use serde_json::Value;
 
 pub mod session {
     pub const GET: &str = "session.get";
+    pub const HISTORY: &str = "session.history";
+    pub const EVENTS: &str = "session.events";
     pub const SUMMARY: &str = "session.summary";
     pub const SUBSCRIBE: &str = "session.subscribe";
     pub const UNSUBSCRIBE: &str = "session.unsubscribe";
@@ -29,6 +31,8 @@ pub mod session {
 
     pub const ALL: &[&str] = &[
         GET,
+        HISTORY,
+        EVENTS,
         SUMMARY,
         SUBSCRIBE,
         UNSUBSCRIBE,
@@ -115,9 +119,46 @@ pub struct UpdateParams {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WaitParams {
+    /// Wait for the turn that consumed this prompt, instead of merely waiting for the session to idle.
+    #[serde(default)]
+    pub prompt_id: Option<PromptId>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EventsParams {
+    /// Return durable events with a sequence number above this cursor.
+    pub after: Option<u64>,
+    /// Maximum number of events. The server may return fewer to stay within the wire size limit.
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventsPage {
+    /// Durable events in ascending sequence order. Volatile streaming events are not replayable.
+    pub events: Vec<crate::EventEnvelope>,
+    pub has_more: bool,
+    /// Pass this sequence number as `after` to fetch the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaitResult {
     pub outcome: Option<TurnOutcome>,
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HistoryParams {
+    /// Return messages older than this message id. Without it, return the newest page.
+    pub before: Option<MessageId>,
+    /// Maximum number of messages. The server may return fewer to stay within the wire size limit.
+    pub limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -213,4 +254,6 @@ pub struct SessionSummary {
     pub status: SessionStatus,
     pub updated_at: u64,
     pub message_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_error: Option<String>,
 }

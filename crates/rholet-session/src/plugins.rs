@@ -4,10 +4,11 @@ use rholet_plugin::{
     host::OpResult,
     registry::{Entry, Kind},
 };
-use rholet_protocol::{ErrorObject, Event, NoticeLevel, PluginInfo, PluginState, RpcResult};
+use rholet_protocol::{ErrorObject, Event, EventEnvelope, NoticeLevel, PluginInfo, PluginState, RpcResult};
 use rholet_store::{Config, Index, config::find_project};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 fn info(spec: &PluginSpec, state: PluginState) -> PluginInfo {
@@ -58,7 +59,7 @@ impl Session {
                 (None, true) => PluginState::Inactive,
                 (None, false) => PluginState::Disabled,
             };
-            self.hub.commit_if(|s| {
+            let _ = self.hub.commit_if(|s| {
                 let plugin = info(&spec, state);
                 (!s.plugins.contains(&plugin)).then_some(Event::PluginUpdated { plugin })
             });
@@ -74,7 +75,7 @@ impl Session {
     }
 
     fn set_plugin_state(&self, spec: &PluginSpec, state: PluginState) {
-        self.hub.commit(Event::PluginUpdated {
+        let _ = self.hub.commit(Event::PluginUpdated {
             plugin: info(spec, state),
         });
     }
@@ -177,6 +178,52 @@ impl Session {
     fn forget(&self, name: &str) {
         self.registry.lock().unwrap().remove_plugin(name);
         self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
+        self.event_lanes
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.starts_with(&format!("{name}:")));
+    }
+
+    fn event_lane(self: &Arc<Self>, listener: &Entry) -> mpsc::UnboundedSender<EventEnvelope> {
+        let key = format!("{}:{}:{}", listener.plugin, listener.offer.name, listener.id);
+        let mut lanes = self.event_lanes.lock().unwrap();
+        if let Some(sender) = lanes.get(&key) {
+            return sender.clone();
+        }
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        lanes.insert(key, sender.clone());
+        drop(lanes);
+        let session = self.clone();
+        let listener = listener.clone();
+        tokio::spawn(async move {
+            while let Some(event) = receiver.recv().await {
+                if let Err(e) = session
+                    .invoke(&listener, "run", json!(event.clone()), &session.shutdown)
+                    .await
+                {
+                    tracing::warn!(
+                        plugin = listener.plugin,
+                        seq = event.seq,
+                        kind = event.event.kind(),
+                        "an event listener failed: {e}"
+                    );
+                    if event.event.is_durable() && event.event.kind() != "notice" {
+                        session.notify(
+                            &listener.plugin,
+                            rholet_protocol::NoticeLevel::Warning,
+                            format!(
+                                "the {} event listener missed {} at sequence {}: {e}; resynchronize with session.events using after={}",
+                                listener.offer.name,
+                                event.event.kind(),
+                                event.seq,
+                                event.seq.saturating_sub(1)
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+        sender
     }
 
     async fn unload(&self, name: &str) {
@@ -331,12 +378,9 @@ impl Session {
     }
 
     pub fn dispatch_events(self: &Arc<Self>) {
-        const MAX_LISTENER_INVOCATIONS: usize = 64;
-
         let Some(mut events) = self.hub.tap() else { return };
         let session = self.clone();
         tokio::spawn(async move {
-            let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_LISTENER_INVOCATIONS));
             while let Some(event) = events.recv().await {
                 let kind = event.event.kind();
                 let listeners: Vec<_> = {
@@ -348,20 +392,10 @@ impl Session {
                         .collect()
                 };
                 for listener in listeners {
-                    let Ok(permit) = in_flight.clone().try_acquire_owned() else {
-                        tracing::warn!(
-                            plugin = listener.plugin,
-                            "dropping {kind} because too many event listeners are still running"
-                        );
-                        continue;
-                    };
-                    let (session, event) = (session.clone(), json!(*event));
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Err(e) = session.invoke(&listener, "run", event, &session.shutdown).await {
-                            tracing::warn!(plugin = listener.plugin, "an event listener failed: {e}");
-                        }
-                    });
+                    let lane = session.event_lane(&listener);
+                    if lane.send((*event).clone()).is_err() {
+                        tracing::warn!(plugin = listener.plugin, "cannot queue a plugin event");
+                    }
                 }
             }
         });

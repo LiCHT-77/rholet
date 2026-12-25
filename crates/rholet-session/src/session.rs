@@ -4,8 +4,8 @@ use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::registry::Registry;
 use rholet_plugin::{PluginHost, PluginSpec};
 use rholet_protocol::{
-    Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, MessageId, Notice, NoticeId,
-    NoticeLevel, PromptId, QueuedPrompt, RpcResult, TurnId,
+    Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, EventEnvelope, MessageId,
+    Notice, NoticeId, NoticeLevel, PromptId, QueuedPrompt, RpcResult, TurnId,
     method::{ApprovalParams, CommandInfo, PromptParams, PromptResult, UpdateParams},
     now_ms,
     state::Block,
@@ -35,6 +35,7 @@ pub struct Session {
     pub outputs: Mutex<HashMap<CallId, String>>,
     pub flushes: mpsc::UnboundedSender<CallId>,
     pub connections: Mutex<HashMap<u32, Connection>>,
+    pub event_lanes: Mutex<HashMap<String, mpsc::UnboundedSender<EventEnvelope>>>,
     pub context_cover: Mutex<Option<(u32, MessageId)>>,
     pub listening: Notify,
     pub shutdown: CancellationToken,
@@ -75,7 +76,9 @@ impl Session {
             text: text.into(),
             created_at: now_ms(),
         };
-        self.hub.commit(Event::Notice { notice });
+        if let Err(error) = self.hub.commit(Event::Notice { notice }) {
+            tracing::debug!("cannot record a notice: {error}");
+        }
     }
 
     pub async fn prompt(self: &Arc<Self>, params: PromptParams) -> RpcResult<PromptResult> {
@@ -115,7 +118,9 @@ impl Session {
             blocks,
         };
         let prompt_id = prompt.id.clone();
-        self.hub.commit(Event::PromptQueued { prompt });
+        self.hub
+            .commit(Event::PromptQueued { prompt })
+            .map_err(ErrorObject::internal)?;
         self.work.notify_one();
         Ok(PromptResult::Queued { prompt_id })
     }
@@ -130,7 +135,10 @@ impl Session {
     pub fn cancel(&self, clear_queue: bool) -> bool {
         if clear_queue {
             for prompt in self.hub.read(|s| s.queue.clone()) {
-                self.hub.commit(Event::PromptDequeued { prompt_id: prompt.id });
+                let _ = self.hub.commit(Event::PromptDequeued {
+                    prompt_id: prompt.id,
+                    turn_id: None,
+                });
             }
         }
         let turn = self.turn.lock().unwrap().clone();
@@ -149,11 +157,13 @@ impl Session {
                 "a model is written as provider/model",
             ));
         }
-        self.hub.commit_if(|state| {
-            let title = title.filter(|t| state.meta.title.as_ref() != Some(t));
-            let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
-            (title.is_some() || model.is_some()).then_some(Event::SessionUpdated { title, model })
-        });
+        self.hub
+            .commit_if(|state| {
+                let title = title.filter(|t| state.meta.title.as_ref() != Some(t));
+                let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
+                (title.is_some() || model.is_some()).then_some(Event::SessionUpdated { title, model })
+            })
+            .map_err(ErrorObject::internal)?;
         Ok(())
     }
 
@@ -192,7 +202,7 @@ impl Session {
         &self,
         approval: Approval,
         cancel: &CancellationToken,
-    ) -> Option<ApprovalParams> {
+    ) -> Result<Option<ApprovalParams>, String> {
         let id = approval.id.clone();
         let answer = {
             let mut slots = self.approvals.lock().unwrap();
@@ -206,12 +216,15 @@ impl Session {
             }
         };
         let waiting = match answer {
-            Err(answer) => return Some(answer),
+            Err(answer) => return Ok(Some(answer)),
             Ok(waiting) => waiting,
         };
-        self.hub.commit_if(|state| {
+        if let Err(error) = self.hub.commit_if(|state| {
             (!state.approvals.contains(&approval)).then_some(Event::ApprovalRequested { approval })
-        });
+        }) {
+            self.approvals.lock().unwrap().remove(&id);
+            return Err(error);
+        }
         let guard = Withdraw {
             session: self,
             id: &id,
@@ -221,7 +234,7 @@ impl Session {
             () = cancel.cancelled() => None,
         };
         drop(guard);
-        answer
+        Ok(answer)
     }
 
     pub fn respond(&self, params: ApprovalParams) -> RpcResult<()> {
@@ -236,6 +249,7 @@ impl Session {
                 "the approval does not exist or was already answered",
             ));
         }
+        self.hub.commit(resolved).map_err(ErrorObject::internal)?;
         match slots.remove(&params.approval_id) {
             Some(ApprovalSlot::Waiting(reply)) => {
                 let _ = reply.send(params);
@@ -244,7 +258,6 @@ impl Session {
                 slots.insert(params.approval_id.clone(), ApprovalSlot::Answered(params));
             }
         }
-        self.hub.commit(resolved);
         Ok(())
     }
 }
@@ -257,7 +270,7 @@ struct Withdraw<'a> {
 impl Drop for Withdraw<'_> {
     fn drop(&mut self) {
         self.session.approvals.lock().unwrap().remove(self.id);
-        self.session.hub.commit_if(|state| {
+        let _ = self.session.hub.commit_if(|state| {
             state
                 .approvals
                 .iter()

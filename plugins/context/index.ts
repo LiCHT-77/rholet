@@ -57,10 +57,23 @@ const render = (message: ModelMessage) => {
 export default definePlugin((rholet) => {
   const {
     system_prompt = SYSTEM,
-    max_tokens = 150_000,
+    max_tokens: configuredMaxTokens,
+    context_tokens = {},
+    output_reserve_tokens = 32_000,
     keep_tokens = 20_000,
     instruction_files = ["AGENTS.md"],
   } = rholet.config;
+
+  const modelContextTokens = () => {
+    const model = rholet.session.model ?? "";
+    const provider = model.split("/")[0] ?? "";
+    const configured = context_tokens[model] ?? context_tokens[provider] ?? context_tokens["*"];
+    if (typeof configured === "number") return configured;
+    const lower = model.toLowerCase();
+    if (lower.includes("claude")) return 200_000;
+    if (lower.includes("gpt") || lower.includes("o1") || lower.includes("o3") || lower.includes("o4")) return 128_000;
+    return 180_000;
+  };
 
   const instructions = async () => {
     const directories = [rholet.paths.config];
@@ -121,6 +134,9 @@ export default definePlugin((rholet) => {
       },
       { signal },
     );
+    if (answer.stop_reason === "max_tokens") {
+      throw new Error("the summary was cut off at the output token limit");
+    }
     const summary = answer.blocks
       .filter((block) => block.type === "text")
       .map((block) => block.text)
@@ -132,8 +148,13 @@ export default definePlugin((rholet) => {
 
   rholet.context.register({
     async build({ messages, covered }, { signal }) {
+      const environment = `<environment>\nWorking directory: ${rholet.session.cwd}\nDate: ${new Date().toISOString().slice(0, 10)}\n</environment>`;
+      const system = [system_prompt, environment, ...(await instructions())].join("\n\n");
+      const fixedOverhead =
+        estimateText(system) + estimateText(JSON.stringify(rholet.tools.list())) + output_reserve_tokens;
+      const budget = configuredMaxTokens ?? Math.max(1_000, modelContextTokens() - fixedOverhead);
       const current = visible(messages, covered);
-      if (estimate(current) > max_tokens) {
+      if (estimate(current) > budget) {
         try {
           if (await compact(current.slice(0, tailStart(current, keep_tokens)), "", signal)) rholet.ui.notify("compacted the conversation");
         } catch (error: any) {
@@ -141,9 +162,8 @@ export default definePlugin((rholet) => {
           rholet.ui.notify(`could not compact the conversation: ${error.message}`, "warning");
         }
       }
-      const environment = `<environment>\nWorking directory: ${rholet.session.cwd}\nDate: ${new Date().toISOString().slice(0, 10)}\n</environment>`;
       return {
-        system: [system_prompt, environment, ...(await instructions())].join("\n\n"),
+        system,
         messages: visible(messages, covered),
         covers_until: rholet.state.get<Compaction>("compaction")?.covers_until,
       };

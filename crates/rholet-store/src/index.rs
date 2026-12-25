@@ -143,6 +143,7 @@ fn summary(row: &Row) -> rusqlite::Result<SessionSummary> {
         status: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or(SessionStatus::Stopped),
         updated_at: row.get::<_, i64>(7)? as u64,
         message_count: row.get::<_, i64>(8)? as u64,
+        persistence_error: None,
     })
 }
 
@@ -178,6 +179,7 @@ mod tests {
             status: SessionStatus::Stopped,
             updated_at,
             message_count: 0,
+            persistence_error: None,
         }
     }
 

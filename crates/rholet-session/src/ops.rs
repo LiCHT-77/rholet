@@ -1,7 +1,7 @@
 use crate::session::{Connection, Session};
 use futures_util::future::BoxFuture;
 use rholet_auth::ProviderAuth;
-use rholet_client::RpcClient;
+use rholet_client::{RpcClient, check_compatible_session};
 use rholet_plugin::{
     HostOps, PluginError,
     host::OpResult,
@@ -74,10 +74,12 @@ impl HostOps for Session {
                     }
                     match op.as_str() {
                         "turn.context" => self.build_context(&cancel).await,
-                        "turn.take_queued" => Ok(self.take_queued().into()),
+                        "turn.take_queued" => {
+                            Ok(self.take_queued(&turn_id).map_err(PluginError::new)?.into())
+                        }
                         "turn.generate" => {
                             let request = parse(args["request"].clone())?;
-                            Ok(json!(self.generate(request, true, &cancel).await?))
+                            Ok(json!(self.generate(request, true, Some(turn_id), &cancel).await?))
                         }
                         _ => Ok(json!(self.run_tool(parse(args["call"].clone())?, &cancel).await?)),
                     }
@@ -85,7 +87,7 @@ impl HostOps for Session {
                 "model.complete" => {
                     let cancel = CancellationToken::new();
                     let _cancel_on_drop = cancel.clone().drop_guard();
-                    Ok(json!(self.generate(parse(args)?, false, &cancel).await?))
+                    Ok(json!(self.generate(parse(args)?, false, None, &cancel).await?))
                 }
                 "model.list" => Ok(json!(self.models().await)),
                 "approvals.request" => {
@@ -97,7 +99,10 @@ impl HostOps for Session {
                         reason: args["reason"].as_str().unwrap_or_default().into(),
                         created_at: now_ms(),
                     };
-                    let answer = self.request_approval(approval, &self.shutdown).await;
+                    let answer = self
+                        .request_approval(approval, &self.shutdown)
+                        .await
+                        .map_err(PluginError::new)?;
                     Ok(json!(answer.ok_or_else(PluginError::aborted)?.decision))
                 }
                 "accounts.get" => {
@@ -137,6 +142,9 @@ impl HostOps for Session {
                     }
                     let (rpc, notifications) =
                         RpcClient::new(self.broker.connect(&id).await.map_err(failed)?);
+                    check_compatible_session(&rpc, &id)
+                        .await
+                        .map_err(|e| PluginError::new(e.message))?;
                     let connection = Connection {
                         plugin,
                         rpc,
@@ -219,24 +227,26 @@ impl HostOps for Session {
             }
             "state.set" => {
                 let (key, value) = (text(&args, "key")?, args["value"].clone());
-                self.hub.commit_if(|s| {
-                    let current = s
-                        .plugin_state
-                        .get(plugin)
-                        .and_then(|p| p.get(&key))
-                        .unwrap_or(&Value::Null);
-                    (current != &value).then(|| Event::PluginStateChanged {
-                        plugin: plugin.into(),
-                        key,
-                        value,
+                self.hub
+                    .commit_if(|s| {
+                        let current = s
+                            .plugin_state
+                            .get(plugin)
+                            .and_then(|p| p.get(&key))
+                            .unwrap_or(&Value::Null);
+                        (current != &value).then(|| Event::PluginStateChanged {
+                            plugin: plugin.into(),
+                            key,
+                            value,
+                        })
                     })
-                });
+                    .map_err(PluginError::new)?;
             }
             "tools.list" => return Ok(self.tool_definitions()),
             "commands.list" => return Ok(json!(self.commands())),
             "events.emit" => {
                 let (name, payload) = (text(&args, "name")?, args["payload"].clone());
-                self.hub.commit(Event::Custom {
+                let _ = self.hub.commit(Event::Custom {
                     plugin: plugin.into(),
                     name,
                     payload,
@@ -332,7 +342,7 @@ impl Session {
             }
         };
         if stream.live {
-            self.hub.commit(live);
+            self.hub.commit(live).map_err(PluginError::new)?;
         }
         Ok(())
     }
@@ -354,7 +364,7 @@ impl Session {
             tokio::spawn(async move {
                 tokio::time::sleep(OUTPUT_INTERVAL).await;
                 let text = session.outputs.lock().unwrap().remove(&call_id);
-                session.hub.commit_if(|s| {
+                let _ = session.hub.commit_if(|s| {
                     let running = s.tool(&call_id).is_some_and(|run| !run.status.is_finished());
                     let text = text.filter(|text| running && !text.is_empty())?;
                     Some(Event::ToolOutput { call_id, text })

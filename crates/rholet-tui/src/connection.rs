@@ -49,7 +49,7 @@ async fn attach(endpoint: &Endpoint, session: &SessionId) -> Result<(SessionConn
 async fn relay(session: &mut SessionConnection, to: &mpsc::UnboundedSender<Message>) -> Result<bool> {
     while let Some(notification) = session.notifications.recv().await {
         match Update::read(notification)? {
-            Some(Update::Event(event)) => to.send(Message::Event(event))?,
+            Some(Update::Event(event)) => to.send(Message::Event(*event))?,
             Some(Update::Lagged) => {
                 let live = Live::subscribe(&session.rpc).await?;
                 to.send(Message::Snapshot(Box::new(live.0), session.rpc.clone()))?;

@@ -1,8 +1,8 @@
 use crate::{LocalBroker, Notification, RpcClient, Wire};
 use anyhow::{Context, Result, bail, ensure};
 use rholet_protocol::{
-    PROTOCOL_VERSION, RpcResult, SessionId, SessionSummary,
-    method::{CreateParams, DiscoverResult, Empty, SessionParams, SessionRef, broker as methods},
+    ErrorObject, PROTOCOL_VERSION, RpcResult, SessionId, SessionSummary,
+    method::{CreateParams, DiscoverResult, Empty, SessionParams, SessionRef, broker as methods, session},
 };
 use std::{
     process::Stdio,
@@ -191,12 +191,32 @@ impl Broker {
             session_id: session_id.into(),
         };
         let SessionRef { session_id } = self.rpc.call(methods::ATTACH, params).await?;
+        check_compatible_session(&self.rpc, &session_id).await?;
         Ok(SessionConnection {
             id: session_id,
             rpc: self.rpc,
             notifications: self.notifications,
         })
     }
+}
+
+/// Checks the protocol of an already-open session connection before any operation is sent to it.
+pub async fn check_compatible_session(rpc: &RpcClient, session_id: &SessionId) -> RpcResult<()> {
+    let peer: DiscoverResult = rpc.call(session::DISCOVER, Empty {}).await?;
+    ensure_compatible(session_id, &peer)
+}
+
+fn ensure_compatible(session_id: &SessionId, peer: &DiscoverResult) -> RpcResult<()> {
+    if peer.protocol == PROTOCOL_VERSION {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        ErrorObject::CONFLICT,
+        format!(
+            "session {session_id} runs rh {} with protocol {}, but this client speaks protocol {PROTOCOL_VERSION}; run `rh stop {session_id}` and retry so it starts with the new version, or use the matching rh",
+            peer.version, peer.protocol
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -216,5 +236,18 @@ mod tests {
         assert!(Endpoint::remote("ssh://", None, "rh".into()).is_err());
         assert!(Endpoint::remote("ws://host", None, "rh".into()).is_err());
         assert!(Endpoint::remote("http://host", Some("t".into()), "rh".into()).is_err());
+    }
+
+    #[test]
+    fn a_protocol_mismatch_explains_the_cause_and_recovery() {
+        let peer = DiscoverResult {
+            version: "0.1.0".into(),
+            protocol: PROTOCOL_VERSION - 1,
+            methods: Vec::new(),
+        };
+        let error = ensure_compatible(&SessionId("s".into()), &peer).unwrap_err();
+        assert_eq!(error.code, ErrorObject::CONFLICT);
+        assert!(error.message.contains("protocol 1"));
+        assert!(error.message.contains("rh stop s"));
     }
 }
