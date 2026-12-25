@@ -1,0 +1,174 @@
+{
+  "started_at": "2026-12-25T03:32:32Z",
+  "version_seconds": {
+    "rholet": {
+      "n": 10,
+      "median": 0.004985446500086255,
+      "p90": 0.007547836999947322,
+      "mean": 0.005867445000058069,
+      "min": 0.004065469000124722,
+      "max": 0.009731702999943082
+    },
+    "pi": {
+      "n": 10,
+      "median": 0.6897435715002302,
+      "p90": 0.8516795909999928,
+      "mean": 0.7021760489000826,
+      "min": 0.5938772790000257,
+      "max": 0.9043831839999257
+    },
+    "opencode": {
+      "n": 10,
+      "median": 0.4464629930000683,
+      "p90": 0.470545119000235,
+      "mean": 0.46962302850001836,
+      "min": 0.41718886199987537,
+      "max": 0.7225171430000046
+    },
+    "aider": {
+      "n": 10,
+      "median": 0.6915606779998598,
+      "p90": 0.7426280059999044,
+      "mean": 0.7107930609999584,
+      "min": 0.6479245179998543,
+      "max": 0.8780434569998761
+    },
+    "codex": {
+      "n": 10,
+      "median": 0.05658101199992416,
+      "p90": 0.07022709500006385,
+      "mean": 0.0554625992000183,
+      "min": 0.04360981200034075,
+      "max": 0.07032169600006455
+    },
+    "claude": {
+      "n": 10,
+      "median": 0.012172266999868953,
+      "p90": 0.01769829100021525,
+      "mean": 0.012748588299973562,
+      "min": 0.008655943000121624,
+      "max": 0.01942328799987081
+    },
+    "gemini": {
+      "n": 10,
+      "median": 1.7746113319999495,
+      "p90": 2.0019797840000138,
+      "mean": 1.8204142465000133,
+      "min": 1.4304655969999658,
+      "max": 2.3615746559999025
+    }
+  },
+  "turn_seconds": {
+    "rholet": {
+      "n": 10,
+      "median": 0.1644723325000541,
+      "p90": 0.18656405199999426,
+      "mean": 0.1675208766999731,
+      "min": 0.14971368600026835,
+      "max": 0.18664492200014138
+    },
+    "pi": {
+      "n": 10,
+      "median": 0.9108741114996519,
+      "p90": 1.0286695130002954,
+      "mean": 0.9154573142000118,
+      "min": 0.8076023929997973,
+      "max": 1.1145577730003424
+    },
+    "opencode": {
+      "n": 10,
+      "median": 2.2062982385000396,
+      "p90": 2.5213296319998335,
+      "mean": 2.28880661040007,
+      "min": 2.0791790930002207,
+      "max": 2.5531163680002464
+    },
+    "aider": {
+      "n": 10,
+      "median": 4.061185551000108,
+      "p90": 4.770004806999623,
+      "mean": 4.295928786899912,
+      "min": 3.6718593529999453,
+      "max": 6.259844466999766
+    },
+    "codex": {
+      "n": 10,
+      "median": 0.5452243695001471,
+      "p90": 0.6032492080003067,
+      "mean": 0.5570594619001895,
+      "min": 0.532836922000115,
+      "max": 0.6128816370001005
+    },
+    "claude": {
+      "n": 10,
+      "median": 0.5957425120000153,
+      "p90": 0.6464161789999707,
+      "mean": 0.5982998060000227,
+      "min": 0.5283617400000367,
+      "max": 0.6941982949997509
+    }
+  },
+  "turn_resources": {
+    "rholet": {
+      "wall": 2.641600588000074,
+      "peak_memory_mib": 31.8369140625,
+      "peak_processes": 2,
+      "cpu_ms": 60.0,
+      "rc": 0,
+      "ok": true,
+      "stderr_tail": "",
+      "stdout_tail": "ok\n"
+    },
+    "pi": {
+      "wall": 3.2708931130000565,
+      "peak_memory_mib": 150.7314453125,
+      "peak_processes": 1,
+      "cpu_ms": 950.0,
+      "rc": 0,
+      "ok": true,
+      "stderr_tail": "",
+      "stdout_tail": "ok\n"
+    },
+    "opencode": {
+      "wall": 4.873207251999702,
+      "peak_memory_mib": 868.97265625,
+      "peak_processes": 1,
+      "cpu_ms": 7110.0,
+      "rc": 0,
+      "ok": true,
+      "stderr_tail": "\u001b[0m\n> build \u00b7 mock\n\u001b[0m\n",
+      "stdout_tail": "ok\n"
+    },
+    "aider": {
+      "wall": 6.7214270039999064,
+      "peak_memory_mib": 242.28515625,
+      "peak_processes": 1,
+      "cpu_ms": 4730.0,
+      "rc": 0,
+      "ok": true,
+      "stderr_tail": "Warning: Input is not a terminal (fd=0).\n",
+      "stdout_tail": "\nAider v0.86.2\nModel: openai/mock with whole edit format\nGit repo: none\nRepo-map: disabled\n\n\nhttps://aider.chat/HISTORY.html#release-notes\n\nok\nTokens: 593 sent, 1 received.\n"
+    },
+    "codex": {
+      "wall": 3.1187203589997807,
+      "peak_memory_mib": 154.9404296875,
+      "peak_processes": 5,
+      "cpu_ms": 280.0,
+      "rc": 0,
+      "ok": true,
+      "stderr_tail": "easoning summaries: none\nsession id: 01a2ab44-5e32-7573-a9c4-c516a98eb73e\n--------\nuser\nsay hi\nwarning: Codex could not find bubblewrap on PATH. Install bubblewrap with your OS package manager. See the sandbox prerequisites: https://developers.openai.com/codex/concepts/sandboxing#prerequisites. Codex will use the bundled bubblewrap in the meantime.\nwarning: Model metadata for `mock` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.\ncodex\nok\ntokens used\n2\n",
+      "stdout_tail": "ok\n"
+    },
+    "claude": {
+      "wall": 3.1448019449999265,
+      "peak_memory_mib": 144.5732421875,
+      "peak_processes": 1,
+      "cpu_ms": 280.0,
+      "rc": 0,
+      "ok": true,
+      "stderr_tail": "",
+      "stdout_tail": "ok\n"
+    }
+  },
+  "failures": {}
+}

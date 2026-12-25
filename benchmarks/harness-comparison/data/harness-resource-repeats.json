@@ -1,0 +1,158 @@
+{
+  "rholet": [
+    {
+      "wall": 2.665217044000201,
+      "peak_memory_mib": 31.58984375,
+      "peak_processes": 2,
+      "cpu_ms": 60.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 2.65938653000012,
+      "peak_memory_mib": 31.716796875,
+      "peak_processes": 2,
+      "cpu_ms": 60.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 2.6745987169997534,
+      "peak_memory_mib": 31.6953125,
+      "peak_processes": 2,
+      "cpu_ms": 50.0,
+      "rc": 0,
+      "ok": true
+    }
+  ],
+  "pi": [
+    {
+      "wall": 3.2283565480001926,
+      "peak_memory_mib": 152.1220703125,
+      "peak_processes": 1,
+      "cpu_ms": 900.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 3.200447074999829,
+      "peak_memory_mib": 152.076171875,
+      "peak_processes": 1,
+      "cpu_ms": 870.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 3.2036393539997334,
+      "peak_memory_mib": 152.150390625,
+      "peak_processes": 1,
+      "cpu_ms": 870.0,
+      "rc": 0,
+      "ok": true
+    }
+  ],
+  "opencode": [
+    {
+      "wall": 4.7038894050001545,
+      "peak_memory_mib": 881.8017578125,
+      "peak_processes": 1,
+      "cpu_ms": 6670.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 4.990474554999764,
+      "peak_memory_mib": 881.2822265625,
+      "peak_processes": 1,
+      "cpu_ms": 7130.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 4.62282760800008,
+      "peak_memory_mib": 860.7314453125,
+      "peak_processes": 1,
+      "cpu_ms": 6900.0,
+      "rc": 0,
+      "ok": true
+    }
+  ],
+  "aider": [
+    {
+      "wall": 6.5437452080000185,
+      "peak_memory_mib": 242.1142578125,
+      "peak_processes": 1,
+      "cpu_ms": 4570.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 6.700347755000166,
+      "peak_memory_mib": 242.2431640625,
+      "peak_processes": 1,
+      "cpu_ms": 4630.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 7.489506189000167,
+      "peak_memory_mib": 242.248046875,
+      "peak_processes": 1,
+      "cpu_ms": 5470.0,
+      "rc": 0,
+      "ok": true
+    }
+  ],
+  "codex": [
+    {
+      "wall": 3.748750038000253,
+      "peak_memory_mib": 157.966796875,
+      "peak_processes": 6,
+      "cpu_ms": 580.0000000000001,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 3.0728420149998783,
+      "peak_memory_mib": 155.134765625,
+      "peak_processes": 5,
+      "cpu_ms": 370.00000000000006,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 3.1154662779999853,
+      "peak_memory_mib": 158.2978515625,
+      "peak_processes": 5,
+      "cpu_ms": 930.0000000000001,
+      "rc": 0,
+      "ok": true
+    }
+  ],
+  "claude": [
+    {
+      "wall": 3.3947650709997106,
+      "peak_memory_mib": 204.650390625,
+      "peak_processes": 1,
+      "cpu_ms": 1050.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 3.2500420569999733,
+      "peak_memory_mib": 144.302734375,
+      "peak_processes": 1,
+      "cpu_ms": 350.0,
+      "rc": 0,
+      "ok": true
+    },
+    {
+      "wall": 3.0993670109996856,
+      "peak_memory_mib": 145.8349609375,
+      "peak_processes": 1,
+      "cpu_ms": 230.0,
+      "rc": 0,
+      "ok": true
+    }
+  ]
+}
