@@ -30,7 +30,7 @@ const KEYS: [(&str, &str); 12] = [
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
     ("y / a / n", "allow, always allow, deny"),
-    ("Up / Down", "history"),
+    ("Up / Down", "history or command selection"),
     ("PageUp / PageDown", "scroll"),
     ("Ctrl+O", "show or hide full tool output"),
     ("Ctrl+S, /sessions", "open another session"),
@@ -323,6 +323,7 @@ fn status_line(app: &App) -> Line<'static> {
 }
 
 pub fn draw(app: &mut App, frame: &mut Frame) {
+    app.sync_suggestion_selection();
     let area = frame.area();
     let width = area.width.max(4) as usize;
     let (rows, (cursor_row, cursor_column)) = app.editor.layout(width - 2);
@@ -335,6 +336,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         .map(|a| approval_lines(a, approvals - 1, width - 4))
         .unwrap_or_default();
     let suggestions = app.suggestions();
+    let suggestion_rows = suggestions.len().min(8);
     let approval_rows = if approval.is_empty() {
         0
     } else {
@@ -344,7 +346,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         Constraint::Min(1),
         Constraint::Length(approval_rows as u16),
         Constraint::Length(input_rows as u16 + 2),
-        Constraint::Length(suggestions.len().min(8) as u16),
+        Constraint::Length(suggestion_rows as u16),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -371,12 +373,29 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let border = Border::new().borders(ratatui::widgets::Borders::TOP | ratatui::widgets::Borders::BOTTOM);
     frame.render_widget(Paragraph::new(shown).block(border.border_style(DIM)), input);
 
-    let hint_lines = suggestions.iter().take(8).map(|c| {
-        Line::from(vec![
-            format!("/{:<12}", c.name).cyan(),
-            Span::styled(c.description.clone(), DIM),
-        ])
-    });
+    let selected = app.selected_suggestion();
+    let visible_rows = hints.height as usize;
+    let first = selected
+        .saturating_sub(visible_rows / 2)
+        .min(suggestions.len().saturating_sub(visible_rows));
+    let hint_lines = suggestions
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(visible_rows)
+        .map(|(i, c)| {
+            let chosen = i == selected;
+            let name = format!("/{:<12}", c.name);
+            Line::from(vec![
+                if chosen {
+                    "→ ".cyan().bold()
+                } else {
+                    Span::raw("  ")
+                },
+                if chosen { name.cyan().bold() } else { name.cyan() },
+                Span::styled(c.description.clone(), DIM),
+            ])
+        });
     frame.render_widget(Paragraph::new(hint_lines.collect::<Vec<_>>()), hints);
     frame.render_widget(Paragraph::new(status_line(app)), status);
 
@@ -639,6 +658,59 @@ mod tests {
         f.app.editor.clear();
         f.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(f.app.quit);
+    }
+
+    #[tokio::test]
+    async fn command_suggestions_are_selected_with_up_and_down() {
+        let mut f = Fixture::new(50, 14).await;
+        let commands = json!([
+            {"name": "aaa", "description": "First", "plugin": "commands"},
+            {"name": "zzz", "description": "Last", "plugin": "commands"}
+        ]);
+        f.app
+            .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
+        f.type_text("/");
+        assert_eq!(f.app.selected_suggestion(), 0);
+        assert!(f.screen().contains("→ /aaa"));
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(f.app.selected_suggestion(), 1);
+        assert!(f.screen().contains("→ /keys"));
+        f.key(KeyCode::Up, KeyModifiers::NONE);
+        f.key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(f.app.selected_suggestion(), 5);
+        assert!(f.screen().contains("→ /zzz"));
+        f.key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(f.app.editor.text(), "/zzz ");
+    }
+
+    #[tokio::test]
+    async fn the_selected_command_stays_visible_in_a_short_terminal() {
+        let mut f = Fixture::new(50, 8).await;
+        let commands = json!([
+            {"name": "aaa", "description": "First", "plugin": "commands"},
+            {"name": "zzz", "description": "Last", "plugin": "commands"}
+        ]);
+        f.app
+            .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
+        f.type_text("/");
+        for _ in 0..5 {
+            f.key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(f.app.selected_suggestion(), 5);
+        assert!(f.screen().contains("→ /zzz"));
+    }
+
+    #[tokio::test]
+    async fn enter_submits_the_selected_command_suggestion() {
+        let mut f = Fixture::new(50, 14).await;
+        let commands = json!([{"name": "zzz", "description": "Last", "plugin": "commands"}]);
+        f.app
+            .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
+        f.type_text("/z");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.prompt"));
+        assert_eq!(request["params"]["text"], json!("/zzz "));
     }
 
     #[tokio::test]

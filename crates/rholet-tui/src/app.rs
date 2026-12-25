@@ -37,6 +37,8 @@ pub struct App {
     pub overlay: Option<Overlay>,
     pub local: Vec<Notice>,
     pub commands: Vec<CommandInfo>,
+    selected_suggestion: usize,
+    suggestion_filter: Option<String>,
     pub scroll: usize,
     pub height: usize,
     pub expanded: bool,
@@ -56,6 +58,8 @@ impl App {
             overlay: None,
             local: Vec::new(),
             commands: Vec::new(),
+            selected_suggestion: 0,
+            suggestion_filter: None,
             scroll: 0,
             height: 0,
             expanded: false,
@@ -119,7 +123,10 @@ impl App {
     pub fn on_terminal(&mut self, event: Event) {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
-            Event::Paste(text) => self.editor.insert(&text),
+            Event::Paste(text) => {
+                self.editor.insert(&text);
+                self.sync_suggestion_selection();
+            }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll += WHEEL,
                 MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(WHEEL),
@@ -209,6 +216,7 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         let deciding = self.editor.is_empty() && self.approval().is_some();
+        let suggesting = !self.suggestions().is_empty();
         match key.code {
             KeyCode::Char('y') if deciding && !control => self.respond(Decision::Allow),
             KeyCode::Char('a') if deciding && !control => self.respond(Decision::AllowAlways),
@@ -217,6 +225,10 @@ impl App {
                 self.switch(self.connection.session.clone());
             }
             KeyCode::Enter if newline => self.editor.insert("\n"),
+            KeyCode::Enter if suggesting => {
+                self.complete();
+                self.submit();
+            }
             KeyCode::Enter => self.submit(),
             KeyCode::Tab => self.complete(),
             KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
@@ -247,6 +259,8 @@ impl App {
             KeyCode::Right => self.editor.right(),
             KeyCode::Home => self.editor.home(),
             KeyCode::End => self.editor.end(),
+            KeyCode::Up if suggesting => self.move_suggestion(-1),
+            KeyCode::Down if suggesting => self.move_suggestion(1),
             KeyCode::Up => self.editor.up(),
             KeyCode::Down => self.editor.down(),
             KeyCode::PageUp => self.scroll += self.height,
@@ -254,15 +268,39 @@ impl App {
             KeyCode::F(1) => self.overlay = Some(Overlay::Help),
             _ => {}
         }
+        self.sync_suggestion_selection();
     }
 
-    pub fn suggestions(&self) -> Vec<CommandInfo> {
-        let Some(typed) = self
-            .editor
+    fn typed_command(&self) -> Option<&str> {
+        self.editor
             .text()
             .strip_prefix('/')
             .filter(|t| !t.contains(char::is_whitespace))
-        else {
+    }
+
+    pub fn sync_suggestion_selection(&mut self) {
+        let typed = self.typed_command().map(str::to_owned);
+        if typed != self.suggestion_filter {
+            self.suggestion_filter = typed;
+            self.selected_suggestion = 0;
+        }
+    }
+
+    pub fn selected_suggestion(&self) -> usize {
+        self.selected_suggestion
+            .min(self.suggestions().len().saturating_sub(1))
+    }
+
+    fn move_suggestion(&mut self, direction: isize) {
+        let len = self.suggestions().len();
+        if len > 0 {
+            let current = self.selected_suggestion() as isize;
+            self.selected_suggestion = (current + direction).rem_euclid(len as isize) as usize;
+        }
+    }
+
+    pub fn suggestions(&self) -> Vec<CommandInfo> {
+        let Some(typed) = self.typed_command() else {
             return Vec::new();
         };
         let own = [
@@ -283,7 +321,8 @@ impl App {
     }
 
     fn complete(&mut self) {
-        if let Some(command) = self.suggestions().first() {
+        let selected = self.selected_suggestion();
+        if let Some(command) = self.suggestions().get(selected) {
             self.editor.set(format!("/{} ", command.name));
         }
     }
