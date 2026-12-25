@@ -5,7 +5,7 @@ use rholet_protocol::{Event, PluginState, ToolStatus, TurnOutcome};
 use serde_json::{Value, json};
 use std::fs;
 
-const AUTO: &str = "[plugins.permissions.config]\nmode = \"auto\"\n";
+const AUTO: &str = r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#;
 
 fn active(client: &Client) -> Vec<&str> {
     let plugins = client.state().plugins.iter();
@@ -74,9 +74,13 @@ async fn the_anthropic_plugin_sends_a_well_formed_conversation() {
 async fn the_openai_plugin_also_serves_other_endpoints() {
     let home = Home::new(AUTO).await;
     let url = &home.model.url;
-    home.configure(&format!(
-        "{AUTO}[plugins.openai.config.endpoints.local]\nbase_url = \"{url}/v1\"\n"
-    ));
+    let extra = json!({
+        "plugins": {
+            "permissions": {"config": {"mode": "auto"}},
+            "openai": {"config": {"endpoints": {"local": {"base_url": format!("{url}/v1")}}}},
+        }
+    });
+    home.configure(&extra.to_string());
     home.write("a.txt", "alpha\n");
     let mut client = home.session().await;
     for model in ["openai/gpt", "local/llama"] {
@@ -158,7 +162,7 @@ async fn the_file_tools_edit_search_and_explain_mistakes() {
 
 #[tokio::test]
 async fn permissions_allow_ask_and_refuse_by_rule() {
-    let rules = "[plugins.permissions.config]\nallow = [\"bash(echo *)\"]\ndeny = [\"bash(rm *)\", \"read(secret*)\"]\n";
+    let rules = r#"{"plugins":{"permissions":{"config":{"allow":["bash(echo *)"],"deny":["bash(rm *)","read(secret*)"]}}}}"#;
     let home = Home::new(rules).await;
     home.write("secret.txt", "s");
     std::os::unix::fs::symlink("/etc", home.project().join("etc")).unwrap();
@@ -275,7 +279,7 @@ async fn external_plugins_replace_tools_providers_and_the_loop() {
         });"#,
     )
     .unwrap();
-    home.configure("[slots]\nloop = \"swap\"\n[plugins.swap]\npath = \"../../swap.ts\"\n");
+    home.configure(r#"{"slots":{"loop":"swap"},"plugins":{"swap":{"path":"../../swap.ts"}}}"#);
     let mut client = home.session().await;
     assert_eq!(client.ask("hi").await, "1 messages, 0 tools");
     assert_eq!(
@@ -303,8 +307,7 @@ async fn external_plugins_replace_tools_providers_and_the_loop() {
 
 #[tokio::test]
 async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() {
-    let home =
-        Home::new("[plugins.subagent]\nenabled = false\n[plugins.broken]\npath = \"broken.ts\"\n").await;
+    let home = Home::new(r#"{"plugins":{"subagent":{"enabled":false},"broken":{"path":"broken.ts"}}}"#).await;
     fs::write(
         home.path("config/rholet/broken.ts"),
         "export default () => { throw new Error('boom') }",
@@ -336,7 +339,7 @@ async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() 
 
 #[tokio::test]
 async fn a_runaway_plugin_leaves_the_session_responsive() {
-    let home = Home::new("[limits]\njs_busy_seconds = 2\n[plugins.spin]\npath = \"spin.ts\"\n").await;
+    let home = Home::new(r#"{"limits":{"js_busy_seconds":2},"plugins":{"spin":{"path":"spin.ts"}}}"#).await;
     let code = "export default (r) => { r.commands.register({ name: 'spin', run() { for (;;) {} } }) }";
     fs::write(home.path("config/rholet/spin.ts"), code).unwrap();
     let client = home.session().await;
@@ -363,20 +366,23 @@ async fn a_runaway_plugin_leaves_the_session_responsive() {
 #[tokio::test]
 async fn shell_hooks_refuse_rewrite_and_observe() {
     let home = Home::new("").await;
-    let hooks = r#"
-[plugins.permissions.config]
-mode = "auto"
-[[plugins.hooks.config.hooks]]
-on = "tool.before"
-tool = "bash"
-command = "grep -q forbidden && { echo no such luck >&2; exit 2; }; exit 0"
-[[plugins.hooks.config.hooks]]
-on = "prompt.submit"
-command = 'sed -n "s/.*\"text\":\"shout\".*/{\"text\":\"SHOUT\"}/p"'
-[[plugins.hooks.config.hooks]]
-on = "turn.finished"
-command = "cat >> seen.jsonl"
-"#;
+    let hooks = r#"{
+      "plugins": {
+        "permissions": {"config": {"mode": "auto"}},
+        "hooks": {"config": {"hooks": [
+          {
+            "on": "tool.before",
+            "tool": "bash",
+            "command": "grep -q forbidden && { echo no such luck >&2; exit 2; }; exit 0"
+          },
+          {
+            "on": "prompt.submit",
+            "command": "sed -n \"s/.*\\\"text\\\":\\\"shout\\\".*/{\\\"text\\\":\\\"SHOUT\\\"}/p\""
+          },
+          {"on": "turn.finished", "command": "cat >> seen.jsonl"}
+        ]}}
+      }
+    }"#;
     home.configure(hooks);
     let mut client = home.session().await;
     assert_eq!(
@@ -466,13 +472,17 @@ done"#;
     fs::write(home.path("server.sh"), server).unwrap();
     let script = home.path("server.sh");
     let url = &home.model.url;
-    home.configure(&format!(
-        "[plugins.permissions.config]\nallow = [\"mcp__*\"]\n\
-         [plugins.mcp.config.servers.local]\ncommand = \"sh\"\nargs = [\"{}\"]\n\
-         [plugins.mcp.config.servers.web]\nurl = \"{url}/mcp\"\n\
-         [plugins.mcp.config.servers.gone]\ncommand = \"/no/such/server\"\n",
-        script.display()
-    ));
+    let extra = json!({
+        "plugins": {
+            "permissions": {"config": {"allow": ["mcp__*"]}},
+            "mcp": {"config": {"servers": {
+                "local": {"command": "sh", "args": [script.display().to_string()]},
+                "web": {"url": format!("{url}/mcp")},
+                "gone": {"command": "/no/such/server"},
+            }}},
+        }
+    });
+    home.configure(&extra.to_string());
     let mut client = home.session().await;
     assert_eq!(client.ask("call mcp__local__hi {}").await, "done: hi from stdio");
     assert_eq!(
@@ -492,7 +502,7 @@ done"#;
 
 #[tokio::test]
 async fn compaction_replaces_old_messages_for_the_model_but_not_for_the_user() {
-    let home = Home::new("[plugins.context.config]\nmax_tokens = 300\nkeep_tokens = 20\n").await;
+    let home = Home::new(r#"{"plugins":{"context":{"config":{"max_tokens":300,"keep_tokens":20}}}}"#).await;
     let mut client = home.session().await;
     assert_eq!(client.ask("one").await, "echo: one");
     let done = client
@@ -574,7 +584,7 @@ async fn subagents_end_with_their_parent() {
 #[tokio::test]
 async fn a_slow_mcp_server_does_not_hold_up_new_prompts() {
     let home = Home::new(
-        "[plugins.mcp.config.servers.slow]\ncommand = \"sleep\"\nargs = [\"4715\"]\ntimeout_seconds = 3\n",
+        r#"{"plugins":{"mcp":{"config":{"servers":{"slow":{"command":"sleep","args":["4715"],"timeout_seconds":3}}}}}}"#,
     )
     .await;
     let mut client = home.session().await;

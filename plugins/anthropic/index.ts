@@ -142,7 +142,7 @@ export default definePlugin((rholet) => {
     if (api_key) return api_key;
     if (api_key_command) return (await rholet.process.run({ shell: api_key_command })).stdout.trim();
     const key = rholet.env(api_key_env);
-    if (!key) throw new Error(`set ${api_key_env}, or plugins.anthropic.config.api_key_command in config.toml`);
+    if (!key) throw new Error(`set ${api_key_env}, or plugins.anthropic.config.api_key_command in config.json`);
     return key;
   };
   const headers = async () => ({

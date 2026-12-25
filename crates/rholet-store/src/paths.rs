@@ -44,6 +44,9 @@ impl Paths {
     }
 
     pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.json")
+    }
+    pub(crate) fn legacy_config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }
     pub fn plugins_dir(&self) -> PathBuf {
@@ -115,7 +118,7 @@ mod tests {
             ("XDG_DATA_HOME", "relative"),
             ("XDG_RUNTIME_DIR", "/run/user/1"),
         ]);
-        assert_eq!(paths.config_file(), Path::new("/c/rholet/config.toml"));
+        assert_eq!(paths.config_file(), Path::new("/c/rholet/config.json"));
         assert_eq!(paths.index_file(), Path::new("/h/.local/share/rholet/index.db"));
         assert_eq!(
             paths.socket_file(&"x".into()),

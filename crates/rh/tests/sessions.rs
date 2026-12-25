@@ -90,7 +90,7 @@ async fn an_approval_survives_a_crash_and_the_turn_continues_with_the_answer() {
 
 #[tokio::test]
 async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
-    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let client = home.session().await;
     let id = client.session.id.clone();
     client
@@ -112,7 +112,7 @@ async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
 
 #[tokio::test]
 async fn stopping_kills_running_commands_and_keeps_the_history() {
-    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     let id = client.session.id.clone();
     assert_eq!(client.ask("one").await, "echo: one");
@@ -154,7 +154,7 @@ async fn the_first_answer_to_an_approval_wins() {
 
 #[tokio::test]
 async fn prompts_sent_during_a_turn_reach_the_model_in_that_turn() {
-    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     client.prompt(r#"call bash {"command": "sleep 0.4"}"#).await;
     client.until(|e| matches!(e, Event::ToolStarted { .. })).await;
@@ -174,7 +174,7 @@ async fn prompts_sent_during_a_turn_reach_the_model_in_that_turn() {
 
 #[tokio::test]
 async fn cancelling_stops_the_command_and_leaves_a_usable_conversation() {
-    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     client
         .prompt(r#"calls bash {"command": "sleep 4712"} | bash {"command": "echo never > never.txt"}"#)
@@ -198,7 +198,7 @@ async fn cancelling_stops_the_command_and_leaves_a_usable_conversation() {
 #[tokio::test]
 async fn a_client_that_never_reads_does_not_hold_up_the_others() {
     use tokio::{io::AsyncWriteExt, net::UnixStream};
-    let home = Home::new("[plugins.permissions.config]\nmode = \"auto\"\n").await;
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     let socket = home.paths().socket_file(&client.session.id);
     let mut stuck = UnixStream::connect(socket).await.unwrap();

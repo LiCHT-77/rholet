@@ -25,7 +25,7 @@ use tokio::{
     process::Child,
 };
 
-const AUTO: &str = "[plugins.permissions.config]\nmode = \"auto\"\n";
+const AUTO: &str = r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#;
 const PLAN: &str = "openid email offline_access resource.invoke chatgpt.tokens.use.direct";
 
 static KEY: LazyLock<KeyPair> = LazyLock::new(|| KeyPair::generate(KeySize::Rsa2048).unwrap());
@@ -253,11 +253,13 @@ impl OpenAi {
     }
 
     async fn home(&self, extra: &str) -> Home {
-        Home::new(&format!(
-            "[plugins.chatgpt.config]\nbase_url = \"{}/v1\"\n{extra}",
-            self.url
-        ))
-        .await
+        let mut config = json!({
+            "plugins": {"chatgpt": {"config": {"base_url": format!("{}/v1", self.url)}}}
+        });
+        if !extra.trim().is_empty() {
+            merge_json(&mut config, serde_json::from_str(extra).unwrap());
+        }
+        Home::new(&config.to_string()).await
     }
 
     async fn open_login(&self, home: &Home, args: &[&str]) -> (Child, Form) {
