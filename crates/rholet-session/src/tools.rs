@@ -13,12 +13,27 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize)]
 pub struct ToolCall {
     id: CallId,
     name: String,
     #[serde(default)]
     input: Value,
+}
+
+impl Serialize for ToolCall {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut call = serializer.serialize_struct("ToolCall", 4)?;
+        call.serialize_field("type", "tool_call")?;
+        call.serialize_field("id", &self.id)?;
+        call.serialize_field("name", &self.name)?;
+        call.serialize_field("input", &self.input)?;
+        call.end()
+    }
 }
 
 #[derive(Deserialize)]
@@ -345,5 +360,24 @@ impl Session {
             }
             self.finish_tool(&call_id, status, vec![Block::Text { text: reason.into() }]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolCall;
+    use serde_json::json;
+
+    #[test]
+    fn open_calls_keep_their_block_type() {
+        let call = ToolCall {
+            id: "c".into(),
+            name: "read".into(),
+            input: json!({"path": "f"}),
+        };
+        assert_eq!(
+            serde_json::to_value(call).unwrap(),
+            json!({"type": "tool_call", "id": "c", "name": "read", "input": {"path": "f"}})
+        );
     }
 }
