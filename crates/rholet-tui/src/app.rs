@@ -109,6 +109,7 @@ impl App {
             }
             Message::Disconnected(reason) => self.link = Link::Down(reason),
             Message::Stopped => self.link = Link::Stopped,
+            Message::Shutdown => self.quit = true,
             Message::Sessions(list) => self.overlay = Some(Overlay::Sessions { list, selected: 0 }),
             Message::Commands(commands) => self.commands = commands,
             Message::Output(text) => self.say(NoticeLevel::Info, text),
@@ -166,6 +167,11 @@ impl App {
         self.scroll = 0;
         match text.trim() {
             "/quit" => self.quit = true,
+            "/stop" => match &self.link {
+                Link::Up(rpc) => self.connection.shutdown(rpc),
+                Link::Stopped => self.quit = true,
+                Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
+            },
             "/keys" => self.overlay = Some(Overlay::Help),
             "/sessions" => self.connection.list_sessions(),
             "/new" => {
@@ -308,6 +314,7 @@ impl App {
             ("new", "Start another session here"),
             ("quit", "Leave; the session goes on"),
             ("sessions", "Open another session"),
+            ("stop", "Stop the session and leave"),
         ];
         let own = own.map(|(name, description)| CommandInfo {
             name: name.into(),

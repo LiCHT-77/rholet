@@ -114,6 +114,35 @@ async fn two_terminals_share_a_session_and_survive_each_other() {
 }
 
 #[tokio::test]
+async fn stop_in_the_tui_ends_the_session_and_leaves() {
+    let home = Home::new("").await;
+    let tui = Terminal::open(&home, "stop.sock", RH);
+    tui.shows("idle").await;
+    let sessions = home.json(&["list", "--json"]).await;
+    let id = rholet_protocol::SessionId::from(sessions[0]["id"].as_str().unwrap());
+    tui.type_line("/stop");
+    eventually("the session stopped", async || {
+        rholet_store::lock::probe(&home.paths().lock_file(&id)).is_none()
+    })
+    .await;
+    assert_eq!(
+        home.json(&["list", "--json"]).await[0]["status"],
+        json!("stopped")
+    );
+    eventually("the tui left", async || {
+        !Command::new("tmux")
+            .arg("-S")
+            .arg(&tui.socket)
+            .args(["-f", "/dev/null", "has-session"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_tui_approves_cancels_and_comes_back_after_a_crash() {
     let home = Home::new("").await;
     let mut client = home.session().await;

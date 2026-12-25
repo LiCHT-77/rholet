@@ -20,6 +20,7 @@ pub enum Message {
     Event(EventEnvelope),
     Disconnected(String),
     Stopped,
+    Shutdown,
     Sessions(Vec<SessionSummary>),
     Commands(Vec<CommandInfo>),
     Output(String),
@@ -171,6 +172,16 @@ impl Connection {
                     Some(output) if !output.is_empty() => messages.send(Message::Output(output.into())),
                     _ => Ok(()),
                 },
+                Err(e) => messages.send(Message::Error(e.message)),
+            }
+        });
+    }
+
+    pub fn shutdown(&self, rpc: &RpcClient) {
+        let (rpc, messages) = (rpc.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            match rpc.call::<Value>(methods::SHUTDOWN, Empty {}).await {
+                Ok(_) => messages.send(Message::Shutdown),
                 Err(e) => messages.send(Message::Error(e.message)),
             }
         });
