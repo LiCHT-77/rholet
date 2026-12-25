@@ -65,35 +65,41 @@ impl Journal {
 
     pub fn rewrite(&mut self, events: &[EventEnvelope]) -> Result<()> {
         let temp = self.path.with_extension("compact");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)
-            .with_context(|| format!("cannot open {}", temp.display()))?;
-        let mut len = 0;
-        for event in events {
-            let line = format!("{}\n", serde_json::to_string(event)?);
-            file.write_all(line.as_bytes())?;
-            len += line.len() as u64;
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temp)
+                .with_context(|| format!("cannot open {}", temp.display()))?;
+            let mut len = 0;
+            for event in events {
+                let line = format!("{}\n", serde_json::to_string(event)?);
+                file.write_all(line.as_bytes())?;
+                len += line.len() as u64;
+            }
+            file.sync_all()?;
+            std::fs::rename(&temp, &self.path)
+                .with_context(|| format!("cannot replace {}", self.path.display()))?;
+            if let Some(parent) = self.path.parent()
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            self.file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&self.path)
+                .with_context(|| format!("cannot open {}", self.path.display()))?;
+            self.len = len;
+            self.compacted_len = len;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
         }
-        file.sync_all()?;
-        std::fs::rename(&temp, &self.path)
-            .with_context(|| format!("cannot replace {}", self.path.display()))?;
-        if let Some(parent) = self.path.parent()
-            && let Ok(dir) = File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
-        self.file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&self.path)
-            .with_context(|| format!("cannot open {}", self.path.display()))?;
-        self.len = len;
-        self.compacted_len = len;
-        Ok(())
+        result
     }
 }
 
