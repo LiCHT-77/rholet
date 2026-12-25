@@ -705,7 +705,7 @@ async fn provider_plugins_extend_login_and_logout() {
         export default definePlugin((rholet) => {
           const streamFor = (provider) => async function* () {
             const account = await rholet.accounts.get(provider);
-            yield { type: "text", text: account.token ? "hello" : "missing" };
+            yield { type: "text", text: account.token ? `hello ${account.id}` : "missing" };
             yield { type: "stop", reason: "end_turn" };
           };
           rholet.providers.register({
@@ -763,7 +763,7 @@ async fn provider_plugins_extend_login_and_logout() {
     client
         .call("session.update", json!({"model": "testgpt/test"}))
         .await;
-    assert_eq!(client.ask("hi").await, "hello");
+    assert_eq!(client.ask("hi").await, "hello user-1");
 
     assert_eq!(home.ok(&["logout", "testgpt"]).await, "Signed out of TestGPT");
     let saved = fs::read_to_string(home.paths().account_file("testgpt")).unwrap();
@@ -777,7 +777,7 @@ async fn provider_plugins_extend_login_and_logout() {
     client
         .call("session.update", json!({"model": "teststatic/test"}))
         .await;
-    assert_eq!(client.ask("hi").await, "hello");
+    assert_eq!(client.ask("hi").await, "hello user-1");
 
     let revoked_before = openai.forms("/auth/revoke").len();
     openai.set(|s| s.subject = "user-2");
@@ -786,4 +786,5 @@ async fn provider_plugins_extend_login_and_logout() {
         .await;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(openai.forms("/auth/revoke").len(), revoked_before + 1);
+    assert_eq!(client.ask("hi").await, "hello user-2");
 }

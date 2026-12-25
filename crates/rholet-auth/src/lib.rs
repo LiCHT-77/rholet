@@ -167,7 +167,7 @@ impl Account {
             Session::ScopeDeclined => AccountAccess::ScopeDeclined,
             Session::SignedIn(tokens) if tokens.expires_at > now_ms() + RENEW_BEFORE_MS => {
                 AccountAccess::Ready(Access {
-                    id: self.client_id.clone(),
+                    id: self.subject.clone(),
                     token: tokens.access_token.clone(),
                 })
             }
@@ -242,7 +242,7 @@ impl OAuthProvider {
         let access = match self.account_access(account) {
             Err(AccountAccess::Renew) => match &account.session {
                 Session::SignedIn(tokens) if tokens.expires_at > now_ms() => Ok(Access {
-                    id: account.client_id.clone(),
+                    id: account.subject.clone(),
                     token: tokens.access_token.clone(),
                 }),
                 _ => Err(AccountAccess::Renew),
