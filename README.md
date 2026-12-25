@@ -7,6 +7,42 @@ Rholet（CLI 名 `rh`）は、Rust と QuickJS を組み合わせたローカル
 
 たとえば、TUI と Neovim で同じセッションの進捗をリアルタイムに確認できます。途中で TUI が落ちてもエージェントは作業を続け、再接続した UI は現在の状態を復元できます。
 
+## インストール
+
+macOS（Apple Silicon）と Linux（x86_64、arm64）で動きます。`target` は環境に合わせて `aarch64-apple-darwin`、`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` から選びます。
+Linux では CA 証明書も必要です。Debian や Ubuntu の最小構成では `ca-certificates` を入れてください。
+
+```sh
+target=aarch64-apple-darwin
+curl -fsSL "https://github.com/LiCHT-77/rholet/releases/latest/download/rholet-$target.tar.gz" | tar xz
+mkdir -p ~/.local/bin
+install "rholet-$target/rh" ~/.local/bin/
+```
+
+Nix では `nix run github:LiCHT-77/rholet` で起動できます。
+
+## 使い始める
+
+次のどれかでモデルのプロバイダーに接続します。
+
+- Anthropic: 環境変数 `ANTHROPIC_API_KEY` を設定する
+- OpenAI: 環境変数 `OPENAI_API_KEY` を設定する
+- ChatGPT のプラン: `rh login chatgpt` でサインインする
+
+作業するディレクトリで `rh` を実行すると、セッションが始まります。`/models` で使えるモデルを確認し、`/model プロバイダー/モデル名` で選びます。既定のモデルは `~/.config/rholet/config.json` に書きます。
+
+```json
+{ "model": "プロバイダー/モデル名" }
+```
+
+`rh attach` で直近のセッションに戻り、`rh run "プロンプト"` で TUI を開かずに実行します。ほかのコマンドは `rh --help` で確認できます。
+
+## データの扱い
+
+会話履歴、設定、ログ、認証情報は端末内に保存します。会話と、エージェントが読んだファイルやコマンドの出力は、選んだモデルのプロバイダーに送信します。設定した MCP サーバーや追加したプラグインも、それぞれの接続先にデータを送ることがあります。Rholet の開発者にデータを送る機能はありません。
+
+`rh login chatgpt` は、アカウントの識別子、メールアドレス、トークンを `~/.local/state/rholet` に保存し、サインインとモデルの利用に使います。`rh logout chatgpt` はトークンを削除します。アカウントの識別子とメールアドレスは、次回のサインインのために残ります。
+
 ## 設計思想
 
 ### セッションが実行状態を持つ
@@ -54,6 +90,9 @@ LLM プロバイダー、ツール、エージェントループの振る舞い�
 | リモート接続 | WebSocket、SSH |
 | セッション履歴 | JSONL |
 | セッション索引・メタデータ | SQLite、rusqlite |
-| 設定・保存先 | TOML、XDG Base Directory Specification |
+| 設定・保存先 | JSON、XDG Base Directory Specification |
 | 公式 TUI | Rust、Ratatui、Crossterm、公開 RPC API |
 
+## ライセンス
+
+[MIT](LICENSE-MIT) と [Apache-2.0](LICENSE-APACHE) のどちらかを選べます。
