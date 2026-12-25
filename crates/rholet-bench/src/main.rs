@@ -241,8 +241,14 @@ async fn main() -> Result<()> {
         runtime_dir: home.path().join("run/rholet"),
     };
     fs::write(home.path().join("bench.ts"), PLUGIN)?;
-    let config = "model = \"bench/x\"\n[plugins.bench]\npath = \"../../bench.ts\"\n[plugins.permissions.config]\nmode = \"auto\"\n";
-    fs::write(paths.config_file(), format!("{config}[plugins.bench.config]\n"))?;
+    let config = serde_json::json!({
+        "model": "bench/x",
+        "plugins": {
+            "bench": {"path": "../../bench.ts", "config": {}},
+            "permissions": {"config": {"mode": "auto"}},
+        }
+    });
+    fs::write(paths.config_file(), serde_json::to_string_pretty(&config)?)?;
     let wrapper = write_wrapper(home.path(), &rh)?;
     let bench = Bench {
         endpoint: Endpoint::Local(LocalBroker::new(paths.clone(), wrapper)),

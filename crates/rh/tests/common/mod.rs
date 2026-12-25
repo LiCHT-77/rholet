@@ -23,6 +23,22 @@ pub struct Model {
     pub requests: Arc<Mutex<Vec<Value>>>,
 }
 
+pub fn merge_json(base: &mut Value, layer: Value) {
+    match (base, layer) {
+        (Value::Object(base), Value::Object(layer)) => {
+            for (key, value) in layer {
+                match base.get_mut(&key) {
+                    Some(existing) => merge_json(existing, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, layer) => *base = layer,
+    }
+}
+
 fn result_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -322,13 +338,22 @@ impl Home {
 
     pub fn configure(&self, extra: &str) {
         let url = &self.model.url;
-        let config = format!(
-            "model = \"anthropic/test\"\n\
-             [plugins.anthropic.config]\nbase_url = \"{url}\"\napi_key = \"k\"\n\
-             [plugins.openai.config]\nbase_url = \"{url}/v1\"\napi_key = \"k\"\n\
-             [plugins.agent-loop.config]\nretry_base_ms = 10\n{extra}"
-        );
-        fs::write(self.path("config/rholet/config.toml"), config).unwrap();
+        let mut config = json!({
+            "model": "anthropic/test",
+            "plugins": {
+                "anthropic": {"config": {"base_url": url, "api_key": "k"}},
+                "openai": {"config": {"base_url": format!("{url}/v1"), "api_key": "k"}},
+                "agent-loop": {"config": {"retry_base_ms": 10}},
+            }
+        });
+        if !extra.trim().is_empty() {
+            merge_json(&mut config, serde_json::from_str(extra).unwrap());
+        }
+        fs::write(
+            self.path("config/rholet/config.json"),
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
     }
 
     pub fn path(&self, name: &str) -> PathBuf {

@@ -1,11 +1,10 @@
 use crate::Paths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{collections::BTreeMap, fs, io, path::Path, path::PathBuf};
-use toml::Table;
 
-pub const PROJECT_CONFIG: &str = ".rholet/config.toml";
+pub const PROJECT_CONFIG: &str = ".rholet/config.json";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -83,7 +82,7 @@ impl Config {
         {
             merge(&mut merged, layer);
         }
-        merged.try_into().context("invalid configuration")
+        serde_json::from_value(Value::Object(merged)).context("invalid configuration")
     }
 }
 
@@ -92,37 +91,43 @@ pub fn find_project(cwd: &Path) -> Option<&Path> {
     cwd.ancestors().find(|dir| dir.join(PROJECT_CONFIG).is_file())
 }
 
-fn read(path: &Path) -> Result<Option<Table>> {
+fn read(path: &Path) -> Result<Option<Map<String, Value>>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
-    let mut table: Table =
-        toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
+    let value: Value =
+        serde_json::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
+    let mut object = value
+        .as_object()
+        .cloned()
+        .with_context(|| format!("{} must contain a JSON object", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("/"));
-    for plugin in table
+    for plugin in object
         .get_mut("plugins")
-        .and_then(|v| v.as_table_mut())
+        .and_then(Value::as_object_mut)
         .into_iter()
-        .flat_map(|t| t.iter_mut())
+        .flat_map(Map::iter_mut)
+        .filter_map(|(_, plugin)| plugin.as_object_mut())
     {
-        if let Some(toml::Value::String(p)) = plugin.1.get_mut("path") {
+        if let Some(Value::String(p)) = plugin.get_mut("path") {
+            let path = Path::new(&*p);
             *p = match (p.strip_prefix("~/"), std::env::home_dir()) {
                 (Some(rest), Some(home)) => home.join(rest),
-                _ => base.join(&*p),
+                _ => base.join(path),
             }
             .to_string_lossy()
             .into_owned();
         }
     }
-    Ok(Some(table))
+    Ok(Some(object))
 }
 
-fn merge(base: &mut Table, layer: Table) {
+fn merge(base: &mut Map<String, Value>, layer: Map<String, Value>) {
     for (key, value) in layer {
         match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(a)), toml::Value::Table(b)) => merge(a, b),
+            (Some(Value::Object(a)), Value::Object(b)) => merge(a, b),
             (_, value) => {
                 base.insert(key, value);
             }
@@ -130,35 +135,28 @@ fn merge(base: &mut Table, layer: Table) {
     }
 }
 
-/// Flips `plugins.<name>.enabled` in the user's config and leaves the rest of the file,
-/// comments included, as it was.
+/// Flips `plugins.<name>.enabled` in the user's config.
 pub fn set_plugin_enabled(paths: &Paths, name: &str, enabled: bool) -> Result<()> {
     let file = paths.config_file();
-    let text = match fs::read_to_string(&file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+    let mut root = match fs::read_to_string(&file) {
+        Ok(text) => {
+            serde_json::from_str(&text).with_context(|| format!("cannot parse {}", file.display()))?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Object(Map::new()),
         Err(e) => return Err(e.into()),
     };
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .with_context(|| format!("cannot parse {}", file.display()))?;
-    let implicit = || {
-        let mut table = toml_edit::Table::new();
-        table.set_implicit(true);
-        toml_edit::Item::Table(table)
-    };
-    let plugins = doc.entry("plugins").or_insert_with(implicit);
-    let plugin = plugins
-        .as_table_like_mut()
-        .context("`plugins` is not a table")?
-        .entry(name)
-        .or_insert_with(toml_edit::table);
+    let root = root
+        .as_object_mut()
+        .with_context(|| format!("{} must contain a JSON object", file.display()))?;
+    let plugins = root.entry("plugins").or_insert_with(|| Value::Object(Map::new()));
+    let plugins = plugins.as_object_mut().context("`plugins` is not an object")?;
+    let plugin = plugins.entry(name).or_insert_with(|| Value::Object(Map::new()));
     plugin
-        .as_table_like_mut()
-        .with_context(|| format!("`plugins.{name}` is not a table"))?
-        .insert("enabled", toml_edit::value(enabled));
+        .as_object_mut()
+        .with_context(|| format!("`plugins.{name}` is not an object"))?
+        .insert("enabled".into(), Value::Bool(enabled));
     fs::create_dir_all(&paths.config_dir)?;
-    Ok(fs::write(file, doc.to_string())?)
+    Ok(fs::write(file, serde_json::to_string_pretty(&root)?)?)
 }
 
 #[cfg(test)]
@@ -183,12 +181,20 @@ mod tests {
         fs::create_dir_all(project.join(".rholet")).unwrap();
         fs::write(
             paths.config_file(),
-            "model = \"a/b\"\n[plugins.x.config]\none = 1\ntwo = 2\n",
+            r#"{
+              "model": "a/b",
+              "plugins": {"x": {"config": {"one": 1, "two": 2}}}
+            }"#,
         )
         .unwrap();
         fs::write(
             project.join(PROJECT_CONFIG),
-            "[plugins.x.config]\ntwo = 3\n[plugins.y]\npath = \"y.ts\"\n",
+            r#"{
+              "plugins": {
+                "x": {"config": {"two": 3}},
+                "y": {"path": "y.ts"}
+              }
+            }"#,
         )
         .unwrap();
 
@@ -208,20 +214,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths(dir.path());
         fs::create_dir_all(&paths.config_dir).unwrap();
-        fs::write(paths.config_file(), "modle = \"a/b\"\n").unwrap();
+        fs::write(paths.config_file(), r#"{"modle": "a/b"}"#).unwrap();
         assert!(Config::load(&paths, None).is_err());
     }
 
     #[test]
-    fn toggling_a_plugin_keeps_the_rest_of_the_file() {
+    fn toggling_a_plugin_keeps_the_rest_of_the_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths(dir.path());
         fs::create_dir_all(&paths.config_dir).unwrap();
-        fs::write(paths.config_file(), "# mine\nmodel = \"a/b\"\n").unwrap();
+        fs::write(paths.config_file(), r#"{"model": "a/b"}"#).unwrap();
         set_plugin_enabled(&paths, "mcp", false).unwrap();
+        let written: Value = serde_json::from_str(&fs::read_to_string(paths.config_file()).unwrap()).unwrap();
         assert_eq!(
-            fs::read_to_string(paths.config_file()).unwrap(),
-            "# mine\nmodel = \"a/b\"\n\n[plugins.mcp]\nenabled = false\n"
+            written,
+            serde_json::json!({"model": "a/b", "plugins": {"mcp": {"enabled": false}}})
         );
         set_plugin_enabled(&paths, "mcp", true).unwrap();
         assert!(Config::load(&paths, None).unwrap().plugins["mcp"].enabled);

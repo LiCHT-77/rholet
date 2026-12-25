@@ -245,7 +245,7 @@ fn config(paths: &Paths, command: ConfigCommand) -> Result<()> {
             let index = Index::open(paths)?;
             let trusted = |dir: &Path| index.is_trusted(dir).unwrap_or(false);
             let config = Config::load(paths, find_project(&cwd).filter(|dir| trusted(dir)))?;
-            print(toml::to_string_pretty(&config)?.trim_end())
+            print(serde_json::to_string_pretty(&config)?.trim_end())
         }
     }
 }

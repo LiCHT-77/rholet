@@ -113,7 +113,7 @@ async fn connect_speaks_json_rpc_on_stdio_including_batches() {
 #[tokio::test]
 async fn a_project_config_counts_only_once_the_directory_is_trusted() {
     let home = Home::new("").await;
-    home.write(".rholet/config.toml", "model = \"openai/project\"\n");
+    home.write(".rholet/config.json", r#"{"model":"openai/project"}"#);
     let model = async || {
         home.json(&["call", &home.ok(&["new"]).await, "session.get"])
             .await["state"]

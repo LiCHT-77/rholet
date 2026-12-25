@@ -14,7 +14,7 @@ export function definePlugin(setup: Setup): Setup;
 
 export interface Rholet {
   readonly plugin: { readonly name: string; readonly version: string };
-  /** `plugins.<name>.config` from config.toml. */
+  /** `plugins.<name>.config` from config.json. */
   readonly config: any;
   readonly paths: { readonly config: string };
   readonly session: {
@@ -32,15 +32,15 @@ export interface Rholet {
     list(): ToolDefinition[];
   };
   readonly providers: { register(provider: Provider): Disposable };
-  /** Active only when `slots.loop` in config.toml names this plugin. */
+  /** Active only when `slots.loop` in config.json names this plugin. */
   readonly loop: { register(loop: { run(turn: Turn): Promise<void> }): Disposable };
-  /** Active only when `slots.context` in config.toml names this plugin. */
+  /** Active only when `slots.context` in config.json names this plugin. */
   readonly context: {
     register(context: {
       build(request: { messages: ModelMessage[] }, options: { signal: AbortSignal }): Promise<Context> | Context;
     }): Disposable;
   };
-  /** Active only when `slots.permissions` in config.toml names this plugin. */
+  /** Active only when `slots.permissions` in config.json names this plugin. */
   readonly permissions: { register(policy: PermissionPolicy): Disposable };
   readonly commands: {
     register(command: Command): Disposable;

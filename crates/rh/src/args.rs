@@ -30,7 +30,7 @@ pub struct Args {
 
 #[derive(clap::Args)]
 pub struct SessionOptions {
-    /// Model as provider/name. Defaults to `model` in config.toml
+    /// Model as provider/name. Defaults to `model` in config.json
     #[arg(short, long)]
     pub model: Option<String>,
     /// Title shown in the session list
@@ -185,7 +185,7 @@ pub enum Command {
     },
     /// Sign out of ChatGPT
     Logout,
-    /// Use the .rholet/config.toml of a directory
+    /// Use the .rholet/config.json of a directory
     Trust {
         #[arg(default_value = ".")]
         dir: PathBuf,

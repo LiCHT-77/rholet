@@ -162,7 +162,7 @@ impl Session {
             .take()
             .or_else(|| self.hub.read(|s| s.meta.model.clone()))
             .ok_or_else(|| {
-                PluginError::new("no model is set; use /model provider/name or set `model` in config.toml")
+                PluginError::new("no model is set; use /model provider/name or set `model` in config.json")
             })?;
         if live {
             let payload = json!({
