@@ -22,7 +22,9 @@ pub enum Link {
 }
 
 pub enum Overlay {
-    Help,
+    Help {
+        scroll: usize,
+    },
     Sessions {
         list: Vec<SessionSummary>,
         selected: usize,
@@ -109,6 +111,7 @@ impl App {
             }
             Message::Disconnected(reason) => self.link = Link::Down(reason),
             Message::Stopped => self.link = Link::Stopped,
+            Message::Shutdown => self.quit = true,
             Message::Sessions(list) => self.overlay = Some(Overlay::Sessions { list, selected: 0 }),
             Message::Commands(commands) => self.commands = commands,
             Message::Output(text) => self.say(NoticeLevel::Info, text),
@@ -166,7 +169,12 @@ impl App {
         self.scroll = 0;
         match text.trim() {
             "/quit" => self.quit = true,
-            "/keys" => self.overlay = Some(Overlay::Help),
+            "/stop" => match &self.link {
+                Link::Up(rpc) => self.connection.shutdown(rpc),
+                Link::Stopped => self.quit = true,
+                Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
+            },
+            "/keys" => self.overlay = Some(Overlay::Help { scroll: 0 }),
             "/sessions" => self.connection.list_sessions(),
             "/new" => {
                 if let Some(live) = &self.live {
@@ -189,6 +197,14 @@ impl App {
     }
 
     fn on_overlay_key(&mut self, key: KeyEvent) {
+        if let Some(Overlay::Help { scroll }) = &mut self.overlay {
+            match key.code {
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = scroll.saturating_add(1),
+                _ => self.overlay = None,
+            }
+            return;
+        }
         let Some(Overlay::Sessions { list, selected }) = &mut self.overlay else {
             self.overlay = None;
             return;
@@ -265,7 +281,7 @@ impl App {
             KeyCode::Down => self.editor.down(),
             KeyCode::PageUp => self.scroll += self.height,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.height),
-            KeyCode::F(1) => self.overlay = Some(Overlay::Help),
+            KeyCode::F(1) => self.overlay = Some(Overlay::Help { scroll: 0 }),
             _ => {}
         }
         self.sync_suggestion_selection();
@@ -308,6 +324,7 @@ impl App {
             ("new", "Start another session here"),
             ("quit", "Leave; the session goes on"),
             ("sessions", "Open another session"),
+            ("stop", "Stop the session and leave"),
         ];
         let own = own.map(|(name, description)| CommandInfo {
             name: name.into(),

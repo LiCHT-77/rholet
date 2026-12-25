@@ -25,7 +25,7 @@ const MAX_DETAIL_ROWS: usize = 16;
 const PREVIEW_ROWS: usize = 6;
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
-const KEYS: [(&str, &str); 12] = [
+const KEYS: [(&str, &str); 13] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
@@ -38,6 +38,7 @@ const KEYS: [(&str, &str); 12] = [
     ("Tab", "complete a command"),
     ("Ctrl+C", "clear the input, or leave when it is empty"),
     ("Ctrl+D, /quit", "leave; the session goes on"),
+    ("/stop", "stop the session and leave"),
 ];
 
 #[derive(Default)]
@@ -399,7 +400,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(hint_lines.collect::<Vec<_>>()), hints);
     frame.render_widget(Paragraph::new(status_line(app)), status);
 
-    match &app.overlay {
+    match &mut app.overlay {
         None => frame.set_cursor_position(Position::new(
             input.x + cursor_column as u16,
             input.y + 1 + (cursor_row - first_row) as u16,
@@ -408,9 +409,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     }
 }
 
-fn draw_overlay(overlay: &Overlay, frame: &mut Frame, area: Rect) {
-    let (title, lines, selected) = match overlay {
-        Overlay::Help => {
+fn draw_overlay(overlay: &mut Overlay, frame: &mut Frame, area: Rect) {
+    let (title, lines, selected) = match &*overlay {
+        Overlay::Help { .. } => {
             let keys = KEYS
                 .iter()
                 .map(|(key, what)| Line::from(vec![format!("{key:<20}").bold(), (*what).into()]));
@@ -445,7 +446,15 @@ fn draw_overlay(overlay: &Overlay, frame: &mut Frame, area: Rect) {
         width,
         height,
     };
-    let skip = (selected + 1).saturating_sub(height as usize - 2);
+    let visible = height as usize - 2;
+    let max_skip = lines.len().saturating_sub(visible);
+    let skip = match overlay {
+        Overlay::Help { scroll } => {
+            *scroll = (*scroll).min(max_skip);
+            *scroll
+        }
+        Overlay::Sessions { .. } => (selected + 1).saturating_sub(visible),
+    };
     frame.render_widget(Clear, popup);
     let text = Text::from(lines.into_iter().skip(skip).collect::<Vec<_>>());
     frame.render_widget(Paragraph::new(text).block(Border::bordered().title(title)), popup);
@@ -661,6 +670,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_shuts_down_the_session_and_leaves_after_the_reply() {
+        let mut f = Fixture::new(50, 14).await;
+        f.type_text("/stop");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.shutdown"));
+        assert!(!f.app.quit);
+        f.server
+            .tx
+            .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": null}).to_string())
+            .await
+            .unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        assert!(matches!(message, Message::Shutdown));
+        f.app.on_message(message);
+        assert!(f.app.quit);
+    }
+
+    #[tokio::test]
     async fn command_suggestions_are_selected_with_up_and_down() {
         let mut f = Fixture::new(50, 14).await;
         let commands = json!([
@@ -677,7 +705,7 @@ mod tests {
         assert!(f.screen().contains("→ /keys"));
         f.key(KeyCode::Up, KeyModifiers::NONE);
         f.key(KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(f.app.selected_suggestion(), 5);
+        assert_eq!(f.app.selected_suggestion(), 6);
         assert!(f.screen().contains("→ /zzz"));
         f.key(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(f.app.editor.text(), "/zzz ");
@@ -693,10 +721,10 @@ mod tests {
         f.app
             .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
         f.type_text("/");
-        for _ in 0..5 {
+        for _ in 0..6 {
             f.key(KeyCode::Down, KeyModifiers::NONE);
         }
-        assert_eq!(f.app.selected_suggestion(), 5);
+        assert_eq!(f.app.selected_suggestion(), 6);
         assert!(f.screen().contains("→ /zzz"));
     }
 
@@ -714,6 +742,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn help_scrolls_to_show_every_key_in_a_short_terminal() {
+        let mut f = Fixture::new(60, 16).await;
+        f.app.overlay = Some(Overlay::Help { scroll: 0 });
+        assert!(!f.screen().contains("/stop"));
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(f.screen().contains("/stop"));
+        f.key(KeyCode::Up, KeyModifiers::NONE);
+        assert!(!f.screen().contains("/stop"));
+    }
+
+    #[tokio::test]
     async fn tiny_terminals_do_not_panic() {
         for (width, height) in [(1, 1), (3, 2), (5, 3)] {
             let mut f = Fixture::new(width, height).await;
@@ -727,7 +766,7 @@ mod tests {
             );
             f.app.editor.insert("日本");
             f.screen();
-            f.app.overlay = Some(Overlay::Help);
+            f.app.overlay = Some(Overlay::Help { scroll: 0 });
             f.screen();
         }
     }
