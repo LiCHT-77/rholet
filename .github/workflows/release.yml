@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - flake.nix
+      - flake.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            package: default
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            package: static
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            package: static
+    runs-on: ${{ matrix.runner }}
+    env:
+      NAME: rholet-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix flake check -L
+      - run: nix build -L ".#${{ matrix.package }}"
+      - name: Package
+        run: |
+          mkdir "$NAME"
+          cp -R result/bin/rh result/share "$NAME"
+          chmod -R u+w "$NAME"
+          tar czf "$NAME.tar.gz" "$NAME"
+      - name: Check that the tag names the version
+        if: github.ref_type == 'tag'
+        run: test "$("$NAME/rh" --version)" = "rh ${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum rholet-*.tar.gz > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes rholet-*.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
