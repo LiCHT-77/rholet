@@ -55,6 +55,13 @@
               installShellCompletion --cmd rh --$shell <($out/bin/rh completions $shell)
             done
           '';
+          postFixup = lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+            install_name_tool -change ${pkgs.libiconv}/lib/libiconv.2.dylib /usr/lib/libiconv.2.dylib $out/bin/rh
+            if otool -L $out/bin/rh | tail -n +2 | grep ${builtins.storeDir}; then
+              echo "rh would not start on a machine without Nix" >&2
+              exit 1
+            fi
+          '';
           meta = {
             description = "Local-first coding agent, one process per session";
             mainProgram = "rh";
