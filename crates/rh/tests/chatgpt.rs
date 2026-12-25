@@ -429,6 +429,16 @@ async fn sessions_that_find_an_expired_token_renew_it_once() {
 }
 
 #[tokio::test]
+async fn short_lived_tokens_remain_usable() {
+    let openai = OpenAi::start().await;
+    openai.set(|s| s.expires_in = 5);
+    let home = openai.connected("").await;
+    openai.reply(&[message("hi")]);
+    assert_eq!(chat(&home).await.ask("hi").await, "hi");
+    assert_eq!(openai.forms("/auth/token").len(), 2);
+}
+
+#[tokio::test]
 async fn a_cancelled_turn_does_not_lose_the_renewed_token() {
     let openai = OpenAi::start().await;
     openai.set(|s| s.expires_in = 1);

@@ -239,7 +239,16 @@ impl OAuthProvider {
             Err(failure) if failure.ends_session() => Session::SignedOut,
             Err(failure) => return Err(self.renewal(failure)),
         };
-        let access = self.account_access(account);
+        let access = match self.account_access(account) {
+            Err(AccountAccess::Renew) => match &account.session {
+                Session::SignedIn(tokens) if tokens.expires_at > now_ms() => Ok(Access {
+                    id: account.client_id.clone(),
+                    token: tokens.access_token.clone(),
+                }),
+                _ => Err(AccountAccess::Renew),
+            },
+            access => access,
+        };
         store.save().map_err(AccessError::Store)?;
         access.map_err(|state| match state {
             AccountAccess::Renew => self.renewal(Failure {
