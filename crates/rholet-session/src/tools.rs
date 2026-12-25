@@ -5,10 +5,10 @@ use crate::{
 };
 use rholet_plugin::{PluginError, host::OpResult};
 use rholet_protocol::{
-    Approval, ApprovalId, Block, CallId, Decision, Event, NoticeLevel, ToolResult, ToolRun, ToolStatus,
+    Approval, ApprovalId, Block, CallId, Decision, Event, NoticeLevel, Role, ToolResult, ToolRun, ToolStatus,
     now_ms,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +19,21 @@ pub struct ToolCall {
     name: String,
     #[serde(default)]
     input: Value,
+}
+
+impl Serialize for ToolCall {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut call = serializer.serialize_struct("ToolCall", 4)?;
+        call.serialize_field("type", "tool_call")?;
+        call.serialize_field("id", &self.id)?;
+        call.serialize_field("name", &self.name)?;
+        call.serialize_field("input", &self.input)?;
+        call.end()
+    }
 }
 
 #[derive(Deserialize)]
@@ -288,16 +303,42 @@ impl Session {
         });
     }
 
+    pub fn open_calls(&self) -> Vec<ToolCall> {
+        self.hub.read(|s| {
+            let Some(response) = s.messages.iter().rev().find(|m| m.role == Role::Assistant) else {
+                return Vec::new();
+            };
+            response
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::ToolCall { id, name, input }
+                        if !s.tool(id).is_some_and(|run| run.status.is_finished()) =>
+                    {
+                        Some(ToolCall {
+                            id: id.clone(),
+                            name: name.clone(),
+                            input: input.clone(),
+                        })
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
     /// Gives every call without a result one, because providers reject a conversation in which
     /// a call was never answered.
     pub fn settle_calls(&self, status: ToolStatus, reason: &str) {
         let open: Vec<_> = self.hub.read(|s| {
+            let tools: std::collections::HashMap<_, _> =
+                s.tools.iter().map(|run| (run.call_id.as_str(), run)).collect();
             let calls = s.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
                 Block::ToolCall { id, name, input } => Some((id, name, input)),
                 _ => None,
             });
             calls
-                .filter(|(id, ..)| !s.tool(id).is_some_and(|run| run.status.is_finished()))
+                .filter(|(id, ..)| !tools.get(id.as_str()).is_some_and(|run| run.status.is_finished()))
                 .map(|(id, name, input)| {
                     let run = ToolRun {
                         call_id: id.clone(),
@@ -308,7 +349,7 @@ impl Session {
                         output: String::new(),
                         content: Vec::new(),
                     };
-                    (run, s.tool(id).is_some())
+                    (run, tools.contains_key(id.as_str()))
                 })
                 .collect()
         });
@@ -319,5 +360,24 @@ impl Session {
             }
             self.finish_tool(&call_id, status, vec![Block::Text { text: reason.into() }]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolCall;
+    use serde_json::json;
+
+    #[test]
+    fn open_calls_keep_their_block_type() {
+        let call = ToolCall {
+            id: "c".into(),
+            name: "read".into(),
+            input: json!({"path": "f"}),
+        };
+        assert_eq!(
+            serde_json::to_value(call).unwrap(),
+            json!({"type": "tool_call", "id": "c", "name": "read", "input": {"path": "f"}})
+        );
     }
 }

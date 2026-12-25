@@ -1,10 +1,13 @@
 use crate::Wire;
-use rholet_protocol::{ErrorObject, Message, RpcId, RpcResult};
+use rholet_protocol::{ErrorObject, Message, RpcId, RpcResult, method::notification};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -31,12 +34,15 @@ fn disconnected() -> ErrorObject {
     ErrorObject::new(ErrorObject::DISCONNECTED, "the connection closed")
 }
 
+const MAX_QUEUED_NOTIFICATIONS: usize = 1024;
+
 impl RpcClient {
-    pub fn new(mut wire: Wire) -> (Self, mpsc::UnboundedReceiver<Notification>) {
+    pub fn new(mut wire: Wire) -> (Self, mpsc::Receiver<Notification>) {
         let pending = Arc::new(Mutex::new(Pending::default()));
-        let (notify, notifications) = mpsc::unbounded_channel();
+        let (notify, notifications) = mpsc::channel(MAX_QUEUED_NOTIFICATIONS);
         let calls = pending.clone();
         tokio::spawn(async move {
+            let lagging = Arc::new(AtomicBool::new(false));
             while let Some(line) = wire.rx.recv().await {
                 match Message::parse(&line) {
                     Ok(Message::Response {
@@ -48,7 +54,22 @@ impl RpcClient {
                         }
                     }
                     Ok(Message::Notification { method, params }) => {
-                        let _ = notify.send(Notification { method, params });
+                        if lagging.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if notify.try_send(Notification { method, params }).is_err()
+                            && !lagging.swap(true, Ordering::Relaxed)
+                        {
+                            let marker = Notification {
+                                method: notification::LAGGED.into(),
+                                params: Value::Object(Default::default()),
+                            };
+                            let (notify, lagging) = (notify.clone(), lagging.clone());
+                            tokio::spawn(async move {
+                                let _ = notify.send(marker).await;
+                                lagging.store(false, Ordering::Relaxed);
+                            });
+                        }
                     }
                     other => tracing::warn!("unexpected message: {other:?}"),
                 }
@@ -184,5 +205,34 @@ mod tests {
             client.call::<Value>("x", ()).await.unwrap_err().code,
             ErrorObject::DISCONNECTED
         );
+    }
+
+    #[tokio::test]
+    async fn a_slow_consumer_is_told_that_notifications_were_dropped() {
+        let (near, far) = Wire::pair();
+        let (_client, mut notifications) = RpcClient::new(near);
+        let sent = MAX_QUEUED_NOTIFICATIONS + 100;
+        let writer = tokio::spawn(async move {
+            for i in 0..sent {
+                let notification = Message::Notification {
+                    method: "test".into(),
+                    params: json!([i]),
+                };
+                far.tx.send(notification.to_line()).await.unwrap();
+            }
+        });
+        writer.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let (mut regular, mut lagged) = (0, 0);
+        while let Some(notification) = notifications.recv().await {
+            if notification.method == notification::LAGGED {
+                lagged += 1;
+            } else {
+                regular += 1;
+            }
+        }
+        assert!(lagged > 0, "regular={regular} lagged={lagged}");
+        assert!(regular < sent, "regular={regular} sent={sent}");
     }
 }

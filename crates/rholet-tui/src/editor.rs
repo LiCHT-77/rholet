@@ -1,11 +1,15 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+const MAX_HISTORY: usize = 200;
+const MAX_HISTORY_BYTES: usize = 256 * 1024;
+
 #[derive(Default)]
 pub struct Editor {
     text: String,
     cursor: usize,
     history: Vec<String>,
+    history_bytes: usize,
     recalled: Option<usize>,
 }
 
@@ -31,8 +35,12 @@ impl Editor {
     pub fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
         self.clear();
-        if self.history.last() != Some(&text) {
+        if self.history.last() != Some(&text) && text.len() <= MAX_HISTORY_BYTES {
+            self.history_bytes += text.len();
             self.history.push(text.clone());
+            while self.history.len() > MAX_HISTORY || self.history_bytes > MAX_HISTORY_BYTES {
+                self.history_bytes -= self.history.remove(0).len();
+            }
         }
         text
     }
@@ -233,5 +241,16 @@ mod tests {
         assert_eq!(e.text(), "first");
         e.down();
         assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut e = Editor::default();
+        for i in 0..MAX_HISTORY + 20 {
+            e.set(format!("prompt {i}"));
+            e.take();
+        }
+        assert_eq!(e.history.len(), MAX_HISTORY);
+        assert_eq!(e.history[0], "prompt 20");
     }
 }

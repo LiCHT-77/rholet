@@ -8,8 +8,7 @@ export default definePlugin((rholet) => {
   const generate = async (turn: Turn): Promise<ChatMessage> => {
     for (let attempt = 0; ; attempt++) {
       try {
-        const { system, messages } = await turn.context();
-        return await turn.generate({ system, messages, tools: rholet.tools.list() });
+        return await turn.generate({ tools: rholet.tools.list() });
       } catch (error: any) {
         if (!error.retryable || attempt >= max_retries) throw error;
         const delay = retry_base_ms * 2 ** attempt;
@@ -35,15 +34,7 @@ export default definePlugin((rholet) => {
   };
 
   /** Calls without a result: those of the newest response, or those a restart left behind. */
-  const openCalls = (turn: Turn): ToolCall[] => {
-    const messages = turn.messages();
-    const last = messages.findLastIndex((message) => message.role === "assistant");
-    const response = messages[last];
-    if (response?.role !== "assistant") return [];
-    const results = messages[last + 1];
-    const done = new Set(results?.role === "tool" ? results.results.map((result) => result.call_id) : []);
-    return response.blocks.filter((block) => block.type === "tool_call").filter((call) => !done.has(call.id));
-  };
+  const openCalls = (turn: Turn) => turn.openCalls();
 
   const setTitle = (turn: Turn) => {
     const first = turn.messages().find((message) => message.role === "user");

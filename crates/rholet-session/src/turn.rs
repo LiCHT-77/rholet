@@ -17,6 +17,7 @@ pub struct GenerateRequest {
     model: Option<String>,
     #[serde(default)]
     system: String,
+    #[serde(default)]
     messages: Value,
     #[serde(default)]
     tools: Vec<Value>,
@@ -138,16 +139,31 @@ impl Session {
 
     pub async fn build_context(self: &Arc<Self>, cancel: &CancellationToken) -> OpResult {
         let name = self.config().slots.context.clone();
-        let messages = self.hub.read(|s| s.model_messages());
-        match self.slot(Kind::Context, &name) {
-            Some(context) => {
-                self.invoke(&context, "build", json!({"messages": messages}), cancel)
-                    .await
-            }
-            None => Err(PluginError::new(format!(
-                "plugin {name} does not provide a context"
-            ))),
-        }
+        let context = self
+            .slot(Kind::Context, &name)
+            .ok_or_else(|| PluginError::new(format!("plugin {name} does not provide a context")))?;
+        let cover = self
+            .context_cover
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(entry, _)| *entry == context.id)
+            .map(|(_, id)| id.clone());
+        let (messages, covered) = self.hub.read(|s| s.model_messages_after(cover.as_ref()));
+        let built = self
+            .invoke(
+                &context,
+                "build",
+                json!({"messages": messages, "covered": covered}),
+                cancel,
+            )
+            .await?;
+        let cover = built
+            .get("covers_until")
+            .and_then(Value::as_str)
+            .map(|id| (context.id, MessageId(id.into())));
+        *self.context_cover.lock().unwrap() = cover;
+        Ok(built)
     }
 
     pub async fn generate(
@@ -165,6 +181,16 @@ impl Session {
                 PluginError::new("no model is set; use /model provider/name or set `model` in config.json")
             })?;
         if live {
+            if request.messages.is_null() {
+                let context = self.build_context(cancel).await?;
+                if !context["messages"].is_array() {
+                    return Err(PluginError::new("the context plugin returned no messages"));
+                }
+                if request.system.is_empty() {
+                    request.system = context["system"].as_str().unwrap_or_default().into();
+                }
+                request.messages = context["messages"].clone();
+            }
             let payload = json!({
                 "model": model, "system": request.system, "messages": request.messages, "tools": request.tools,
             });
