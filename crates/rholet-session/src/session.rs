@@ -139,17 +139,23 @@ impl Session {
     }
 
     pub fn cancel(&self, clear_queue: bool) -> Result<bool, String> {
+        let mut queue_error = None;
         if clear_queue {
             for prompt in self.hub.read(|s| s.queue.clone()) {
-                self.hub.commit(Event::PromptDequeued {
+                if let Err(error) = self.hub.commit(Event::PromptDequeued {
                     prompt_id: prompt.id,
                     turn_id: None,
-                })?;
+                }) {
+                    queue_error.get_or_insert(error);
+                }
             }
         }
         let turn = self.turn.lock().unwrap().clone();
         if let Some(turn) = &turn {
             turn.cancel.cancel();
+        }
+        if let Some(error) = queue_error {
+            return Err(error);
         }
         Ok(turn.is_some())
     }
