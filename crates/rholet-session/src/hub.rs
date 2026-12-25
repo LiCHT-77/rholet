@@ -179,9 +179,11 @@ impl Hub {
             let mut start = original;
             for message in state.messages.iter().rev() {
                 let mut cost = serde_json::to_vec(message).map_or(0, |v| v.len());
+                let mut message_references = std::collections::HashSet::new();
                 for block in &message.blocks {
                     if let rholet_protocol::Block::ToolCall { id, .. } = block
-                        && referenced.insert(id.clone())
+                        && !referenced.contains(id)
+                        && message_references.insert(id.clone())
                         && let Some(run) = state.tools.iter().find(|run| run.call_id == *id)
                     {
                         cost += serde_json::to_vec(run).map_or(0, |v| v.len());
@@ -192,6 +194,7 @@ impl Hub {
                 }
                 used += cost;
                 start -= 1;
+                referenced.extend(message_references);
             }
             state.messages.drain(..start);
             state
@@ -540,6 +543,67 @@ mod tests {
         assert_eq!(replay.next_after.generation, journal.generation());
         let continuation = hub.events_after(Some(replay.next_after), Some(20)).unwrap();
         assert!(!continuation.cursor_reset);
+    }
+
+    #[test]
+    fn a_snapshot_omits_tool_outputs_whose_messages_crossed_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        for i in 0..10 {
+            let call_id = rholet_protocol::CallId(format!("c{i}"));
+            hub.commit(Event::MessageFinished {
+                message: rholet_protocol::ChatMessage {
+                    id: MessageId(format!("m{i}")),
+                    role: rholet_protocol::Role::Assistant,
+                    blocks: vec![rholet_protocol::Block::ToolCall {
+                        id: call_id.clone(),
+                        name: "read".into(),
+                        input: json!({}),
+                    }],
+                    created_at: i,
+                    prompt_id: None,
+                    turn_id: None,
+                    model: None,
+                    usage: None,
+                    stop_reason: None,
+                },
+            })
+            .unwrap();
+            hub.commit(Event::ToolStarted {
+                run: rholet_protocol::ToolRun {
+                    call_id,
+                    name: "read".into(),
+                    input: json!({}),
+                    title: "read".into(),
+                    status: rholet_protocol::ToolStatus::Completed,
+                    output: String::new(),
+                    content: vec![rholet_protocol::Block::Text {
+                        text: "x".repeat(10_000),
+                    }],
+                },
+            })
+            .unwrap();
+        }
+
+        let snapshot = hub.snapshot();
+        let referenced: std::collections::HashSet<_> = snapshot
+            .state
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                rholet_protocol::Block::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            snapshot
+                .state
+                .tools
+                .iter()
+                .all(|run| referenced.contains(&run.call_id)),
+            "snapshot keeps an unreferenced tool output"
+        );
     }
 
     #[test]
