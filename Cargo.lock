@@ -2286,9 +2286,12 @@ name = "rh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
+ "base64",
  "clap",
  "clap_complete",
  "futures-util",
+ "reqwest",
  "rholet-chatgpt",
  "rholet-client",
  "rholet-plugin",

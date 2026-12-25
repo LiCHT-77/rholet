@@ -1,0 +1,5 @@
+name = "chatgpt"
+version = "0.1.0"
+description = "OpenAI models through your ChatGPT plan, after rh login"
+activate = "demand"
+providers = ["chatgpt"]

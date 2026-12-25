@@ -1,0 +1,250 @@
+import {
+  type Block,
+  type ModelMessage,
+  type ProviderRequest,
+  type Response,
+  type StreamEvent,
+  type ToolResult,
+  definePlugin,
+} from "@rholet/sdk";
+
+const PROVIDER = "chatgpt";
+
+interface Item {
+  type: string;
+  [key: string]: unknown;
+}
+
+/** Encrypted reasoning is readable only for the model and the account it was made with. */
+interface Origin {
+  model: string;
+  account: string;
+}
+
+interface Reasoning extends Origin {
+  provider: typeof PROVIDER;
+  item: Item;
+}
+
+/** Input cut off by the token limit stays text, which fails validation and tells the model. */
+const parseInput = (json: string) => {
+  try {
+    return json ? JSON.parse(json) : {};
+  } catch {
+    return json;
+  }
+};
+
+const toContent = (blocks: Block[]) =>
+  blocks.flatMap((block): object[] => {
+    if (block.type === "text") return [{ type: "input_text", text: block.text }];
+    if (block.type !== "image") return [];
+    return [{ type: "input_image", detail: "auto", image_url: `data:${block.media_type};base64,${block.data}` }];
+  });
+
+const toOutput = (blocks: Block[], origin: Origin) => {
+  const phase = blocks.some((block) => block.type === "tool_call") ? "commentary" : "final_answer";
+  const items = blocks.flatMap((block): Item[] => {
+    switch (block.type) {
+      case "text":
+        if (!block.text.trim()) return [];
+        return [{ type: "message", role: "assistant", phase, content: [{ type: "output_text", text: block.text }] }];
+      case "thinking": {
+        const data: Reasoning | undefined = block.provider_data;
+        const readable =
+          data?.provider === PROVIDER && data.model === origin.model && data.account === origin.account;
+        return readable ? [data.item] : [];
+      }
+      case "tool_call": {
+        const input = typeof block.input === "object" ? (block.input ?? {}) : {};
+        return [{ type: "function_call", call_id: block.id, name: block.name, arguments: JSON.stringify(input) }];
+      }
+      case "image":
+        return [];
+    }
+  });
+  // The API refuses reasoning that nothing follows.
+  return items.slice(0, items.findLastIndex((item) => item.type !== "reasoning") + 1);
+};
+
+const toResult = (result: ToolResult) => {
+  const texts = result.content.filter((block) => block.type === "text").map((block) => block.text);
+  const images = result.content.filter((block) => block.type === "image");
+  const text = (result.is_error ? "Error: " : "") + (texts.join("\n") || "(no text output)");
+  return images.length > 0 ? toContent([{ type: "text", text }, ...images]) : text;
+};
+
+const toInput = (message: ModelMessage, origin: Origin): Item[] => {
+  switch (message.role) {
+    case "user":
+      return [{ type: "message", role: "user", content: toContent(message.blocks) }];
+    case "assistant":
+      return toOutput(message.blocks, origin);
+    case "tool":
+      return message.results.map((result) => ({
+        type: "function_call_output",
+        call_id: result.call_id,
+        output: toResult(result),
+      }));
+  }
+};
+
+const USAGE = "manage usage at https://chatgpt.com/settings/usage";
+const ERRORS: Record<string, { retryable: boolean; hint?: string }> = {
+  rate_limit_exceeded: { retryable: true },
+  server_error: { retryable: true },
+  server_is_overloaded: { retryable: true },
+  slow_down: { retryable: true },
+  subscription_sharing_usage_unavailable: { retryable: true },
+  subscription_sharing_user_unavailable: { retryable: true },
+  subscription_sharing_usage_limit_exceeded: { retryable: false, hint: USAGE },
+  subscription_sharing_workplace_individual_usage_limit_exceeded: {
+    retryable: false,
+    hint: "the admin of your workspace can raise the limit",
+  },
+};
+
+const failure = (error: { code?: string; message?: string } | undefined, status?: number) => {
+  const known = ERRORS[error?.code ?? ""];
+  const hint = known?.hint ?? (status === 401 ? "run `rh login` to sign in again" : undefined);
+  const text = [error?.message ?? error?.code ?? "no explanation was given", hint].filter(Boolean).join("; ");
+  const transient = status !== undefined && (status === 408 || status === 429 || status >= 500);
+  return Object.assign(new Error(`ChatGPT error${status ? ` ${status}` : ""}: ${text}`), {
+    retryable: known?.retryable ?? transient,
+  });
+};
+
+const httpFailure = async (response: Response) => {
+  const text = await response.text();
+  try {
+    const body = JSON.parse(text);
+    return failure(body.error ?? { message: body.detail ?? text }, response.status);
+  } catch {
+    return failure({ message: text || undefined }, response.status);
+  }
+};
+
+async function* readStream(response: Response, origin: Origin): AsyncGenerator<StreamEvent> {
+  let called = false;
+  let previous: string | undefined;
+  for await (const { data } of response.events()) {
+    const event = JSON.parse(data);
+    switch (event.type) {
+      case "response.output_item.added":
+        if (event.item.type === "message" && previous === "message") yield { type: "text", text: "\n\n" };
+        break;
+      case "response.output_text.delta":
+      case "response.refusal.delta":
+        yield { type: "text", text: event.delta };
+        break;
+      case "response.reasoning_summary_part.added":
+        if (event.summary_index > 0) yield { type: "thinking", text: "\n\n" };
+        break;
+      case "response.reasoning_summary_text.delta":
+        yield { type: "thinking", text: event.delta };
+        break;
+      case "response.output_item.done": {
+        const { item } = event;
+        previous = item.type;
+        if (item.type === "reasoning" && item.encrypted_content) {
+          const { type, id, summary, encrypted_content } = item;
+          const reasoning: Reasoning = { provider: PROVIDER, ...origin, item: { type, id, summary, encrypted_content } };
+          yield { type: "thinking_data", provider_data: reasoning };
+        } else if (item.type === "function_call") {
+          called = true;
+          yield { type: "tool_call", id: item.call_id, name: item.name, input: parseInput(item.arguments) };
+        }
+        break;
+      }
+      case "response.completed":
+      case "response.incomplete": {
+        const { usage, incomplete_details } = event.response;
+        const cached = usage?.input_tokens_details?.cached_tokens ?? 0;
+        yield {
+          type: "usage",
+          input_tokens: (usage?.input_tokens ?? 0) - cached,
+          output_tokens: usage?.output_tokens ?? 0,
+          cache_read_tokens: cached,
+        };
+        const cut = incomplete_details?.reason;
+        yield {
+          type: "stop",
+          reason: cut ? (cut === "max_output_tokens" ? "max_tokens" : cut) : called ? "tool_use" : "end_turn",
+        };
+        return;
+      }
+      case "response.failed":
+        throw failure(event.response.error);
+      case "error":
+        throw failure(event.error ?? event);
+    }
+  }
+  throw Object.assign(new Error("the response ended early"), { retryable: true });
+}
+
+export default definePlugin((rholet) => {
+  const { base_url = "https://api.openai.com/v1", headers: extraHeaders = {}, extra_body = {} } = rholet.config;
+
+  const connect = async (signal: AbortSignal) => {
+    const { id, token } = await rholet.accounts.get("chatgpt", { signal });
+    return {
+      account: id,
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...extraHeaders },
+    };
+  };
+
+  rholet.providers.register({
+    id: PROVIDER,
+    async *stream({ model, system, messages, tools }: ProviderRequest, { signal }) {
+      const { account, headers } = await connect(signal);
+      const origin = { model, account };
+      const response = await rholet.http.fetch(`${base_url}/responses`, {
+        method: "POST",
+        headers,
+        signal,
+        body: JSON.stringify({
+          model,
+          store: false,
+          stream: true,
+          include: ["reasoning.encrypted_content"],
+          reasoning: { summary: "auto" },
+          prompt_cache_key: rholet.session.id,
+          input: [
+            // With a ChatGPT plan the API refuses functions in the top-level `tools`.
+            ...(tools.length > 0
+              ? [
+                  {
+                    type: "additional_tools",
+                    role: "developer",
+                    tools: tools.map(({ name, description, parameters }) => ({
+                      type: "function",
+                      name,
+                      description,
+                      parameters,
+                      strict: false,
+                    })),
+                  },
+                ]
+              : []),
+            ...(system
+              ? [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }]
+              : []),
+            ...messages.flatMap((message) => toInput(message, origin)),
+          ],
+          ...extra_body,
+        }),
+      });
+      if (!response.ok) throw await httpFailure(response);
+      yield* readStream(response, origin);
+    },
+    async models({ signal }) {
+      const { headers } = await connect(signal);
+      const response = await rholet.http.fetch(`${base_url}/models`, { headers, signal });
+      if (!response.ok) throw await httpFailure(response);
+      const { models } = await response.json();
+      return models
+        .filter((model: { visibility: string }) => model.visibility === "list")
+        .map((model: { slug: string }) => model.slug);
+    },
+  });
+});
