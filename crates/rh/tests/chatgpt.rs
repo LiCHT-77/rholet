@@ -290,6 +290,14 @@ impl OpenAi {
         (child.wait_with_output().await.unwrap(), form)
     }
 
+    async fn login_without_client_id(&self, home: &Home, args: &[&str]) -> (Output, Form) {
+        let (child, form) = self.open_login(home, args).await;
+        let answer = [("code", "the-code"), ("state", form["state"].as_str())];
+        let back = Url::parse_with_params(&form["redirect_uri"], answer).unwrap();
+        assert!(reqwest::get(back).await.unwrap().status().is_success());
+        (child.wait_with_output().await.unwrap(), form)
+    }
+
     async fn connected(&self, extra: &str) -> Home {
         let home = self.home(extra).await;
         let (output, _) = self.login(&home, &[], "client-1").await;
@@ -701,11 +709,7 @@ providers = ["testgpt", "teststatic"]
     let saved = fs::read_to_string(home.paths().account_file("testgpt")).unwrap();
     assert!(saved.contains("client-9") && !saved.contains("refresh-1"));
 
-    let (child, asked) = openai.open_login(&home, &["teststatic"]).await;
-    let answer = [("code", "the-code"), ("state", asked["state"].as_str())];
-    let back = Url::parse_with_params(&asked["redirect_uri"], answer).unwrap();
-    assert!(reqwest::get(back).await.unwrap().status().is_success());
-    let output = child.wait_with_output().await.unwrap();
+    let (output, asked) = openai.login_without_client_id(&home, &["teststatic"]).await;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(asked["client_id"], "static-client");
     assert!(String::from_utf8_lossy(&output.stdout).contains("Signed in to StaticGPT"));
@@ -714,4 +718,12 @@ providers = ["testgpt", "teststatic"]
         .call("session.update", json!({"model": "teststatic/test"}))
         .await;
     assert_eq!(client.ask("hi").await, "hello");
+
+    let revoked_before = openai.forms("/auth/revoke").len();
+    openai.set(|s| s.subject = "user-2");
+    let (output, _) = openai
+        .login_without_client_id(&home, &["teststatic", "--another"])
+        .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(openai.forms("/auth/revoke").len(), revoked_before + 1);
 }

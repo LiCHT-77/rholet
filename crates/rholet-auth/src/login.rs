@@ -240,10 +240,11 @@ impl Login {
         let replaced = {
             let mut store = self.provider.store.lock().await?;
             let client_id = account.client_id.clone();
+            let subject = account.subject.clone();
             let replaced = store.host.account.replace(account);
             store.host.pending = None;
             store.save()?;
-            replaced.filter(|old| old.client_id != client_id)
+            replaced.filter(|old| old.client_id != client_id || old.subject != subject)
         };
         if let Some(old) = replaced
             && let Session::SignedIn(tokens) = &old.session
