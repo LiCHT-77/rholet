@@ -2,7 +2,7 @@ use crate::ProviderAuth;
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
 use rholet_plugin::{
-    HostOps, Limits, PluginError, PluginHost, PluginSpec, catalog,
+    Activate, HostOps, Limits, PluginError, PluginHost, PluginSpec, catalog,
     host::OpResult,
     registry::{Kind, Offer, Registry},
 };
@@ -126,11 +126,15 @@ pub async fn discover_provider(
     let mut specs: Vec<_> = specs
         .into_iter()
         .filter(|spec| {
-            !spec.manifest.providers.is_empty() && (include_unavailable || available(spec, &config))
+            (spec.manifest.activate != Activate::Demand || !spec.manifest.providers.is_empty())
+                && (include_unavailable || available(spec, &config))
         })
         .collect();
     if let Some(provider) = requested {
-        specs.retain(|spec| spec.manifest.providers.iter().any(|p| p == provider));
+        specs.retain(|spec| {
+            spec.manifest.activate != Activate::Demand
+                || spec.manifest.providers.iter().any(|p| p == provider)
+        });
         if specs.is_empty() {
             bail!("no plugin provides the account of {provider}");
         }

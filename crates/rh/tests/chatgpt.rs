@@ -698,18 +698,9 @@ providers = ["chatgpt"]
 async fn provider_plugins_extend_login_and_logout() {
     let openai = OpenAi::start().await;
     let home = openai.home("").await;
-    let plugin = home.project().join("testauth");
-    fs::create_dir(&plugin).unwrap();
+    let plugin = home.project().join("testauth.ts");
     fs::write(
-        plugin.join("rholet.toml"),
-        r#"name = "testauth"
-version = "0.1.0"
-providers = ["testgpt", "teststatic"]
-"#,
-    )
-    .unwrap();
-    fs::write(
-        plugin.join("index.ts"),
+        &plugin,
         r#"import { definePlugin } from "@rholet/sdk";
         export default definePlugin((rholet) => {
           const streamFor = (provider) => async function* () {
