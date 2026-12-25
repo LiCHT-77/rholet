@@ -360,6 +360,9 @@
       process,
       http,
       sessions,
+      accounts: {
+        get: (name, { signal } = {}) => op("accounts.get", { name }, signal),
+      },
       sleep,
       log: console,
       messages: () => opSync("messages"),

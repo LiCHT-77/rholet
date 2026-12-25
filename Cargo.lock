@@ -2400,6 +2400,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
+ "rholet-chatgpt",
  "rholet-client",
  "rholet-plugin",
  "rholet-protocol",
