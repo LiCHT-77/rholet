@@ -1,4 +1,4 @@
-use crate::session::{EventLane, Session};
+use crate::session::{EventLane, EventLanePush, Session};
 use rholet_plugin::{
     Activate, Limits, PluginError, PluginHost, PluginSpec, catalog,
     host::OpResult,
@@ -8,7 +8,6 @@ use rholet_protocol::{ErrorObject, Event, NoticeLevel, PluginInfo, PluginState, 
 use rholet_store::{Config, Index, config::find_project};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 fn info(spec: &PluginSpec, state: PluginState) -> PluginInfo {
@@ -178,30 +177,35 @@ impl Session {
     fn forget(&self, name: &str) {
         self.registry.lock().unwrap().remove_plugin(name);
         self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
-        self.event_lanes
-            .lock()
-            .unwrap()
-            .retain(|key, _| !key.starts_with(&format!("{name}:")));
+        let prefix = format!("{name}:");
+        let mut lanes = self.event_lanes.lock().unwrap();
+        let removed: Vec<_> = lanes
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, lane)| lane.clone())
+            .collect();
+        lanes.retain(|key, _| !key.starts_with(&prefix));
+        drop(lanes);
+        for lane in removed {
+            lane.close();
+        }
     }
 
     fn event_lane(self: &Arc<Self>, listener: &Entry) -> Arc<EventLane> {
-        const MAX_QUEUED_EVENTS: usize = 64;
+        const MAX_QUEUED_EVENTS: usize = 16;
         let key = format!("{}:{}:{}", listener.plugin, listener.offer.name, listener.id);
         let mut lanes = self.event_lanes.lock().unwrap();
         if let Some(lane) = lanes.get(&key) {
             return lane.clone();
         }
-        let (sender, mut receiver) = mpsc::channel(MAX_QUEUED_EVENTS);
-        let lane = Arc::new(EventLane {
-            sender,
-            overflow_notified: std::sync::atomic::AtomicBool::new(false),
-        });
+        let lane = Arc::new(EventLane::new(MAX_QUEUED_EVENTS));
         lanes.insert(key, lane.clone());
         drop(lanes);
         let session = self.clone();
         let listener = listener.clone();
+        let worker_lane = lane.clone();
         tokio::spawn(async move {
-            while let Some(event) = receiver.recv().await {
+            while let Some(event) = worker_lane.next().await {
                 if let Err(e) = session
                     .invoke(&listener, "run", json!(event.clone()), &session.shutdown)
                     .await
@@ -397,37 +401,37 @@ impl Session {
                 };
                 for listener in listeners {
                     let lane = session.event_lane(&listener);
-                    match lane.sender.try_send((*event).clone()) {
-                        Ok(()) => lane
+                    match lane.push((*event).clone()) {
+                        EventLanePush::Queued => lane
                             .overflow_notified
                             .store(false, std::sync::atomic::Ordering::Relaxed),
-                        Err(mpsc::error::TrySendError::Full(event)) => {
-                            if event.event.is_durable() && event.event.kind() != "notice" {
-                                if !lane
+                        EventLanePush::VolatileDropped => {
+                            tracing::debug!(
+                                plugin = listener.plugin,
+                                seq = event.seq,
+                                kind = event.event.kind(),
+                                "dropping a volatile event for a slow listener"
+                            );
+                        }
+                        EventLanePush::DurableOverflow(event) => {
+                            if event.event.kind() != "notice"
+                                && !lane
                                     .overflow_notified
                                     .swap(true, std::sync::atomic::Ordering::Relaxed)
-                                {
-                                    session.notify(
-                                        &listener.plugin,
-                                        rholet_protocol::NoticeLevel::Warning,
-                                        format!(
-                                            "the {} event listener is too slow and missed {} at sequence {}; resynchronize by replaying session.events from the beginning",
-                                            listener.offer.name,
-                                            event.event.kind(),
-                                            event.seq
-                                        ),
-                                    );
-                                }
-                            } else {
-                                tracing::debug!(
-                                    plugin = listener.plugin,
-                                    seq = event.seq,
-                                    kind = event.event.kind(),
-                                    "dropping a volatile event for a slow listener"
+                            {
+                                session.notify(
+                                    &listener.plugin,
+                                    rholet_protocol::NoticeLevel::Warning,
+                                    format!(
+                                        "the {} event listener is too slow and missed {} at sequence {}; resynchronize by replaying session.events from the beginning",
+                                        listener.offer.name,
+                                        event.event.kind(),
+                                        event.seq
+                                    ),
                                 );
                             }
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                        EventLanePush::Closed => {
                             tracing::warn!(plugin = listener.plugin, "cannot queue a plugin event");
                         }
                     }

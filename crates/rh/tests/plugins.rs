@@ -449,6 +449,31 @@ async fn a_slow_event_plugin_cannot_make_another_miss_turn_completion() {
 }
 
 #[tokio::test]
+async fn streaming_backpressure_does_not_starve_a_turn_completion_hook() {
+    let home = Home::new(r#"{"plugins":{"slow":{"path":"slow.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/slow.ts"),
+        r#"export default (rholet) => {
+          rholet.events.on("*", async (event) => {
+            if (event.type === "turn.finished") rholet.state.set("finished", event.seq);
+            else await rholet.sleep(50);
+          });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+    assert_eq!(client.ask("many").await, "x".repeat(512 * 120));
+    eventually(
+        "the completion hook runs despite the streaming backlog",
+        async || {
+            !client.call("session.get", json!({})).await["state"]["plugin_state"]["slow"]["finished"]
+                .is_null()
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_failed_event_listener_is_told_how_to_resynchronize() {
     let home = Home::new(r#"{"plugins":{"broken":{"path":"broken.ts"}}}"#).await;
     fs::write(
