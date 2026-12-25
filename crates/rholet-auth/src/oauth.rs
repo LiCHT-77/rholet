@@ -1,5 +1,5 @@
 use crate::{
-    HTTP,
+    http,
     store::{Session, Tokens},
 };
 use anyhow::{Context, Result, ensure};
@@ -122,7 +122,7 @@ pub struct Identity {
 
 impl Issuer {
     pub async fn discover(issuer: &str) -> Result<Self, Failure> {
-        let found: Self = fetch(HTTP.get(format!("{issuer}/.well-known/openid-configuration"))).await?;
+        let found: Self = fetch(http()?.get(format!("{issuer}/.well-known/openid-configuration"))).await?;
         if found.issuer != issuer {
             return Err(Failure {
                 code: None,
@@ -134,7 +134,7 @@ impl Issuer {
     }
 
     pub async fn grant(&self, form: &[(&str, &str)]) -> Result<Grant, Failure> {
-        fetch(HTTP.post(&self.token_endpoint).form(form)).await
+        fetch(http()?.post(&self.token_endpoint).form(form)).await
     }
 
     pub async fn revoke(&self, client_id: &str, refresh_token: &str) -> Result<(), Failure> {
@@ -146,12 +146,12 @@ impl Issuer {
             ("token_type_hint", "refresh_token"),
             ("client_id", client_id),
         ];
-        send(HTTP.post(endpoint).form(&form)).await?;
+        send(http()?.post(endpoint).form(&form)).await?;
         Ok(())
     }
 
     pub async fn identify(&self, id_token: &str, client_id: &str, nonce: &str) -> Result<Identity> {
-        let keys: JwkSet = fetch(HTTP.get(&self.jwks_uri)).await?;
+        let keys: JwkSet = fetch(http()?.get(&self.jwks_uri)).await?;
         let kid = decode_header(id_token)?.kid.context("it names no key")?;
         let key = DecodingKey::from_jwk(keys.find(&kid).context("it is signed with an unknown key")?)?;
         let mut validation = Validation::new(Algorithm::RS256);

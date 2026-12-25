@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use serde_json::{Value, json};
-use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
 
 struct Server(std::process::Child);
 
@@ -38,6 +38,34 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
             .windows(2)
             .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64())
     );
+}
+
+#[tokio::test]
+async fn missing_ca_certificates_are_explained_and_do_not_hang() {
+    let home = Home::new("").await;
+    let empty = home.path("empty-ca.pem");
+    fs::write(&empty, "").unwrap();
+    let command = |args: &[&str]| {
+        let mut command = home.command(args);
+        command.env("SSL_CERT_FILE", &empty).env("SSL_CERT_DIR", "");
+        command
+    };
+    let run = async |args: &[&str]| {
+        tokio::time::timeout(Duration::from_secs(10), home.output(command(args)))
+            .await
+            .expect("rh finishes instead of hanging")
+    };
+
+    for args in [
+        &["run", "hello"][..],
+        &["login", "--no-browser", "--issuer", "http://127.0.0.1:9"][..],
+    ] {
+        let output = run(args).await;
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("CA certificates"), "{args:?}: {stderr}");
+        assert!(stderr.contains("ca-certificates"), "{args:?}: {stderr}");
+    }
 }
 
 #[tokio::test]

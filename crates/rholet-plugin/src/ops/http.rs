@@ -5,14 +5,44 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, error::Error, rc::Rc, sync::LazyLock, time::Duration};
 use tokio::sync::Mutex;
 
-static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(concat!("rholet/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(300))
         .build()
-        .expect("the TLS backend initializes")
+        .map_err(|e| explain_client_failure(&e))
 });
+
+fn chain(e: &reqwest::Error) -> String {
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        message = format!("{message}: {cause}");
+        source = cause.source();
+    }
+    message
+}
+
+fn explain_client_failure(e: &reqwest::Error) -> String {
+    let detail = chain(e);
+    let advice = if detail.contains("No CA certificates were loaded from the system") {
+        " HTTPS requires CA certificates. Install the ca-certificates package \
+         (on Debian/Ubuntu: apt-get update && apt-get install -y ca-certificates) \
+         or point SSL_CERT_FILE at a CA certificate bundle."
+    } else {
+        ""
+    };
+    format!("cannot initialize the HTTP client: {detail}.{advice}")
+}
+
+fn client() -> Result<&'static reqwest::Client, PluginError> {
+    CLIENT.as_ref().map_err(|message| PluginError {
+        name: "NetworkError".into(),
+        message: message.clone(),
+        retryable: false,
+    })
+}
 
 pub struct Body(Mutex<(reqwest::Response, Utf8Stream)>);
 
@@ -26,12 +56,7 @@ struct Request {
 }
 
 fn failure(e: reqwest::Error) -> PluginError {
-    let mut message = e.to_string();
-    let mut source = e.source();
-    while let Some(cause) = source {
-        message = format!("{message}: {cause}");
-        source = cause.source();
-    }
+    let message = chain(&e);
     PluginError {
         name: "NetworkError".into(),
         message,
@@ -47,7 +72,7 @@ impl Resources {
             .to_uppercase()
             .parse::<reqwest::Method>()
             .map_err(PluginError::new)?;
-        let mut request = CLIENT.request(method, &args.url);
+        let mut request = client()?.request(method, &args.url);
         for (name, value) in &args.headers {
             request = request.header(name, value);
         }

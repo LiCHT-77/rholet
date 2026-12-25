@@ -4,13 +4,15 @@ use crate::{
     ops::Resources,
     transpile::transpile,
 };
-use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, future::BoxFuture};
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Promise, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     collections::HashMap,
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -69,6 +71,21 @@ impl From<std::io::Error> for PluginError {
 impl From<serde_json::Error> for PluginError {
     fn from(e: serde_json::Error) -> Self {
         Self::new(e)
+    }
+}
+
+fn panic_error(payload: Box<dyn Any + Send>) -> PluginError {
+    let detail = if let Some(message) = payload.downcast_ref::<&str>() {
+        *message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message
+    } else {
+        "unknown panic"
+    };
+    PluginError {
+        name: "PanicError".into(),
+        message: format!("the plugin runtime panicked: {detail}"),
+        retryable: false,
     }
 }
 
@@ -373,13 +390,19 @@ impl Engine {
         let local = instance.resources.clone();
         let (ops, plugin) = (self.ops.clone(), instance.name.clone());
         let task = spawn_local(async move {
-            let result = match serde_json::from_str(&args) {
-                Err(e) => Err(e.into()),
-                Ok(args) => match local.call(&name, args).await {
-                    Ok(result) => result,
-                    Err(args) => ops.call(plugin, name, args).await,
-                },
+            let operation = async move {
+                match serde_json::from_str(&args) {
+                    Err(e) => Err(e.into()),
+                    Ok(args) => match local.call(&name, args).await {
+                        Ok(result) => result,
+                        Err(args) => ops.call(plugin, name, args).await,
+                    },
+                }
             };
+            let result = AssertUnwindSafe(operation)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|panic| Err(panic_error(panic)));
             let (Some(engine), Some(instance)) = (engine.upgrade(), weak.upgrade()) else {
                 return;
             };
@@ -397,16 +420,25 @@ impl Engine {
     where
         A: for<'js> rquickjs::function::IntoArgs<'js>,
     {
-        self.enter(instance, |ctx| {
-            let result = ctx
-                .globals()
-                .get::<_, Object>("__bridge")
-                .and_then(|b| b.get::<_, Function>(function))
-                .and_then(|f| f.call::<_, ()>(args));
-            if let Err(e) = result.catch(&ctx) {
-                tracing::warn!(plugin = instance.name, "{function} failed: {e}");
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.enter(instance, |ctx| {
+                let result = ctx
+                    .globals()
+                    .get::<_, Object>("__bridge")
+                    .and_then(|b| b.get::<_, Function>(function))
+                    .and_then(|f| f.call::<_, ()>(args));
+                if let Err(e) = result.catch(&ctx) {
+                    tracing::warn!(plugin = instance.name, "{function} failed: {e}");
+                }
+            });
+        }));
+        if let Err(panic) = result {
+            let error = panic_error(panic);
+            tracing::error!(plugin = instance.name, "{error}");
+            for (_, reply) in instance.calls.borrow_mut().drain() {
+                let _ = reply.send(Err(error.clone()));
             }
-        });
+        }
     }
 
     async fn invoke(
