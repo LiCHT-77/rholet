@@ -1,7 +1,7 @@
 use crate::{
     connection::{Connection, Message},
     editor::Editor,
-    view::{Cache, message_line_count},
+    view::Cache,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use rholet_client::{Live, RpcClient};
@@ -49,6 +49,7 @@ pub struct App {
     pub history_before: Option<rholet_protocol::MessageId>,
     history_loading: bool,
     pub(crate) wants_history: bool,
+    pub(crate) history_scroll_extra: usize,
     history_generation: u64,
     pub expanded: bool,
     pub frame: usize,
@@ -76,6 +77,7 @@ impl App {
             history_before: None,
             history_loading: false,
             wants_history: false,
+            history_scroll_extra: 0,
             history_generation: 0,
             expanded: false,
             frame: 0,
@@ -111,6 +113,8 @@ impl App {
             created_at: now_ms(),
         });
         self.scroll = 0;
+        self.wants_history = false;
+        self.history_scroll_extra = 0;
     }
 
     pub fn on_message(&mut self, message: Message) {
@@ -121,6 +125,7 @@ impl App {
                 self.history_before = snapshot.history_before.clone();
                 self.history_loading = false;
                 self.wants_history = false;
+                self.history_scroll_extra = 0;
                 self.live = Some(Live(*snapshot));
                 self.connection.list_commands(&rpc);
                 self.link = Link::Up(rpc);
@@ -154,9 +159,7 @@ impl App {
                             let mut older = messages;
                             older.extend(std::mem::take(&mut state.messages));
                             state.messages = older;
-                            let width = if self.width == 0 { 80 } else { self.width };
-                            self.scroll +=
-                                message_line_count(state, &state.messages[..added], width, self.expanded);
+                            self.scroll += std::mem::take(&mut self.history_scroll_extra);
                         }
                         self.has_history = page.has_more;
                         self.history_before = page.next_before;
@@ -186,7 +189,7 @@ impl App {
             }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll_up(WHEEL),
-                MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(WHEEL),
+                MouseEventKind::ScrollDown => self.scroll_down(WHEEL),
                 _ => {}
             },
             _ => {}
@@ -203,6 +206,15 @@ impl App {
     pub fn scroll_up(&mut self, amount: usize) {
         self.scroll += amount;
         self.wants_history = true;
+    }
+
+    pub fn scroll_down(&mut self, amount: usize) {
+        self.scroll = self.scroll.saturating_sub(amount);
+        self.history_scroll_extra = self.history_scroll_extra.saturating_sub(amount);
+        if self.scroll == 0 {
+            self.wants_history = false;
+            self.history_scroll_extra = 0;
+        }
     }
 
     pub fn request_history(&mut self) {
@@ -237,6 +249,8 @@ impl App {
         }
         let text = self.editor.take();
         self.scroll = 0;
+        self.wants_history = false;
+        self.history_scroll_extra = 0;
         match text.trim() {
             "/quit" => self.quit = true,
             "/stop" => match &self.link {
@@ -350,7 +364,7 @@ impl App {
             KeyCode::Up => self.editor.up(),
             KeyCode::Down => self.editor.down(),
             KeyCode::PageUp => self.scroll_up(self.height),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.height),
+            KeyCode::PageDown => self.scroll_down(self.height),
             KeyCode::F(1) => self.overlay = Some(Overlay::Help { scroll: 0 }),
             _ => {}
         }

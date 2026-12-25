@@ -178,19 +178,6 @@ fn message_lines(
     lines
 }
 
-pub(crate) fn message_line_count(
-    state: &SessionState,
-    messages: &[ChatMessage],
-    width: usize,
-    expanded: bool,
-) -> usize {
-    let tools = tool_index(state);
-    messages
-        .iter()
-        .map(|message| message_lines(message, &tools, width, expanded).len())
-        .sum()
-}
-
 fn notice_lines(notice: &Notice, width: usize) -> Vec<Line<'static>> {
     let color = match notice.level {
         NoticeLevel::Info => Color::Blue,
@@ -296,8 +283,12 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'st
     }
     total -= trailing;
     let max_scroll = total.saturating_sub(height);
+    let unclamped = app.scroll;
     app.scroll = app.scroll.min(max_scroll);
     let needs_history = app.wants_history && app.scroll >= max_scroll;
+    if needs_history {
+        app.history_scroll_extra += unclamped - app.scroll;
+    }
     let end = total - app.scroll;
     let start = end.saturating_sub(height);
 
@@ -786,6 +777,44 @@ mod tests {
             "{screen}"
         );
         assert!(!f.app.has_history);
+    }
+
+    #[tokio::test]
+    async fn a_loaded_history_page_moves_the_view_by_the_scrolled_amount() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": "current answer"}]),
+        ));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.screen();
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        let request = f.request().await;
+        let older = (0..20).map(|i| format!("old{i}")).collect::<Vec<_>>().join("\n");
+        f.server
+            .tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "messages": [{"id": "1", "role": "assistant", "blocks": [{"type": "text", "text": older}], "created_at": 0}],
+                        "tools": [],
+                        "has_more": false
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        f.app.on_message(message);
+        let screen = f.screen();
+        assert!(screen.contains("old7"), "{screen}");
+        assert!(!screen.contains("old0"), "{screen}");
     }
 
     #[tokio::test]
