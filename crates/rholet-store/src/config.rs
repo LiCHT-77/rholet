@@ -1,8 +1,14 @@
-use crate::Paths;
+use crate::{Paths, paths::create_private_dir};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, fs, io, path::Path, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
 pub const PROJECT_CONFIG: &str = ".rholet/config.json";
 const LEGACY_PROJECT_CONFIG: &str = ".rholet/config.toml";
@@ -192,8 +198,16 @@ pub fn set_plugin_enabled(paths: &Paths, name: &str, enabled: bool) -> Result<()
         .as_object_mut()
         .with_context(|| format!("`plugins.{name}` is not an object"))?
         .insert("enabled".into(), Value::Bool(enabled));
-    fs::create_dir_all(&paths.config_dir)?;
-    Ok(fs::write(file, serde_json::to_string_pretty(&root)?)?)
+    create_private_dir(&paths.config_dir)?;
+    write_private(&file, &serde_json::to_string_pretty(&root)?)
+}
+
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true).mode(0o600);
+    options.open(path)?.write_all(text.as_bytes())?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -291,6 +305,10 @@ mod tests {
         )
         .unwrap();
         set_plugin_enabled(&paths, "mcp", false).unwrap();
+        assert_eq!(
+            fs::metadata(paths.config_file()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let written: Value = serde_json::from_str(&fs::read_to_string(paths.config_file()).unwrap()).unwrap();
         assert_eq!(
             written,
