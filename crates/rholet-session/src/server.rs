@@ -337,10 +337,7 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
                         .hub
                         .wait_for(|s| {
                             if s.queue.iter().any(|prompt| prompt.id == prompt_id) {
-                                return s
-                                    .persistence_error
-                                    .as_deref()
-                                    .and_then(|error| persistence_failure(error));
+                                return s.persistence_error.as_deref().and_then(persistence_failure);
                             }
                             let Some(message) = s
                                 .messages
