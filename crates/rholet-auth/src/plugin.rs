@@ -115,13 +115,19 @@ pub struct ProviderSignIn {
 }
 
 /// Loads provider plugins far enough to read the authentication they declare.
-pub async fn discover_provider(paths: &Paths, requested: Option<&str>) -> Result<ProviderSignIn> {
+pub async fn discover_provider(
+    paths: &Paths,
+    requested: Option<&str>,
+    include_unavailable: bool,
+) -> Result<ProviderSignIn> {
     let cwd = std::env::current_dir()?;
     let config = effective_config(paths, &cwd)?;
     let (specs, errors) = catalog::discover(paths, &config);
     let mut specs: Vec<_> = specs
         .into_iter()
-        .filter(|spec| !spec.manifest.providers.is_empty() && available(spec, &config))
+        .filter(|spec| {
+            !spec.manifest.providers.is_empty() && (include_unavailable || available(spec, &config))
+        })
         .collect();
     if let Some(provider) = requested {
         specs.retain(|spec| spec.manifest.providers.iter().any(|p| p == provider));

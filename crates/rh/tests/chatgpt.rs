@@ -595,6 +595,15 @@ async fn a_sign_in_without_the_plan_asks_for_consent_next_time() {
 }
 
 #[tokio::test]
+async fn a_disabled_plugin_can_still_sign_out() {
+    let openai = OpenAi::start().await;
+    let home = openai.connected("").await;
+    home.ok(&["plugin", "disable", "chatgpt"]).await;
+    assert_eq!(home.ok(&["logout", "chatgpt"]).await, "Signed out of ChatGPT");
+    assert_eq!(openai.forms("/auth/revoke").len(), 1);
+}
+
+#[tokio::test]
 async fn forged_answers_do_not_sign_in() {
     let openai = OpenAi::start().await;
     let home = openai.home("").await;

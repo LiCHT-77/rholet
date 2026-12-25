@@ -12,7 +12,7 @@ pub async fn login(
     another: bool,
     browser: bool,
 ) -> Result<()> {
-    let sign_in = discover_provider(paths, provider).await?;
+    let sign_in = discover_provider(paths, provider, false).await?;
     for message in &sign_in.messages {
         eprintln!("rh: {message}");
     }
@@ -50,7 +50,7 @@ pub async fn login(
 }
 
 pub async fn logout(paths: &Paths, provider: Option<&str>) -> Result<()> {
-    let sign_in = discover_provider(paths, provider).await?;
+    let sign_in = discover_provider(paths, provider, true).await?;
     for message in &sign_in.messages {
         eprintln!("rh: {message}");
     }
