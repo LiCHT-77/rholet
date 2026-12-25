@@ -1,17 +1,29 @@
 use rholet_protocol::{
-    Event, EventEnvelope, Message, SessionState, SessionStatus, SessionSummary, Snapshot,
-    method::notification, now_ms,
+    Event, EventEnvelope, HistoryPage, Message, MessageId, SessionState, SessionStatus, SessionSummary,
+    Snapshot,
+    method::{EventsPage, notification},
+    now_ms,
 };
 use rholet_store::{Journal, journal::compact_events};
 use serde_json::json;
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::{Notify, mpsc, watch};
 
 const MAX_QUEUED_EVENTS: usize = 4096;
 const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(not(test))]
+const SNAPSHOT_BUDGET: usize = 8 * 1024 * 1024;
+#[cfg(test)]
+const SNAPSHOT_BUDGET: usize = 64 * 1024;
+#[cfg(not(test))]
+const HISTORY_BUDGET: usize = 8 * 1024 * 1024;
+#[cfg(test)]
+const HISTORY_BUDGET: usize = 16 * 1024;
+const HISTORY_LIMIT: usize = 100;
 #[cfg(not(test))]
 const COMPACT_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(test)]
@@ -21,6 +33,8 @@ pub struct Hub {
     inner: Mutex<Inner>,
     status: watch::Sender<SessionStatus>,
     pub index_dirty: Notify,
+    changed: watch::Sender<u64>,
+    journal_path: PathBuf,
 }
 
 struct Inner {
@@ -35,6 +49,7 @@ struct Inner {
 impl Hub {
     pub fn new(state: SessionState, journal: Journal, last: &EventEnvelope) -> Self {
         let status = watch::Sender::new(state.status());
+        let journal_path = journal.path().to_owned();
         let inner = Inner {
             state,
             seq: last.seq,
@@ -47,6 +62,8 @@ impl Hub {
             inner: Mutex::new(inner),
             status,
             index_dirty: Notify::new(),
+            changed: watch::Sender::new(0),
+            journal_path,
         }
     }
 
@@ -54,17 +71,25 @@ impl Hub {
         f(&self.inner.lock().unwrap().state)
     }
 
-    pub fn commit(&self, event: Event) {
-        self.commit_if(|_| Some(event));
+    /// Commits an event only after its durable form is in the journal. A failed durable write
+    /// poisons this process instead of letting memory and the journal diverge silently; restarting
+    /// the process restores the last state that was actually written.
+    pub fn commit(&self, event: Event) -> Result<bool, String> {
+        self.commit_if(|_| Some(event))
     }
 
-    pub fn commit_if(&self, decide: impl FnOnce(&SessionState) -> Option<Event>) -> bool {
+    pub fn commit_if(&self, decide: impl FnOnce(&SessionState) -> Option<Event>) -> Result<bool, String> {
         let inner = &mut *self.inner.lock().unwrap();
-        let (Some(journal), Some(event)) = (&mut inner.journal, decide(&inner.state)) else {
-            return false;
+        if inner.journal.is_none() {
+            return Ok(false);
+        }
+        let Some(event) = decide(&inner.state) else {
+            return Ok(false);
         };
+        if let Some(error) = inner.state.persistence_error.clone() {
+            return Err(format!("the session journal is unusable: {error}"));
+        }
         inner.seq += 1;
-        inner.state.apply(&event);
         let envelope = EventEnvelope {
             seq: inner.seq,
             at: now_ms(),
@@ -72,20 +97,51 @@ impl Hub {
         };
         let line = serde_json::to_string(&envelope).expect("events serialize");
         if envelope.event.is_durable() {
-            inner.updated_at = envelope.at;
-            if let Err(e) = journal.append_line(&line) {
-                tracing::error!("cannot write the journal: {e:#}");
+            let appended = {
+                let journal = inner.journal.as_mut().expect("checked above");
+                journal.append_line(&line)
+            };
+            if let Err(e) = appended {
+                let error = format!("the journal could not be written: {e:#}");
+                let failure = EventEnvelope {
+                    seq: envelope.seq,
+                    at: envelope.at,
+                    event: Event::PersistenceFailed { error: error.clone() },
+                };
+                inner.state.apply(&failure.event);
+                self.publish(inner, &failure);
+                self.index_dirty.notify_one();
+                return Err(error);
             }
-            let large = journal.len() >= COMPACT_JOURNAL_BYTES;
-            let worth_rewriting = journal.len() >= journal.compacted_len().saturating_mul(2);
+            inner.updated_at = envelope.at;
+            inner.state.apply(&envelope.event);
+            self.publish(inner, &envelope);
+            let (large, worth_rewriting) = {
+                let journal = inner.journal.as_mut().expect("checked above");
+                (
+                    journal.len() >= COMPACT_JOURNAL_BYTES,
+                    journal.len() >= journal.compacted_len().saturating_mul(2),
+                )
+            };
             if large && worth_rewriting && inner.state.status() == SessionStatus::Idle {
                 let events = compact_events(&inner.state, inner.seq, envelope.at);
-                if let Err(e) = journal.rewrite(&events) {
-                    tracing::error!("cannot compact the journal: {e:#}");
+                if let Some(journal) = inner.journal.as_mut() {
+                    let generation = journal.generation() + 1;
+                    if let Err(e) = journal.rewrite(&events, generation) {
+                        tracing::error!("cannot compact the journal: {e:#}");
+                    }
                 }
             }
             self.index_dirty.notify_one();
+        } else {
+            inner.state.apply(&envelope.event);
+            self.publish(inner, &envelope);
         }
+        Ok(true)
+    }
+
+    fn publish(&self, inner: &mut Inner, envelope: &EventEnvelope) {
+        let line = serde_json::to_string(envelope).expect("events serialize");
         inner.outboxes.retain(|o| o.strong_count() > 0);
         if !inner.outboxes.is_empty() {
             let method = notification::EVENT;
@@ -97,26 +153,158 @@ impl Hub {
         if inner
             .tap
             .as_ref()
-            .is_some_and(|tap| tap.send(Arc::new(envelope)).is_err())
+            .is_some_and(|tap| tap.send(Arc::new(envelope.clone())).is_err())
         {
             inner.tap = None;
         }
         let status = inner.state.status();
         self.status
             .send_if_modified(|current| std::mem::replace(current, status) != status);
-        true
+        self.changed.send_modify(|version| *version += 1);
     }
 
     fn snapshot_of(inner: &Inner) -> Snapshot {
+        let mut state = inner.state.clone();
+        let original = state.messages.len();
+        if original > 1 {
+            let mut empty = state.clone();
+            empty.messages.clear();
+            empty.tools.clear();
+            let mut used = serde_json::to_vec(&empty).map_or(0, |v| v.len()) + 64 * 1024;
+            let mut referenced = std::collections::HashSet::new();
+            for run in state.tools.iter().filter(|run| !run.status.is_finished()) {
+                used += serde_json::to_vec(run).map_or(0, |v| v.len());
+                referenced.insert(run.call_id.clone());
+            }
+            let mut start = original;
+            for message in state.messages.iter().rev() {
+                let mut cost = serde_json::to_vec(message).map_or(0, |v| v.len());
+                let mut message_references = std::collections::HashSet::new();
+                for block in &message.blocks {
+                    if let rholet_protocol::Block::ToolCall { id, .. } = block
+                        && !referenced.contains(id)
+                        && message_references.insert(id.clone())
+                        && let Some(run) = state.tools.iter().find(|run| run.call_id == *id)
+                    {
+                        cost += serde_json::to_vec(run).map_or(0, |v| v.len());
+                    }
+                }
+                if start < original && used + cost > SNAPSHOT_BUDGET {
+                    break;
+                }
+                used += cost;
+                start -= 1;
+                referenced.extend(message_references);
+            }
+            state.messages.drain(..start);
+            state
+                .tools
+                .retain(|run| !run.status.is_finished() || referenced.contains(&run.call_id));
+        }
+        let has_history = state.messages.len() < inner.state.messages.len();
         Snapshot {
             seq: inner.seq,
             status: inner.state.status(),
-            state: inner.state.clone(),
+            history_before: has_history
+                .then(|| state.messages.first().map(|m| m.id.clone()))
+                .flatten(),
+            has_history,
+            state,
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
         Self::snapshot_of(&self.inner.lock().unwrap())
+    }
+
+    /// Durable events after a cursor, replayed from the journal. Streaming deltas and other
+    /// volatile events are intentionally absent; state transitions are the resynchronization primitive.
+    pub fn events_after(
+        &self,
+        after: Option<rholet_protocol::EventCursor>,
+        limit: Option<usize>,
+    ) -> Result<EventsPage, String> {
+        let limit = limit.unwrap_or(100).clamp(1, 1000);
+        let (events, has_more, generation, cursor_reset) =
+            Journal::events_after(&self.journal_path, after, limit, HISTORY_BUDGET)
+                .map_err(|e| format!("cannot read the session journal: {e:#}"))?;
+        let sequence = events.last().map_or_else(
+            || {
+                after
+                    .filter(|_| !cursor_reset)
+                    .map_or(0, |cursor| cursor.sequence)
+            },
+            |event| event.seq,
+        );
+        Ok(EventsPage {
+            events,
+            has_more,
+            next_after: rholet_protocol::EventCursor::new(generation, sequence),
+            cursor_reset,
+        })
+    }
+
+    pub fn history(&self, before: Option<&MessageId>, limit: Option<usize>) -> Option<HistoryPage> {
+        let state = &self.inner.lock().unwrap().state;
+        let end = match before {
+            None => state.messages.len(),
+            Some(id) => state.messages.iter().position(|m| &m.id == id)?,
+        };
+        let limit = limit.unwrap_or(HISTORY_LIMIT).clamp(1, HISTORY_LIMIT);
+        let mut start = end;
+        let mut bytes = 64 * 1024;
+        let mut accounted = std::collections::HashSet::new();
+        while start > 0 && end - start < limit {
+            let message = &state.messages[start - 1];
+            let mut cost = serde_json::to_vec(message).map_or(0, |v| v.len());
+            for block in &message.blocks {
+                if let rholet_protocol::Block::ToolCall { id, .. } = block
+                    && accounted.insert(id.clone())
+                    && let Some(run) = state.tools.iter().find(|run| run.call_id == *id)
+                {
+                    cost += serde_json::to_vec(run).map_or(0, |v| v.len());
+                }
+            }
+            if start < end && bytes + cost > HISTORY_BUDGET {
+                break;
+            }
+            bytes += cost;
+            start -= 1;
+        }
+        let messages = state.messages[start..end].to_vec();
+        let mut wanted = std::collections::HashSet::new();
+        for message in &messages {
+            for block in &message.blocks {
+                if let rholet_protocol::Block::ToolCall { id, .. } = block {
+                    wanted.insert(id.clone());
+                }
+            }
+        }
+        let tools = state
+            .tools
+            .iter()
+            .filter(|run| wanted.contains(&run.call_id))
+            .cloned()
+            .collect();
+        let has_more = start > 0;
+        Some(HistoryPage {
+            next_before: has_more.then(|| messages.first().map(|m| m.id.clone())).flatten(),
+            messages,
+            tools,
+            has_more,
+        })
+    }
+
+    pub async fn wait_for<T>(&self, mut decide: impl FnMut(&SessionState) -> Option<T>) -> T {
+        let mut changed = self.changed.subscribe();
+        loop {
+            if let Some(value) = self.read(&mut decide) {
+                return value;
+            }
+            if changed.changed().await.is_err() {
+                panic!("the session hub closed while waiting");
+            }
+        }
     }
 
     pub fn subscribe(&self, outbox: &Arc<Outbox>, reply: impl FnOnce(Snapshot) -> String) {
@@ -141,11 +329,6 @@ impl Hub {
         Some(events)
     }
 
-    pub async fn idle(&self) {
-        let mut status = self.status.subscribe();
-        let _ = status.wait_for(|s| *s == SessionStatus::Idle).await;
-    }
-
     pub fn summary(&self) -> SessionSummary {
         let inner = self.inner.lock().unwrap();
         SessionSummary {
@@ -153,6 +336,7 @@ impl Hub {
             status: inner.state.status(),
             updated_at: inner.updated_at,
             message_count: inner.state.messages.len() as u64,
+            persistence_error: inner.state.persistence_error.clone(),
         }
     }
 
@@ -309,14 +493,14 @@ mod tests {
             assert_eq!(outbox.next().await.unwrap(), "snapshot 1");
         }
         for i in 0..=MAX_QUEUED_EVENTS {
-            hub.commit(notice(&i.to_string()));
+            hub.commit(notice(&i.to_string())).unwrap();
             assert!(fast.next().await.unwrap().contains(&format!("\"text\":\"{i}\"")));
         }
         assert_eq!(
             slow.next().await.unwrap(),
             r#"{"jsonrpc":"2.0","method":"events.lagged","params":{}}"#
         );
-        hub.commit(notice("later"));
+        hub.commit(notice("later")).unwrap();
         hub.subscribe(&slow, |s| format!("snapshot {}", s.seq));
         assert_eq!(
             slow.next().await.unwrap(),
@@ -333,29 +517,151 @@ mod tests {
             hub.commit(Event::SessionUpdated {
                 title: Some(format!("title {i}")),
                 model: None,
-            });
+            })
+            .unwrap();
         }
-        hub.commit(Event::TurnStarted { turn_id: "t".into() });
+        hub.commit(Event::TurnStarted { turn_id: "t".into() }).unwrap();
         hub.commit(Event::TurnFinished {
             turn_id: "t".into(),
             outcome: TurnOutcome::Completed,
-        });
+        })
+        .unwrap();
 
         assert!(std::fs::metadata(&path).unwrap().len() < COMPACT_JOURNAL_BYTES);
         let text = std::fs::read_to_string(&path).unwrap();
         let lines = text.lines().count();
         assert!(lines < 20, "the journal still has {lines} lines");
-        let (_, events) = Journal::open(&path).unwrap();
+        let (journal, events) = Journal::open(&path).unwrap();
+        assert!(journal.generation() >= 1);
         assert_eq!(rholet_store::journal::fold(&events), Some(hub.snapshot().state));
+
+        let replay = hub
+            .events_after(Some(rholet_protocol::EventCursor::new(0, 1)), Some(2))
+            .unwrap();
+        assert!(replay.cursor_reset);
+        assert!(matches!(replay.events[0].event, Event::SessionCreated { .. }));
+        assert_eq!(replay.next_after.generation, journal.generation());
+        let continuation = hub.events_after(Some(replay.next_after), Some(20)).unwrap();
+        assert!(!continuation.cursor_reset);
+    }
+
+    #[test]
+    fn a_snapshot_omits_tool_outputs_whose_messages_crossed_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        for i in 0..10 {
+            let call_id = rholet_protocol::CallId(format!("c{i}"));
+            hub.commit(Event::MessageFinished {
+                message: rholet_protocol::ChatMessage {
+                    id: MessageId(format!("m{i}")),
+                    role: rholet_protocol::Role::Assistant,
+                    blocks: vec![rholet_protocol::Block::ToolCall {
+                        id: call_id.clone(),
+                        name: "read".into(),
+                        input: json!({}),
+                    }],
+                    created_at: i,
+                    prompt_id: None,
+                    turn_id: None,
+                    model: None,
+                    usage: None,
+                    stop_reason: None,
+                },
+            })
+            .unwrap();
+            hub.commit(Event::ToolStarted {
+                run: rholet_protocol::ToolRun {
+                    call_id,
+                    name: "read".into(),
+                    input: json!({}),
+                    title: "read".into(),
+                    status: rholet_protocol::ToolStatus::Completed,
+                    output: String::new(),
+                    content: vec![rholet_protocol::Block::Text {
+                        text: "x".repeat(10_000),
+                    }],
+                },
+            })
+            .unwrap();
+        }
+
+        let snapshot = hub.snapshot();
+        let referenced: std::collections::HashSet<_> = snapshot
+            .state
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                rholet_protocol::Block::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            snapshot
+                .state
+                .tools
+                .iter()
+                .all(|run| referenced.contains(&run.call_id)),
+            "snapshot keeps an unreferenced tool output"
+        );
+    }
+
+    #[test]
+    fn snapshots_are_bounded_and_history_pages_rewind_without_gaps_or_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let mut ids = Vec::new();
+        for i in 0..48 {
+            let id = MessageId(format!("m{i}"));
+            ids.push(id.clone());
+            hub.commit(Event::MessageFinished {
+                message: rholet_protocol::ChatMessage {
+                    id,
+                    role: rholet_protocol::Role::User,
+                    blocks: vec![rholet_protocol::Block::Text {
+                        text: format!("{i}:{}", "x".repeat(2048)),
+                    }],
+                    created_at: i as u64,
+                    prompt_id: None,
+                    turn_id: None,
+                    model: None,
+                    usage: None,
+                    stop_reason: None,
+                },
+            })
+            .unwrap();
+        }
+
+        let snapshot = hub.snapshot();
+        assert!(snapshot.has_history);
+        assert!(snapshot.state.messages.len() < ids.len());
+        assert!(serde_json::to_vec(&snapshot).unwrap().len() < SNAPSHOT_BUDGET + 64 * 1024);
+
+        let mut pages = Vec::new();
+        let mut before = snapshot.history_before.clone();
+        let mut has_more = snapshot.has_history;
+        while has_more {
+            let page = hub.history(before.as_ref(), None).unwrap();
+            has_more = page.has_more;
+            before = page.next_before.clone();
+            pages.splice(0..0, page.messages);
+        }
+        let ids_of = |messages: &[rholet_protocol::ChatMessage]| {
+            messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+        };
+        let mut rewound = ids_of(&pages);
+        rewound.extend(ids_of(&snapshot.state.messages));
+        assert_eq!(rewound, ids);
+        assert!(hub.history(Some(&MessageId("missing".into())), None).is_none());
     }
 
     #[test]
     fn a_frozen_hub_ignores_events() {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(dir.path());
-        hub.commit(notice("a"));
+        hub.commit(notice("a")).unwrap();
         hub.freeze();
-        hub.commit(notice("b"));
+        hub.commit(notice("b")).unwrap();
         assert_eq!(hub.snapshot().state.notices.len(), 1);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("j"))

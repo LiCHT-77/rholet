@@ -36,7 +36,9 @@ export interface Rholet {
     list(): ToolDefinition[];
   };
   readonly providers: { register(provider: Provider): Disposable };
-  /** Active only when `slots.loop` in config.json names this plugin. */
+  /** Active only when `slots.loop` in config.json names this plugin. A loop reports a limit it
+   * deliberately stopped at by throwing an Error named `TurnIncompleteError` with a stable reason
+   * such as `max_steps` or `max_tokens` as its message; other errors fail the turn. */
   readonly loop: { register(loop: { run(turn: Turn): Promise<void> }): Disposable };
   /** Active only when `slots.context` in config.json names this plugin. */
   readonly context: {
@@ -148,6 +150,10 @@ export interface ChatMessage {
   role: "user" | "assistant";
   blocks: Block[];
   created_at: number;
+  /** The queued prompt this user message was made from, if any. */
+  prompt_id?: string;
+  /** The turn that consumed or generated this message. */
+  turn_id?: string;
   model?: string;
   usage?: Usage;
   stop_reason?: string;
@@ -319,7 +325,10 @@ export interface Hooks {
   "prompt.submit": { payload: { text: string }; patch: { text?: string; deny?: string } };
   "turn.before": { payload: { turn_id: string }; patch: {} };
   "turn.after": { payload: { turn_id: string; outcome: TurnOutcome }; patch: {} };
-  "model.before": { payload: Required<Omit<CompletionRequest, "max_tokens">>; patch: Partial<CompletionRequest> };
+  "model.before": {
+    payload: Required<Omit<CompletionRequest, "max_tokens">> & { max_tokens?: number };
+    patch: Partial<CompletionRequest>;
+  };
   "tool.before": {
     payload: { call_id: string; name: string; input: any };
     patch: { input?: any; deny?: string };
@@ -332,6 +341,7 @@ export interface Hooks {
 
 export type TurnOutcome =
   | { type: "completed" | "cancelled" | "interrupted" }
+  | { type: "incomplete"; reason: string }
   | { type: "failed"; error: string };
 
 export interface SessionEvent {
@@ -351,7 +361,7 @@ export interface SessionSummary {
   created_at: number;
   updated_at: number;
   message_count: number;
-  status: "idle" | "running" | "waiting_approval" | "stopped";
+  status: "idle" | "running" | "waiting_approval" | "failed" | "stopped";
 }
 
 export interface Sessions {
@@ -365,6 +375,10 @@ export interface Sessions {
 }
 
 export interface SessionConnection {
+  /** Public session RPC. `session.events` with `{ after, limit }` replays durable state transitions
+   * after a missed notification; pass the opaque `next_after` cursor returned by the previous page.
+   * If journal compaction resets it, `cursor_reset` is true and the page restarts from the current
+   * generation. Volatile streaming text is intentionally not replayable. */
   call<T = any>(method: string, params?: Json | object, options?: CallOptions): Promise<T>;
   /** Events after a `session.subscribe` call. Ends when the session stops. */
   events(options?: CallOptions): AsyncIterable<SessionEvent>;

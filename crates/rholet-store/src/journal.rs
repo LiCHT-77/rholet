@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rholet_protocol::{Event, EventEnvelope, SessionState, SessionSummary, TurnId};
+use rholet_protocol::{Event, EventCursor, EventEnvelope, SessionState, SessionSummary};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -12,6 +12,7 @@ pub struct Journal {
     path: PathBuf,
     len: u64,
     compacted_len: u64,
+    generation: u64,
 }
 
 impl Journal {
@@ -29,14 +30,16 @@ impl Journal {
         if complete < text.len() {
             file.set_len(complete as u64)?;
         }
+        let (generation, events) = parse_with_generation(&text[..complete], path)?;
         Ok((
             Self {
                 file,
                 path: path.to_owned(),
                 len: complete as u64,
                 compacted_len: 0,
+                generation,
             },
-            parse(&text[..complete], path)?,
+            events,
         ))
     }
 
@@ -55,6 +58,10 @@ impl Journal {
         self.len
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -63,7 +70,63 @@ impl Journal {
         self.compacted_len
     }
 
-    pub fn rewrite(&mut self, events: &[EventEnvelope]) -> Result<()> {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Reads complete durable journal entries above a sequence cursor. Volatile events never enter
+    /// the journal, so sequence gaps in the result are normal.
+    pub fn events_after(
+        path: &Path,
+        after: Option<EventCursor>,
+        limit: usize,
+        byte_budget: usize,
+    ) -> Result<(Vec<EventEnvelope>, bool, u64, bool)> {
+        let mut file = File::open(path)?;
+        let mut text = Vec::new();
+        file.read_to_end(&mut text)?;
+        let complete = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let generation = text[..complete]
+            .split(|b| *b == b'\n')
+            .find(|line| !line.is_empty())
+            .and_then(generation_header)
+            .unwrap_or(0);
+        let cursor_reset = after.is_some_and(|cursor| cursor.generation != generation);
+        let after_sequence = match after {
+            Some(cursor) if !cursor_reset => cursor.sequence,
+            _ => 0,
+        };
+        let mut events = Vec::new();
+        let mut bytes = 1024;
+        let mut has_more = false;
+        for line in text[..complete]
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            if generation_header(line).is_some() {
+                continue;
+            }
+            let envelope: EventEnvelope = serde_json::from_slice(line)
+                .with_context(|| format!("{} is not a journal entry", path.display()))?;
+            if envelope.seq <= after_sequence {
+                continue;
+            }
+            let cost = line.len() + 1;
+            if !events.is_empty() && (events.len() >= limit || bytes + cost > byte_budget) {
+                has_more = true;
+                break;
+            }
+            if events.len() >= limit {
+                has_more = true;
+                break;
+            }
+            bytes += cost;
+            events.push(envelope);
+        }
+        Ok((events, has_more, generation, cursor_reset))
+    }
+
+    pub fn rewrite(&mut self, events: &[EventEnvelope], generation: u64) -> Result<()> {
         let temp = self.path.with_extension("compact");
         let result = (|| {
             let mut file = OpenOptions::new()
@@ -73,7 +136,9 @@ impl Journal {
                 .open(&temp)
                 .with_context(|| format!("cannot open {}", temp.display()))?;
             file.set_len(0)?;
-            let mut len = 0;
+            let header = format!("{{\"journal_generation\":{generation}}}\n");
+            file.write_all(header.as_bytes())?;
+            let mut len = header.len() as u64;
             for event in events {
                 let line = format!("{}\n", serde_json::to_string(event)?);
                 file.write_all(line.as_bytes())?;
@@ -90,6 +155,7 @@ impl Journal {
             self.file = file;
             self.len = len;
             self.compacted_len = len;
+            self.generation = generation;
             Ok(())
         })();
         if result.is_err() {
@@ -99,15 +165,38 @@ impl Journal {
     }
 }
 
-fn parse(text: &[u8], path: &Path) -> Result<Vec<EventEnvelope>> {
-    text.split(|b| *b == b'\n')
-        .enumerate()
-        .filter(|(_, line)| !line.is_empty())
-        .map(|(i, line)| {
+fn generation_header(line: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(line)
+        .ok()?
+        .get("journal_generation")?
+        .as_u64()
+}
+
+fn parse_with_generation(text: &[u8], path: &Path) -> Result<(u64, Vec<EventEnvelope>)> {
+    let mut generation = 0;
+    let mut first = true;
+    let mut events = Vec::new();
+    for (i, line) in text.split(|b| *b == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if first {
+            first = false;
+            if let Some(found) = generation_header(line) {
+                generation = found;
+                continue;
+            }
+        }
+        events.push(
             serde_json::from_slice(line)
-                .with_context(|| format!("{}:{} is not a journal entry", path.display(), i + 1))
-        })
-        .collect()
+                .with_context(|| format!("{}:{} is not a journal entry", path.display(), i + 1))?,
+        );
+    }
+    Ok((generation, events))
+}
+
+fn parse(text: &[u8], path: &Path) -> Result<Vec<EventEnvelope>> {
+    parse_with_generation(text, path).map(|(_, events)| events)
 }
 
 pub fn fold(events: &[EventEnvelope]) -> Option<SessionState> {
@@ -166,13 +255,12 @@ pub fn compact_events(state: &SessionState, seq: u64, at: u64) -> Vec<EventEnvel
             .cloned()
             .map(|notice| Event::Notice { notice }),
     );
-    if let Some(outcome) = &state.last_outcome {
-        let turn_id = TurnId::generate();
+    for (turn_id, outcome) in &state.turn_outcomes {
         events.push(Event::TurnStarted {
             turn_id: turn_id.clone(),
         });
         events.push(Event::TurnFinished {
-            turn_id,
+            turn_id: turn_id.clone(),
             outcome: outcome.clone(),
         });
     }
@@ -202,6 +290,7 @@ pub fn summarize(path: &Path) -> Result<Option<SessionSummary>> {
         updated_at: events.last().map_or(0, |e| e.at),
         message_count: state.messages.len() as u64,
         meta: state.meta,
+        persistence_error: None,
     }))
 }
 
@@ -323,7 +412,7 @@ mod tests {
         let (_, events) = Journal::open(&path).unwrap();
         let state = fold(&events).unwrap();
         let compacted = compact_events(&state, 21, 22);
-        journal.rewrite(&compacted).unwrap();
+        journal.rewrite(&compacted, 1).unwrap();
         assert_eq!(journal.len(), journal.compacted_len());
         journal
             .append_line(r#"{"seq":22,"at":23,"type":"session.updated","title":"after"}"#)

@@ -18,6 +18,18 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
     let home = Home::new("").await;
     let output = home.rh(&["run", "hello", "there"]).await;
     assert_eq!(String::from_utf8_lossy(&output.stdout), "echo: hello there\n");
+    let many = home.rh(&["run", "many"]).await;
+    assert!(
+        many.status.success(),
+        "rh run many: {}",
+        String::from_utf8_lossy(&many.stderr)
+    );
+    let mut expected = vec![b'x'; 512 * 120];
+    expected.push(b'\n');
+    assert_eq!(
+        many.stdout, expected,
+        "stdout is the confirmed answer exactly once"
+    );
     assert_eq!(home.json(&["list", "--json"]).await[0]["status"], "stopped");
 
     let mut command = home.command(&["run", "--json"]);

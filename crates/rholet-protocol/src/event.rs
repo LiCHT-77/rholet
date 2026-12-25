@@ -28,7 +28,12 @@ pub enum Event {
     #[serde(rename = "prompt.queued")]
     PromptQueued { prompt: QueuedPrompt },
     #[serde(rename = "prompt.dequeued")]
-    PromptDequeued { prompt_id: PromptId },
+    PromptDequeued {
+        prompt_id: PromptId,
+        /// The turn that consumed the prompt. Absent when the prompt was dropped before running.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<TurnId>,
+    },
     #[serde(rename = "message.started")]
     MessageStarted { message: ChatMessage },
     #[serde(rename = "message.block")]
@@ -72,6 +77,10 @@ pub enum Event {
     },
     #[serde(rename = "notice")]
     Notice { notice: Notice },
+    /// A durable write failed. This event is deliberately volatile: after a restart the session
+    /// is again the last state that was fully written to the journal.
+    #[serde(rename = "persistence.failed")]
+    PersistenceFailed { error: String },
     #[serde(rename = "custom")]
     Custom {
         plugin: String,
@@ -128,6 +137,7 @@ impl Event {
                 | Self::MessageBlock { .. }
                 | Self::MessageDelta { .. }
                 | Self::MessageDiscarded { .. }
+                | Self::PersistenceFailed { .. }
                 | Self::ToolOutput { .. }
                 | Self::PluginUpdated { .. }
                 | Self::Custom { .. }
@@ -156,6 +166,7 @@ impl Event {
             Self::PluginUpdated { .. } => "plugin.updated",
             Self::PluginStateChanged { .. } => "plugin.state",
             Self::Notice { .. } => "notice",
+            Self::PersistenceFailed { .. } => "persistence.failed",
             Self::Custom { .. } => "custom",
         }
     }
@@ -166,7 +177,10 @@ impl SessionState {
         Self {
             meta,
             turn: None,
+            last_turn: None,
             last_outcome: None,
+            turn_outcomes: Default::default(),
+            persistence_error: None,
             messages: Vec::new(),
             tools: Vec::new(),
             approvals: Vec::new(),
@@ -179,7 +193,9 @@ impl SessionState {
     }
 
     pub fn status(&self) -> SessionStatus {
-        if !self.approvals.is_empty() {
+        if self.persistence_error.is_some() {
+            SessionStatus::Failed
+        } else if !self.approvals.is_empty() {
             SessionStatus::WaitingApproval
         } else if self.turn.is_some() || !self.queue.is_empty() {
             SessionStatus::Running
@@ -214,12 +230,14 @@ impl SessionState {
                 }
             }
             Event::TurnStarted { turn_id } => self.turn = Some(turn_id.clone()),
-            Event::TurnFinished { outcome, .. } => {
+            Event::TurnFinished { turn_id, outcome } => {
                 self.turn = None;
+                self.last_turn = Some(turn_id.clone());
                 self.last_outcome = Some(outcome.clone());
+                self.turn_outcomes.insert(turn_id.clone(), outcome.clone());
             }
             Event::PromptQueued { prompt } => self.queue.push(prompt.clone()),
-            Event::PromptDequeued { prompt_id } => self.queue.retain(|p| &p.id != prompt_id),
+            Event::PromptDequeued { prompt_id, .. } => self.queue.retain(|p| &p.id != prompt_id),
             Event::MessageStarted { message } => self.messages.push(message.clone()),
             Event::MessageBlock { message_id, block } => {
                 if let Some(message) = self.message_mut(message_id) {
@@ -294,6 +312,7 @@ impl SessionState {
                     self.notices.remove(0);
                 }
             }
+            Event::PersistenceFailed { error } => self.persistence_error = Some(error.clone()),
             Event::Custom { .. } => {}
         }
     }
@@ -350,6 +369,15 @@ impl SessionState {
             .iter()
             .rev()
             .find(|m| m.role == Role::Assistant)
+            .map(ChatMessage::text)
+    }
+
+    /// The newest assistant text produced by one turn, never an answer left over from an earlier one.
+    pub fn final_text_for_turn(&self, turn_id: &TurnId) -> Option<String> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && m.turn_id.as_ref() == Some(turn_id))
             .map(ChatMessage::text)
     }
 }

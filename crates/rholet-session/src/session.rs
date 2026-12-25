@@ -4,8 +4,8 @@ use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::registry::Registry;
 use rholet_plugin::{PluginHost, PluginSpec};
 use rholet_protocol::{
-    Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, MessageId, Notice, NoticeId,
-    NoticeLevel, PromptId, QueuedPrompt, RpcResult, TurnId,
+    Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, EventEnvelope, MessageId,
+    Notice, NoticeId, NoticeLevel, PromptId, QueuedPrompt, RpcResult, TurnId,
     method::{ApprovalParams, CommandInfo, PromptParams, PromptResult, UpdateParams},
     now_ms,
     state::Block,
@@ -13,8 +13,11 @@ use rholet_protocol::{
 use rholet_store::{Config, Paths};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, OnceLock},
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -35,6 +38,7 @@ pub struct Session {
     pub outputs: Mutex<HashMap<CallId, String>>,
     pub flushes: mpsc::UnboundedSender<CallId>,
     pub connections: Mutex<HashMap<u32, Connection>>,
+    pub event_lanes: Mutex<HashMap<String, Arc<EventLane>>>,
     pub context_cover: Mutex<Option<(u32, MessageId)>>,
     pub listening: Notify,
     pub shutdown: CancellationToken,
@@ -62,6 +66,75 @@ pub struct Connection {
     pub notifications: Arc<tokio::sync::Mutex<mpsc::Receiver<Notification>>>,
 }
 
+pub struct EventLane {
+    events: Mutex<VecDeque<EventEnvelope>>,
+    wake: Notify,
+    capacity: usize,
+    closed: AtomicBool,
+    /// Set after the first durable event overflow reported to the user, reset when the lane catches up.
+    pub overflow_notified: AtomicBool,
+}
+
+pub enum EventLanePush {
+    Queued,
+    VolatileDropped,
+    DurableOverflow(Box<EventEnvelope>),
+    Closed,
+}
+
+impl EventLane {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            events: Mutex::new(VecDeque::new()),
+            wake: Notify::new(),
+            capacity,
+            closed: AtomicBool::new(false),
+            overflow_notified: AtomicBool::new(false),
+        }
+    }
+
+    /// Queues an event within the lane's memory bound. Volatile streaming events may be dropped or
+    /// evicted, but a durable state transition displaces them so completion and approval events are
+    /// not starved by streaming text.
+    pub fn push(&self, event: EventEnvelope) -> EventLanePush {
+        if self.closed.load(Ordering::Relaxed) {
+            return EventLanePush::Closed;
+        }
+        let durable = event.event.is_durable();
+        let mut events = self.events.lock().unwrap();
+        if events.len() >= self.capacity {
+            if !durable {
+                return EventLanePush::VolatileDropped;
+            }
+            let Some(volatile) = events.iter().position(|queued| !queued.event.is_durable()) else {
+                return EventLanePush::DurableOverflow(Box::new(event));
+            };
+            events.remove(volatile);
+        }
+        events.push_back(event);
+        drop(events);
+        self.wake.notify_one();
+        EventLanePush::Queued
+    }
+
+    pub async fn next(&self) -> Option<EventEnvelope> {
+        loop {
+            if let Some(event) = self.events.lock().unwrap().pop_front() {
+                return Some(event);
+            }
+            if self.closed.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.wake.notify_one();
+    }
+}
+
 impl Session {
     pub fn config(&self) -> Arc<Config> {
         self.config.lock().unwrap().clone()
@@ -75,7 +148,9 @@ impl Session {
             text: text.into(),
             created_at: now_ms(),
         };
-        self.hub.commit(Event::Notice { notice });
+        if let Err(error) = self.hub.commit(Event::Notice { notice }) {
+            tracing::debug!("cannot record a notice: {error}");
+        }
     }
 
     pub async fn prompt(self: &Arc<Self>, params: PromptParams) -> RpcResult<PromptResult> {
@@ -115,7 +190,9 @@ impl Session {
             blocks,
         };
         let prompt_id = prompt.id.clone();
-        self.hub.commit(Event::PromptQueued { prompt });
+        self.hub
+            .commit(Event::PromptQueued { prompt })
+            .map_err(ErrorObject::internal)?;
         self.work.notify_one();
         Ok(PromptResult::Queued { prompt_id })
     }
@@ -127,17 +204,26 @@ impl Session {
         }
     }
 
-    pub fn cancel(&self, clear_queue: bool) -> bool {
+    pub fn cancel(&self, clear_queue: bool) -> Result<bool, String> {
+        let mut queue_error = None;
         if clear_queue {
             for prompt in self.hub.read(|s| s.queue.clone()) {
-                self.hub.commit(Event::PromptDequeued { prompt_id: prompt.id });
+                if let Err(error) = self.hub.commit(Event::PromptDequeued {
+                    prompt_id: prompt.id,
+                    turn_id: None,
+                }) {
+                    queue_error.get_or_insert(error);
+                }
             }
         }
         let turn = self.turn.lock().unwrap().clone();
         if let Some(turn) = &turn {
             turn.cancel.cancel();
         }
-        turn.is_some()
+        if let Some(error) = queue_error {
+            return Err(error);
+        }
+        Ok(turn.is_some())
     }
 
     pub fn update(&self, UpdateParams { title, model }: UpdateParams) -> RpcResult<()> {
@@ -149,11 +235,13 @@ impl Session {
                 "a model is written as provider/model",
             ));
         }
-        self.hub.commit_if(|state| {
-            let title = title.filter(|t| state.meta.title.as_ref() != Some(t));
-            let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
-            (title.is_some() || model.is_some()).then_some(Event::SessionUpdated { title, model })
-        });
+        self.hub
+            .commit_if(|state| {
+                let title = title.filter(|t| state.meta.title.as_ref() != Some(t));
+                let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
+                (title.is_some() || model.is_some()).then_some(Event::SessionUpdated { title, model })
+            })
+            .map_err(ErrorObject::internal)?;
         Ok(())
     }
 
@@ -192,7 +280,7 @@ impl Session {
         &self,
         approval: Approval,
         cancel: &CancellationToken,
-    ) -> Option<ApprovalParams> {
+    ) -> Result<Option<ApprovalParams>, String> {
         let id = approval.id.clone();
         let answer = {
             let mut slots = self.approvals.lock().unwrap();
@@ -206,12 +294,15 @@ impl Session {
             }
         };
         let waiting = match answer {
-            Err(answer) => return Some(answer),
+            Err(answer) => return Ok(Some(answer)),
             Ok(waiting) => waiting,
         };
-        self.hub.commit_if(|state| {
+        if let Err(error) = self.hub.commit_if(|state| {
             (!state.approvals.contains(&approval)).then_some(Event::ApprovalRequested { approval })
-        });
+        }) {
+            self.approvals.lock().unwrap().remove(&id);
+            return Err(error);
+        }
         let guard = Withdraw {
             session: self,
             id: &id,
@@ -221,7 +312,7 @@ impl Session {
             () = cancel.cancelled() => None,
         };
         drop(guard);
-        answer
+        Ok(answer)
     }
 
     pub fn respond(&self, params: ApprovalParams) -> RpcResult<()> {
@@ -236,6 +327,7 @@ impl Session {
                 "the approval does not exist or was already answered",
             ));
         }
+        self.hub.commit(resolved).map_err(ErrorObject::internal)?;
         match slots.remove(&params.approval_id) {
             Some(ApprovalSlot::Waiting(reply)) => {
                 let _ = reply.send(params);
@@ -244,7 +336,6 @@ impl Session {
                 slots.insert(params.approval_id.clone(), ApprovalSlot::Answered(params));
             }
         }
-        self.hub.commit(resolved);
         Ok(())
     }
 }
@@ -257,7 +348,7 @@ struct Withdraw<'a> {
 impl Drop for Withdraw<'_> {
     fn drop(&mut self) {
         self.session.approvals.lock().unwrap().remove(self.id);
-        self.session.hub.commit_if(|state| {
+        let _ = self.session.hub.commit_if(|state| {
             state
                 .approvals
                 .iter()

@@ -1,16 +1,16 @@
 use crate::{
     args::{OnApproval, Run, SessionOptions},
-    print, read_text,
+    print, print_answer, read_text,
     sessions::{exit_code, send},
 };
 use anyhow::{Context, Result};
 use rholet_client::{Endpoint, Live, Update};
 use rholet_protocol::{
-    Approval, Decision, DeltaKind, Event, NoticeLevel, SessionStatus,
-    method::{ApprovalParams, CreateParams, PromptResult, session as methods},
+    Approval, Decision, Event, NoticeLevel, SessionStatus, TurnOutcome,
+    method::{ApprovalParams, CreateParams, PromptResult, WaitParams, WaitResult, session as methods},
 };
 use serde_json::{Value, json};
-use std::{io::Write, process::ExitCode};
+use std::process::ExitCode;
 
 pub async fn run(
     endpoint: &Endpoint,
@@ -25,8 +25,7 @@ pub async fn run(
     };
     let mut session = broker.attach(&id).await?;
     let mut live = Live::subscribe(&session.rpc).await?;
-    let mut stdout = std::io::stdout();
-    let mut line_open = false;
+    let mut target_turn = None;
 
     let answer = async |approval: &Approval| -> Result<()> {
         let decision = match args.on_approval {
@@ -51,60 +50,103 @@ pub async fn run(
     };
 
     let sent = send(&session, prompt).await?;
-    let outcome = if let PromptResult::Command { output, .. } = sent {
-        print(output)?;
-        None
-    } else {
-        loop {
-            let notification = session
-                .notifications
-                .recv()
-                .await
-                .context("the connection closed")?;
-            let event = match Update::read(notification)? {
-                Some(Update::Event(event)) => event,
-                Some(Update::Lagged) => {
-                    live = Live::subscribe(&session.rpc).await?;
-                    if live.0.status == SessionStatus::Idle {
-                        break live.0.state.last_outcome;
-                    }
-                    continue;
-                }
-                Some(Update::Closed) => anyhow::bail!("the session was stopped"),
-                None => continue,
-            };
-            live.apply(&event);
-            if args.json {
-                print(json!(event))?;
+    let prompt_id = match sent {
+        PromptResult::Command { output, .. } => {
+            print(output)?;
+            if created {
+                endpoint.connect().await?.stop(&id).await?;
             }
-            match event.event {
-                Event::MessageDelta {
-                    kind: DeltaKind::Text,
-                    text,
-                    ..
-                } if !args.json => {
-                    line_open = !text.ends_with('\n');
-                    write!(stdout, "{text}")?;
-                    stdout.flush()?;
+            return exit_code(None);
+        }
+        PromptResult::Queued { prompt_id } => prompt_id,
+    };
+
+    let outcome = loop {
+        let notification = session
+            .notifications
+            .recv()
+            .await
+            .context("the connection closed")?;
+        let event = match Update::read(notification)? {
+            Some(Update::Event(event)) => event,
+            Some(Update::Lagged) => {
+                live = Live::subscribe(&session.rpc).await?;
+                if let Some(message) = live
+                    .0
+                    .state
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.prompt_id.as_ref() == Some(&prompt_id))
+                {
+                    target_turn = message.turn_id.clone();
                 }
-                Event::MessageFinished { .. } if !args.json && line_open => {
-                    line_open = false;
-                    print("")?;
+                if let Some(outcome) = target_turn
+                    .as_ref()
+                    .and_then(|turn| live.0.state.turn_outcomes.get(turn))
+                {
+                    break Some(outcome.clone());
                 }
-                Event::ToolStarted { run } if !args.json => eprintln!("[{}] {}", run.name, run.title),
-                Event::Notice { notice } if !args.json && notice.level != NoticeLevel::Info => {
-                    eprintln!("{}: {}", notice.source, notice.text);
+                if matches!(live.0.status, SessionStatus::Idle | SessionStatus::Failed) {
+                    let waited: WaitResult = session
+                        .rpc
+                        .call(
+                            methods::WAIT,
+                            WaitParams {
+                                prompt_id: Some(prompt_id.clone()),
+                            },
+                        )
+                        .await?;
+                    break waited.outcome;
                 }
-                Event::ApprovalRequested { approval } => answer(&approval).await?,
-                Event::TurnFinished { outcome, .. } if live.0.status == SessionStatus::Idle => {
-                    break Some(outcome);
-                }
-                _ => {}
+                continue;
             }
+            Some(Update::Closed) => anyhow::bail!("the session was stopped"),
+            None => continue,
+        };
+        live.apply(&event);
+        if args.json {
+            print(json!(event))?;
+        }
+        match event.event {
+            Event::PromptDequeued {
+                prompt_id: id,
+                turn_id,
+            } if id == prompt_id => {
+                target_turn = turn_id;
+                if target_turn.is_none() {
+                    break Some(TurnOutcome::Cancelled);
+                }
+            }
+            Event::ToolStarted { run } if !args.json => eprintln!("[{}] {}", run.name, run.title),
+            Event::Notice { notice } if !args.json && notice.level != NoticeLevel::Info => {
+                eprintln!("{}: {}", notice.source, notice.text);
+            }
+            Event::ApprovalRequested { approval } => answer(&approval).await?,
+            Event::TurnFinished { turn_id, outcome } if target_turn.as_ref() == Some(&turn_id) => {
+                break Some(outcome);
+            }
+            Event::PersistenceFailed { error } => break Some(TurnOutcome::Failed { error }),
+            _ => {}
         }
     };
+
+    let waited: WaitResult = session
+        .rpc
+        .call(
+            methods::WAIT,
+            WaitParams {
+                prompt_id: Some(prompt_id),
+            },
+        )
+        .await?;
+    if !args.json
+        && let (Some(TurnOutcome::Completed), Some(text)) = (&waited.outcome, waited.text)
+    {
+        print_answer(&text)?;
+    }
     if created {
         endpoint.connect().await?.stop(&id).await?;
     }
-    exit_code(outcome)
+    exit_code(waited.outcome.or(outcome))
 }

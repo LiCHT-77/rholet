@@ -1,9 +1,9 @@
-use crate::{args::ApprovalTarget, print};
+use crate::{args::ApprovalTarget, print, print_answer};
 use anyhow::{Context, Result, bail, ensure};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
-    Approval, Block, Role, SessionId, SessionStatus, Snapshot, ToolStatus, TurnOutcome,
-    method::{Empty, PromptParams, PromptResult, WaitResult, session as methods},
+    Approval, Block, HistoryPage, Role, SessionId, SessionStatus, Snapshot, ToolStatus, TurnOutcome,
+    method::{Empty, HistoryParams, PromptParams, PromptResult, WaitParams, WaitResult, session as methods},
     now_ms,
 };
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ fn status_name(status: SessionStatus) -> &'static str {
         SessionStatus::Idle => "idle",
         SessionStatus::Running => "running",
         SessionStatus::WaitingApproval => "approval",
+        SessionStatus::Failed => "failed",
         SessionStatus::Stopped => "stopped",
     }
 }
@@ -83,6 +84,7 @@ pub fn exit_code(outcome: Option<TurnOutcome>) -> Result<ExitCode> {
     match outcome {
         None | Some(TurnOutcome::Completed) => Ok(ExitCode::SUCCESS),
         Some(TurnOutcome::Failed { error }) => bail!(error),
+        Some(TurnOutcome::Incomplete { reason }) => bail!("the turn was incomplete: {reason}"),
         Some(TurnOutcome::Cancelled) => Ok(ExitCode::from(130)),
         Some(TurnOutcome::Interrupted) => bail!("the turn was interrupted"),
     }
@@ -95,16 +97,27 @@ pub async fn send_and_report(
     wait: bool,
 ) -> Result<ExitCode> {
     let session = endpoint.connect().await?.attach(session).await?;
-    if let PromptResult::Command { output, .. } = send(&session, text).await? {
-        print(output)?;
-        return Ok(ExitCode::SUCCESS);
-    }
+    let prompt_id = match send(&session, text).await? {
+        PromptResult::Command { output, .. } => {
+            print(output)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        PromptResult::Queued { prompt_id } => prompt_id,
+    };
     if !wait {
         return Ok(ExitCode::SUCCESS);
     }
-    let WaitResult { outcome, text } = session.rpc.call(methods::WAIT, Empty {}).await?;
+    let WaitResult { outcome, text, .. } = session
+        .rpc
+        .call(
+            methods::WAIT,
+            WaitParams {
+                prompt_id: Some(prompt_id),
+            },
+        )
+        .await?;
     if let (Some(TurnOutcome::Completed), Some(text)) = (&outcome, text) {
-        print(text)?;
+        print_answer(&text)?;
     }
     exit_code(outcome)
 }
@@ -112,10 +125,34 @@ pub async fn send_and_report(
 pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<()> {
     let session = endpoint.connect().await?.attach(session).await?;
     let snapshot: Snapshot = session.rpc.call(methods::GET, Empty {}).await?;
-    if as_json {
-        return print(json!(snapshot));
+    let mut state = snapshot.state;
+    let mut has_history = snapshot.has_history;
+    let mut before = snapshot.history_before;
+    while has_history {
+        let page: HistoryPage = session
+            .rpc
+            .call(methods::HISTORY, HistoryParams { before, limit: None })
+            .await?;
+        let mut messages = page.messages;
+        messages.extend(state.messages);
+        state.messages = messages;
+        for run in page.tools {
+            if !state.tools.iter().any(|existing| existing.call_id == run.call_id) {
+                state.tools.push(run);
+            }
+        }
+        has_history = page.has_more;
+        before = page.next_before;
     }
-    let state = snapshot.state;
+    if as_json {
+        return print(json!(Snapshot {
+            seq: snapshot.seq,
+            status: snapshot.status,
+            state,
+            has_history: false,
+            history_before: None,
+        }));
+    }
     for message in &state.messages {
         print(match message.role {
             Role::User => "## User\n",

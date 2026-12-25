@@ -62,6 +62,18 @@ pub fn print(text: impl std::fmt::Display) -> Result<()> {
     Ok(writeln!(std::io::stdout(), "{text}")?)
 }
 
+/// Writes one confirmed answer. Like the former streaming output, it terminates the final line
+/// without adding a second newline when the answer already ends with one.
+pub fn print_answer(text: &str) -> Result<()> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    stdout.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') {
+        stdout.write_all(b"\n")?;
+    }
+    Ok(stdout.flush()?)
+}
+
 pub fn read_text(words: &[String]) -> Result<String> {
     if !words.is_empty() && words != ["-"] {
         return Ok(words.join(" "));

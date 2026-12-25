@@ -6,11 +6,11 @@ pub mod state;
 
 pub use event::{DeltaKind, Event, EventEnvelope, MAX_LIVE_OUTPUT, keep_tail};
 pub use ids::{ApprovalId, CallId, MessageId, NoticeId, PromptId, SessionId, TurnId};
-pub use method::SessionSummary;
+pub use method::{EventCursor, SessionSummary};
 pub use rpc::{ErrorObject, Message, RpcId, RpcResult};
 pub use state::*;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()

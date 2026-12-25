@@ -282,7 +282,13 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'st
         }
     }
     total -= trailing;
-    app.scroll = app.scroll.min(total.saturating_sub(height));
+    let max_scroll = total.saturating_sub(height);
+    let unclamped = app.scroll;
+    app.scroll = app.scroll.min(max_scroll);
+    let needs_history = app.wants_history && app.scroll >= max_scroll;
+    if needs_history {
+        app.history_scroll_extra += unclamped - app.scroll;
+    }
     let end = total - app.scroll;
     let start = end.saturating_sub(height);
 
@@ -300,6 +306,9 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'st
         if offset >= end {
             break;
         }
+    }
+    if needs_history {
+        app.request_history();
     }
     visible
 }
@@ -367,6 +376,7 @@ fn status_line(app: &App) -> Line<'static> {
             spans.push(match live.0.status {
                 SessionStatus::Running => format!("{} working", SPINNER[app.frame % SPINNER.len()]).yellow(),
                 SessionStatus::WaitingApproval => "? approval".magenta(),
+                SessionStatus::Failed => "journal failed; restart the session".red(),
                 SessionStatus::Idle | SessionStatus::Stopped => "idle".green(),
             });
         }
@@ -427,6 +437,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
 
     let height = body.height as usize;
     app.height = height;
+    app.width = width;
     let visible = transcript_window(app, width, height);
     frame.render_widget(Paragraph::new(visible), body);
 
@@ -493,6 +504,7 @@ fn draw_overlay(overlay: &mut Overlay, frame: &mut Frame, area: Rect) {
                     SessionStatus::Idle => "idle".green(),
                     SessionStatus::Running => "running".yellow(),
                     SessionStatus::WaitingApproval => "approval".magenta(),
+                    SessionStatus::Failed => "failed".red(),
                     SessionStatus::Stopped => Span::styled("stopped", DIM),
                 };
                 let padding = " ".repeat(10 - status.content.width());
@@ -568,6 +580,8 @@ mod tests {
                 seq: 0,
                 status: SessionStatus::Idle,
                 state,
+                has_history: false,
+                history_before: None,
             };
             app.on_message(Message::Snapshot(Box::new(snapshot), rpc));
             assert!(server.rx.recv().await.unwrap().contains("command.list"));
@@ -721,6 +735,86 @@ mod tests {
         assert!(f.screen().starts_with("• n0\n"));
         f.key(KeyCode::PageDown, KeyModifiers::NONE);
         assert!(f.screen().starts_with("• n4\n"));
+    }
+
+    #[tokio::test]
+    async fn scrolling_to_the_top_loads_older_history() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": "current answer"}]),
+        ));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.history"));
+        assert_eq!(request["params"]["before"], json!("2"));
+        f.server
+            .tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "messages": [{"id": "1", "role": "user", "blocks": [{"type": "text", "text": "older question"}], "created_at": 0}],
+                        "tools": [],
+                        "has_more": false
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        assert!(matches!(message, Message::History { .. }));
+        f.app.on_message(message);
+        let screen = f.screen();
+        assert!(
+            screen.contains("older question") && screen.contains("current answer"),
+            "{screen}"
+        );
+        assert!(!f.app.has_history);
+    }
+
+    #[tokio::test]
+    async fn a_loaded_history_page_moves_the_view_by_the_scrolled_amount() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": "current answer"}]),
+        ));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.screen();
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        let request = f.request().await;
+        let older = (0..20).map(|i| format!("old{i}")).collect::<Vec<_>>().join("\n");
+        f.server
+            .tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "messages": [{"id": "1", "role": "assistant", "blocks": [{"type": "text", "text": older}], "created_at": 0}],
+                        "tools": [],
+                        "has_more": false
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        f.app.on_message(message);
+        let screen = f.screen();
+        assert!(screen.contains("old7"), "{screen}");
+        assert!(!screen.contains("old0"), "{screen}");
     }
 
     #[tokio::test]

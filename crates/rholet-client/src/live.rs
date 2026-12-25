@@ -8,7 +8,7 @@ pub struct Live(pub Snapshot);
 
 #[derive(Debug, PartialEq)]
 pub enum Update {
-    Event(EventEnvelope),
+    Event(Box<EventEnvelope>),
     Lagged,
     Closed,
 }
@@ -16,9 +16,9 @@ pub enum Update {
 impl Update {
     pub fn read(notification: Notification) -> RpcResult<Option<Self>> {
         Ok(match notification.method.as_str() {
-            notification::EVENT => Some(Self::Event(
+            notification::EVENT => Some(Self::Event(Box::new(
                 serde_json::from_value(notification.params).map_err(ErrorObject::internal)?,
-            )),
+            ))),
             notification::LAGGED => Some(Self::Lagged),
             notification::CLOSED => Some(Self::Closed),
             _ => None,

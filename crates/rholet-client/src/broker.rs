@@ -130,6 +130,7 @@ impl LocalBroker {
             updated_at: meta.created_at,
             message_count: 0,
             meta,
+            persistence_error: None,
         };
         self.index(move |index| index.upsert(&summary)).await?;
         self.start(&id).await?;

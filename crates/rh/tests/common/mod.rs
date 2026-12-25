@@ -56,10 +56,11 @@ enum Reply {
     Tools(Vec<(String, Value)>),
     Slow,
     Cut,
+    Many,
     Overloaded,
 }
 
-fn decide(last: &Value, seen: usize) -> Reply {
+fn decide(body: &Value, last: &Value, seen: usize) -> Reply {
     let blocks = match &last["content"] {
         Value::Array(blocks) => blocks.clone(),
         text => vec![json!({"type": "text", "text": text})],
@@ -81,6 +82,17 @@ fn decide(last: &Value, seen: usize) -> Reply {
     }
     if text == "cut" {
         return Reply::Cut;
+    }
+    if text == "many" {
+        return Reply::Many;
+    }
+    let system = body["system"][0]["text"].as_str().unwrap_or_default();
+    if system.starts_with("Summarize the conversation below") {
+        return if text.contains("cut-summary") {
+            Reply::Cut
+        } else {
+            Reply::Text("summary".into())
+        };
     }
     if text == "flaky" && seen == 1 {
         return Reply::Overloaded;
@@ -149,6 +161,16 @@ fn anthropic(reply: &Reply, seen: usize) -> Vec<Value> {
                 0,
                 json!({"type": "tool_use", "id": format!("toolu_{seen}"), "name": "write", "input": {}}),
                 vec![json!({"type": "input_json_delta", "partial_json": "{\"path\": \"x\", \"cont"})],
+            );
+        }
+        Reply::Many => {
+            let chunk = "x".repeat(512);
+            block(
+                1,
+                json!({"type": "text", "text": ""}),
+                (0..120)
+                    .map(|_| json!({"type": "text_delta", "text": chunk}))
+                    .collect(),
             );
         }
         Reply::Slow => {
@@ -269,10 +291,10 @@ impl Model {
                     let last = body["messages"].as_array().unwrap().last().unwrap().clone();
                     let seen = {
                         let mut log = log.lock().unwrap();
-                        log.push(body);
+                        log.push(body.clone());
                         log.len()
                     };
-                    let reply = decide(&last, seen);
+                    let reply = decide(&body, &last, seen);
                     if matches!(reply, Reply::Overloaded) {
                         let body = r#"{"error":{"message":"Overloaded"}}"#;
                         let _ = stream
@@ -427,23 +449,33 @@ impl Home {
         serde_json::from_str(&self.ok(args).await).unwrap()
     }
 
-    pub fn endpoint(&self) -> Endpoint {
+    fn write_wrapper(&self, name: &str, setup: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let wrapper = self.path("rh");
-        if !wrapper.exists() {
-            let env: Vec<_> = self
-                .env()
-                .iter()
-                .map(|(k, v)| format!("{k}='{}'", v.display()))
-                .collect();
-            fs::write(
-                &wrapper,
-                format!("#!/bin/sh\nexec env {} {RH} \"$@\"\n", env.join(" ")),
-            )
-            .unwrap();
-            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        Endpoint::Local(LocalBroker::new(self.paths(), wrapper))
+        let wrapper = self.path(name);
+        let env: Vec<_> = self
+            .env()
+            .iter()
+            .map(|(k, v)| format!("{k}='{}'", v.display()))
+            .collect();
+        fs::write(
+            &wrapper,
+            format!("#!/bin/sh\n{setup}\nexec env {} {RH} \"$@\"\n", env.join(" ")),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint::Local(LocalBroker::new(self.paths(), self.write_wrapper("rh", "")))
+    }
+
+    pub fn endpoint_with_file_size_limit(&self, blocks: usize) -> Endpoint {
+        let setup = format!("trap '' XFSZ 2>/dev/null || true\nulimit -f {blocks}");
+        Endpoint::Local(LocalBroker::new(
+            self.paths(),
+            self.write_wrapper(&format!("rh-limit-{blocks}"), &setup),
+        ))
     }
 
     pub async fn broker(&self) -> Broker {
@@ -545,8 +577,8 @@ impl Client {
         self.session.rpc.call::<Value>(method, params).await.unwrap_err()
     }
 
-    pub async fn prompt(&self, text: &str) {
-        self.call("session.prompt", json!({"text": text})).await;
+    pub async fn prompt(&self, text: &str) -> Value {
+        self.call("session.prompt", json!({"text": text})).await
     }
 
     pub async fn next(&mut self) -> Event {
@@ -558,7 +590,7 @@ impl Client {
         match Update::read(notification).unwrap() {
             Some(Update::Event(event)) => {
                 self.live.apply(&event);
-                self.events.push(event.clone());
+                self.events.push((*event).clone());
                 event.event
             }
             other => panic!("unexpected {other:?}"),

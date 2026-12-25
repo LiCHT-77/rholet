@@ -1,4 +1,4 @@
-use crate::session::Session;
+use crate::session::{EventLane, EventLanePush, Session};
 use rholet_plugin::{
     Activate, Limits, PluginError, PluginHost, PluginSpec, catalog,
     host::OpResult,
@@ -58,7 +58,7 @@ impl Session {
                 (None, true) => PluginState::Inactive,
                 (None, false) => PluginState::Disabled,
             };
-            self.hub.commit_if(|s| {
+            let _ = self.hub.commit_if(|s| {
                 let plugin = info(&spec, state);
                 (!s.plugins.contains(&plugin)).then_some(Event::PluginUpdated { plugin })
             });
@@ -74,7 +74,7 @@ impl Session {
     }
 
     fn set_plugin_state(&self, spec: &PluginSpec, state: PluginState) {
-        self.hub.commit(Event::PluginUpdated {
+        let _ = self.hub.commit(Event::PluginUpdated {
             plugin: info(spec, state),
         });
     }
@@ -177,6 +177,61 @@ impl Session {
     fn forget(&self, name: &str) {
         self.registry.lock().unwrap().remove_plugin(name);
         self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
+        let prefix = format!("{name}:");
+        let mut lanes = self.event_lanes.lock().unwrap();
+        let removed: Vec<_> = lanes
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, lane)| lane.clone())
+            .collect();
+        lanes.retain(|key, _| !key.starts_with(&prefix));
+        drop(lanes);
+        for lane in removed {
+            lane.close();
+        }
+    }
+
+    fn event_lane(self: &Arc<Self>, listener: &Entry) -> Arc<EventLane> {
+        const MAX_QUEUED_EVENTS: usize = 16;
+        let key = format!("{}:{}:{}", listener.plugin, listener.offer.name, listener.id);
+        let mut lanes = self.event_lanes.lock().unwrap();
+        if let Some(lane) = lanes.get(&key) {
+            return lane.clone();
+        }
+        let lane = Arc::new(EventLane::new(MAX_QUEUED_EVENTS));
+        lanes.insert(key, lane.clone());
+        drop(lanes);
+        let session = self.clone();
+        let listener = listener.clone();
+        let worker_lane = lane.clone();
+        tokio::spawn(async move {
+            while let Some(event) = worker_lane.next().await {
+                if let Err(e) = session
+                    .invoke(&listener, "run", json!(event.clone()), &session.shutdown)
+                    .await
+                {
+                    tracing::warn!(
+                        plugin = listener.plugin,
+                        seq = event.seq,
+                        kind = event.event.kind(),
+                        "an event listener failed: {e}"
+                    );
+                    if event.event.is_durable() && event.event.kind() != "notice" {
+                        session.notify(
+                            &listener.plugin,
+                            rholet_protocol::NoticeLevel::Warning,
+                            format!(
+                                "the {} event listener missed {} at sequence {}: {e}; resynchronize by replaying session.events from the beginning",
+                                listener.offer.name,
+                                event.event.kind(),
+                                event.seq
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+        lane
     }
 
     async fn unload(&self, name: &str) {
@@ -331,12 +386,9 @@ impl Session {
     }
 
     pub fn dispatch_events(self: &Arc<Self>) {
-        const MAX_LISTENER_INVOCATIONS: usize = 64;
-
         let Some(mut events) = self.hub.tap() else { return };
         let session = self.clone();
         tokio::spawn(async move {
-            let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_LISTENER_INVOCATIONS));
             while let Some(event) = events.recv().await {
                 let kind = event.event.kind();
                 let listeners: Vec<_> = {
@@ -348,20 +400,41 @@ impl Session {
                         .collect()
                 };
                 for listener in listeners {
-                    let Ok(permit) = in_flight.clone().try_acquire_owned() else {
-                        tracing::warn!(
-                            plugin = listener.plugin,
-                            "dropping {kind} because too many event listeners are still running"
-                        );
-                        continue;
-                    };
-                    let (session, event) = (session.clone(), json!(*event));
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Err(e) = session.invoke(&listener, "run", event, &session.shutdown).await {
-                            tracing::warn!(plugin = listener.plugin, "an event listener failed: {e}");
+                    let lane = session.event_lane(&listener);
+                    match lane.push((*event).clone()) {
+                        EventLanePush::Queued => lane
+                            .overflow_notified
+                            .store(false, std::sync::atomic::Ordering::Relaxed),
+                        EventLanePush::VolatileDropped => {
+                            tracing::debug!(
+                                plugin = listener.plugin,
+                                seq = event.seq,
+                                kind = event.event.kind(),
+                                "dropping a volatile event for a slow listener"
+                            );
                         }
-                    });
+                        EventLanePush::DurableOverflow(event) => {
+                            if event.event.kind() != "notice"
+                                && !lane
+                                    .overflow_notified
+                                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                            {
+                                session.notify(
+                                    &listener.plugin,
+                                    rholet_protocol::NoticeLevel::Warning,
+                                    format!(
+                                        "the {} event listener is too slow and missed {} at sequence {}; resynchronize by replaying session.events from the beginning",
+                                        listener.offer.name,
+                                        event.event.kind(),
+                                        event.seq
+                                    ),
+                                );
+                            }
+                        }
+                        EventLanePush::Closed => {
+                            tracing::warn!(plugin = listener.plugin, "cannot queue a plugin event");
+                        }
+                    }
                 }
             }
         });

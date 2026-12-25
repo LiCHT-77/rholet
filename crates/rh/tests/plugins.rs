@@ -306,6 +306,200 @@ async fn external_plugins_replace_tools_providers_and_the_loop() {
 }
 
 #[tokio::test]
+async fn exhausting_the_loop_step_limit_is_incomplete_instead_of_successful() {
+    let home = Home::new(
+        r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"agent-loop":{"config":{"max_steps":1}}}}"#,
+    )
+    .await;
+    let mut client = home.session().await;
+    assert_eq!(
+        client.ask(r#"call write {"path": "x", "content": "1"}"#).await,
+        ""
+    );
+    assert_eq!(
+        client.state().last_outcome,
+        Some(TurnOutcome::Incomplete {
+            reason: "max_steps".into()
+        })
+    );
+    assert_eq!(home.read("x").as_deref(), Some("1"));
+    assert_eq!(home.model.count(), 1);
+}
+
+#[tokio::test]
+async fn model_before_max_tokens_reaches_the_provider() {
+    let home =
+        Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"patch":{"path":"patch.ts"}}}"#)
+            .await;
+    fs::write(
+        home.path("config/rholet/patch.ts"),
+        r#"export default (rholet) => {
+          rholet.hooks.on("model.before", () => ({ system: "patched system", max_tokens: 77 }));
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    assert_eq!(request["max_tokens"], 77);
+    assert_eq!(request["system"][0]["text"], "patched system");
+}
+
+#[tokio::test]
+async fn an_incomplete_compaction_does_not_advance_what_the_summary_covers() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("cut-summary").await, "echo: cut-summary");
+    let error = client
+        .error("session.prompt", json!({"text": "/compact keep everything"}))
+        .await;
+    assert!(
+        error.message.contains("cut off at the output token limit"),
+        "{}",
+        error.message
+    );
+    let snapshot = client.call("session.get", json!({})).await;
+    assert!(snapshot["state"]["plugin_state"]["context"]["compaction"].is_null());
+
+    assert_eq!(client.ask("after").await, "echo: after");
+    let last = home.model.request(home.model.count() - 1);
+    let messages = last["messages"].to_string();
+    assert!(messages.contains("cut-summary"));
+    assert!(!messages.contains("Summary of the conversation"));
+}
+
+#[tokio::test]
+async fn the_context_budget_follows_the_current_model() {
+    let home = Home::new(
+        r#"{
+          "model": "anthropic/large",
+          "plugins": {"context": {"config": {
+            "context_tokens": {"anthropic/small": 4000, "anthropic/large": 100000},
+            "output_reserve_tokens": 0,
+            "keep_tokens": 100
+          }}}
+        }"#,
+    )
+    .await;
+    let mut client = home.session().await;
+    client.ask(&"x".repeat(6000)).await;
+    assert!(
+        client.call("session.get", json!({})).await["state"]["plugin_state"]["context"]["compaction"]
+            .is_null()
+    );
+
+    client
+        .call("session.update", json!({"model": "anthropic/small"}))
+        .await;
+    client.ask("again").await;
+    assert!(
+        !client.call("session.get", json!({})).await["state"]["plugin_state"]["context"]["compaction"]
+            .is_null()
+    );
+}
+
+#[tokio::test]
+async fn an_impossible_context_budget_fails_instead_of_sending_an_unfittable_request() {
+    let home = Home::new(
+        r#"{
+          "model": "anthropic/tiny",
+          "plugins": {"context": {"config": {
+            "context_tokens": {"anthropic/tiny": 1},
+            "output_reserve_tokens": 0
+          }}}
+        }"#,
+    )
+    .await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hello").await, "");
+    let outcome = &client.state().last_outcome;
+    assert!(
+        matches!(outcome, Some(TurnOutcome::Failed { error }) if error.contains("fixed context overhead")),
+        "{outcome:?}"
+    );
+    assert_eq!(home.model.count(), 0);
+}
+
+#[tokio::test]
+async fn a_slow_event_plugin_cannot_make_another_miss_turn_completion() {
+    let home = Home::new(
+        r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"slow":{"path":"slow.ts"},"watcher":{"path":"watcher.ts"}}}"#,
+    )
+    .await;
+    fs::write(
+        home.path("config/rholet/slow.ts"),
+        r#"export default (rholet) => {
+          rholet.events.on("message.delta", async () => { await rholet.sleep(50); });
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        home.path("config/rholet/watcher.ts"),
+        r#"export default (rholet) => {
+          rholet.events.on("turn.finished", (event) => rholet.state.set("finished", event.seq));
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+    assert_eq!(client.ask("many").await, "x".repeat(512 * 120));
+    eventually("the watcher records completion", async || {
+        !client.call("session.get", json!({})).await["state"]["plugin_state"]["watcher"]["finished"].is_null()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn streaming_backpressure_does_not_starve_a_turn_completion_hook() {
+    let home = Home::new(r#"{"plugins":{"slow":{"path":"slow.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/slow.ts"),
+        r#"export default (rholet) => {
+          rholet.events.on("*", async (event) => {
+            if (event.type === "turn.finished") rholet.state.set("finished", event.seq);
+            else await rholet.sleep(50);
+          });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+    assert_eq!(client.ask("many").await, "x".repeat(512 * 120));
+    eventually(
+        "the completion hook runs despite the streaming backlog",
+        async || {
+            !client.call("session.get", json!({})).await["state"]["plugin_state"]["slow"]["finished"]
+                .is_null()
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_event_listener_is_told_how_to_resynchronize() {
+    let home = Home::new(r#"{"plugins":{"broken":{"path":"broken.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/broken.ts"),
+        r#"export default (rholet) => {
+          rholet.events.on("turn.finished", () => { throw new Error("boom") });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+    assert_eq!(client.ask("one").await, "echo: one");
+    eventually("the loss is visible with a resynchronization path", async || {
+        client.call("session.get", json!({})).await["state"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|notice| {
+                notice["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("turn.finished") && text.contains("session.events"))
+            })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() {
     let home = Home::new(r#"{"plugins":{"subagent":{"enabled":false},"broken":{"path":"broken.ts"}}}"#).await;
     fs::write(
@@ -546,16 +740,18 @@ async fn compaction_replaces_old_messages_for_the_model_but_not_for_the_user() {
 }
 
 #[tokio::test]
-async fn a_call_cut_off_by_the_token_limit_is_reported_to_the_model() {
+async fn a_call_cut_off_by_the_token_limit_is_incomplete_and_not_run() {
     let home = Home::new(AUTO).await;
     let mut client = home.session().await;
+    assert_eq!(client.ask("cut").await, "");
     assert_eq!(
-        client.ask("cut").await,
-        "done: invalid input: input must be of type object"
+        client.state().last_outcome,
+        Some(TurnOutcome::Incomplete {
+            reason: "max_tokens".into()
+        })
     );
-    assert_eq!(client.state().last_outcome, Some(TurnOutcome::Completed));
-    let call = home.model.request(1)["messages"][1]["content"][0].clone();
-    assert_eq!((&call["type"], &call["input"]), (&json!("tool_use"), &json!({})));
+    assert_eq!(home.model.count(), 1);
+    assert!(!exists(home.project().join("x")));
 }
 
 #[tokio::test]

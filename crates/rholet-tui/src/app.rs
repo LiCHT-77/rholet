@@ -44,6 +44,13 @@ pub struct App {
     suggestion_filter: Option<String>,
     pub scroll: usize,
     pub height: usize,
+    pub width: usize,
+    pub has_history: bool,
+    pub history_before: Option<rholet_protocol::MessageId>,
+    history_loading: bool,
+    pub(crate) wants_history: bool,
+    pub(crate) history_scroll_extra: usize,
+    history_generation: u64,
     pub expanded: bool,
     pub frame: usize,
     pub quit: bool,
@@ -65,6 +72,13 @@ impl App {
             suggestion_filter: None,
             scroll: 0,
             height: 0,
+            width: 0,
+            has_history: false,
+            history_before: None,
+            history_loading: false,
+            wants_history: false,
+            history_scroll_extra: 0,
+            history_generation: 0,
             expanded: false,
             frame: 0,
             quit: false,
@@ -99,11 +113,19 @@ impl App {
             created_at: now_ms(),
         });
         self.scroll = 0;
+        self.wants_history = false;
+        self.history_scroll_extra = 0;
     }
 
     pub fn on_message(&mut self, message: Message) {
         match message {
             Message::Snapshot(snapshot, rpc) => {
+                self.history_generation += 1;
+                self.has_history = snapshot.has_history;
+                self.history_before = snapshot.history_before.clone();
+                self.history_loading = false;
+                self.wants_history = false;
+                self.history_scroll_extra = 0;
                 self.live = Some(Live(*snapshot));
                 self.connection.list_commands(&rpc);
                 self.link = Link::Up(rpc);
@@ -111,6 +133,37 @@ impl App {
             Message::Event(event) => {
                 if let Some(live) = &mut self.live {
                     live.apply(&event);
+                }
+            }
+            Message::History { generation, page } => {
+                if generation == self.history_generation {
+                    self.history_loading = false;
+                    if let Some(live) = &mut self.live {
+                        let state = &mut live.0.state;
+                        let known: std::collections::HashSet<_> =
+                            state.messages.iter().map(|m| m.id.clone()).collect();
+                        let messages: Vec<_> = page
+                            .messages
+                            .into_iter()
+                            .filter(|message| !known.contains(&message.id))
+                            .collect();
+                        let added = messages.len();
+                        if added > 0 {
+                            let known_tools: std::collections::HashSet<_> =
+                                state.tools.iter().map(|run| run.call_id.clone()).collect();
+                            for run in page.tools {
+                                if !known_tools.contains(&run.call_id) {
+                                    state.tools.push(run);
+                                }
+                            }
+                            let mut older = messages;
+                            older.extend(std::mem::take(&mut state.messages));
+                            state.messages = older;
+                            self.scroll += std::mem::take(&mut self.history_scroll_extra);
+                        }
+                        self.has_history = page.has_more;
+                        self.history_before = page.next_before;
+                    }
                 }
             }
             Message::Disconnected(reason) => self.link = Link::Down(reason),
@@ -135,8 +188,8 @@ impl App {
                 self.sync_suggestion_selection();
             }
             Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.scroll += WHEEL,
-                MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(WHEEL),
+                MouseEventKind::ScrollUp => self.scroll_up(WHEEL),
+                MouseEventKind::ScrollDown => self.scroll_down(WHEEL),
                 _ => {}
             },
             _ => {}
@@ -148,6 +201,31 @@ impl App {
             Link::Up(rpc) => self.connection.call(rpc, method, params),
             _ => self.say(NoticeLevel::Error, "not connected to the session".into()),
         }
+    }
+
+    pub fn scroll_up(&mut self, amount: usize) {
+        self.scroll += amount;
+        self.wants_history = true;
+    }
+
+    pub fn scroll_down(&mut self, amount: usize) {
+        self.scroll = self.scroll.saturating_sub(amount);
+        self.history_scroll_extra = self.history_scroll_extra.saturating_sub(amount);
+        if self.scroll == 0 {
+            self.wants_history = false;
+            self.history_scroll_extra = 0;
+        }
+    }
+
+    pub fn request_history(&mut self) {
+        if !self.has_history || self.history_loading {
+            return;
+        }
+        let (Some(before), Link::Up(rpc)) = (self.history_before.clone(), &self.link) else {
+            return;
+        };
+        self.history_loading = true;
+        self.connection.load_history(rpc, before, self.history_generation);
     }
 
     fn respond(&mut self, decision: Decision) {
@@ -171,6 +249,8 @@ impl App {
         }
         let text = self.editor.take();
         self.scroll = 0;
+        self.wants_history = false;
+        self.history_scroll_extra = 0;
         match text.trim() {
             "/quit" => self.quit = true,
             "/stop" => match &self.link {
@@ -283,8 +363,8 @@ impl App {
             KeyCode::Down if suggesting => self.move_suggestion(1),
             KeyCode::Up => self.editor.up(),
             KeyCode::Down => self.editor.down(),
-            KeyCode::PageUp => self.scroll += self.height,
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.height),
+            KeyCode::PageUp => self.scroll_up(self.height),
+            KeyCode::PageDown => self.scroll_down(self.height),
             KeyCode::F(1) => self.overlay = Some(Overlay::Help { scroll: 0 }),
             _ => {}
         }
