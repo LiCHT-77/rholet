@@ -9,6 +9,7 @@ rust-version = "1.98"
 repository = "https://github.com/LiCHT-77/rholet"
 
 [workspace.dependencies]
+rholet-chatgpt = { path = "crates/rholet-chatgpt" }
 rholet-client = { path = "crates/rholet-client" }
 rholet-plugin = { path = "crates/rholet-plugin" }
 rholet-protocol = { path = "crates/rholet-protocol" }
@@ -18,6 +19,7 @@ rholet-tui = { path = "crates/rholet-tui" }
 
 anyhow = "1"
 async-trait = "0.1"
+aws-lc-rs = "1"
 base64 = "0.23"
 clap = { version = "4.6", features = ["derive", "env"] }
 clap_complete = "4.6"
@@ -25,6 +27,7 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 globset = "0.4"
 ignore = "0.4"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 oxc = { version = "0.164", features = ["codegen", "semantic", "transformer"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 regex = "1"
@@ -46,6 +49,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "3"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

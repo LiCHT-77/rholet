@@ -70,6 +70,9 @@ impl Paths {
     pub fn token_file(&self) -> PathBuf {
         self.state_dir.join("serve-token")
     }
+    pub fn chatgpt_file(&self) -> PathBuf {
+        self.state_dir.join("chatgpt.json")
+    }
     pub fn socket_file(&self, id: &SessionId) -> PathBuf {
         self.runtime_dir.join(format!("{id}.sock"))
     }
