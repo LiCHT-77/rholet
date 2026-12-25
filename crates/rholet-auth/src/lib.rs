@@ -13,20 +13,45 @@ use oauth::Issuer;
 use rholet_protocol::now_ms;
 use rholet_store::Paths;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
+use std::{collections::BTreeMap, error::Error, sync::LazyLock, time::Duration};
 use store::{Account, Session, Store};
 
 /// Renewal starts early because issuers can answer the end of a token like an invalid one.
 const RENEW_BEFORE_MS: u64 = 60 * 1000;
 const REVOKE_ATTEMPTS: u32 = 3;
 
-static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+static HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(concat!("rholet/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
-        .expect("the TLS backend initializes")
+        .map_err(|e| explain_client_failure(&e))
 });
+
+fn explain_client_failure(e: &reqwest::Error) -> String {
+    let mut detail = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        detail = format!("{detail}: {cause}");
+        source = cause.source();
+    }
+    let advice = if detail.contains("No CA certificates were loaded from the system") {
+        " HTTPS requires CA certificates. Install the ca-certificates package \
+         (on Debian/Ubuntu: apt-get update && apt-get install -y ca-certificates) \
+         or point SSL_CERT_FILE at a CA certificate bundle."
+    } else {
+        ""
+    };
+    format!("cannot initialize the HTTP client: {detail}.{advice}")
+}
+
+pub(crate) fn http() -> Result<&'static reqwest::Client, Failure> {
+    HTTP.as_ref().map_err(|message| Failure {
+        code: None,
+        message: message.clone(),
+        retryable: false,
+    })
+}
 
 /// How a provider signs a user in and keeps the sign-in fresh.
 #[derive(Clone, Debug, Serialize, Deserialize)]

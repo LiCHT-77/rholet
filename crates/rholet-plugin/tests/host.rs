@@ -18,7 +18,10 @@ struct Recorder {
 }
 
 impl HostOps for Recorder {
-    fn call(self: Arc<Self>, _: String, op: String, _: Value) -> BoxFuture<'static, OpResult> {
+    fn call(self: Arc<Self>, _: String, op: String, args: Value) -> BoxFuture<'static, OpResult> {
+        if op == "accounts.get" && args["name"] == "panic" {
+            panic!("a host operation failed unexpectedly");
+        }
         Box::pin(async move { Err(PluginError::new(format!("unknown operation: {op}"))) })
     }
     fn call_sync(&self, _: &str, op: &str, args: Value) -> OpResult {
@@ -149,6 +152,29 @@ async fn a_plugin_that_never_yields_is_interrupted_and_others_keep_working() {
     let error = f.call("bad", "spin", Value::Null).await.unwrap_err();
     assert!(error.message.contains("interrupted"), "{error}");
     assert_eq!(f.call("good", "ok", Value::Null).await.unwrap(), json!(1));
+}
+
+#[tokio::test]
+async fn a_panicking_host_operation_fails_the_call_instead_of_hanging() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        "export default (r) => {
+           r.rpc.expose('panic', () => r.accounts.get('panic'));
+           r.rpc.expose('ok', () => 1);
+         }",
+    );
+    f.load("p.ts").await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), f.call("p", "panic", Value::Null))
+        .await
+        .expect("the call answers instead of hanging");
+    let error = result.unwrap_err();
+    assert_eq!(error.name, "PanicError");
+    assert!(
+        error.message.contains("a host operation failed unexpectedly"),
+        "{error}"
+    );
+    assert_eq!(f.call("p", "ok", Value::Null).await.unwrap(), json!(1));
 }
 
 #[tokio::test]
