@@ -1,10 +1,10 @@
-use crate::session::Session;
+use crate::session::{EventLane, Session};
 use rholet_plugin::{
     Activate, Limits, PluginError, PluginHost, PluginSpec, catalog,
     host::OpResult,
     registry::{Entry, Kind},
 };
-use rholet_protocol::{ErrorObject, Event, EventEnvelope, NoticeLevel, PluginInfo, PluginState, RpcResult};
+use rholet_protocol::{ErrorObject, Event, NoticeLevel, PluginInfo, PluginState, RpcResult};
 use rholet_store::{Config, Index, config::find_project};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -184,14 +184,19 @@ impl Session {
             .retain(|key, _| !key.starts_with(&format!("{name}:")));
     }
 
-    fn event_lane(self: &Arc<Self>, listener: &Entry) -> mpsc::UnboundedSender<EventEnvelope> {
+    fn event_lane(self: &Arc<Self>, listener: &Entry) -> Arc<EventLane> {
+        const MAX_QUEUED_EVENTS: usize = 64;
         let key = format!("{}:{}:{}", listener.plugin, listener.offer.name, listener.id);
         let mut lanes = self.event_lanes.lock().unwrap();
-        if let Some(sender) = lanes.get(&key) {
-            return sender.clone();
+        if let Some(lane) = lanes.get(&key) {
+            return lane.clone();
         }
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        lanes.insert(key, sender.clone());
+        let (sender, mut receiver) = mpsc::channel(MAX_QUEUED_EVENTS);
+        let lane = Arc::new(EventLane {
+            sender,
+            overflow_notified: std::sync::atomic::AtomicBool::new(false),
+        });
+        lanes.insert(key, lane.clone());
         drop(lanes);
         let session = self.clone();
         let listener = listener.clone();
@@ -223,7 +228,7 @@ impl Session {
                 }
             }
         });
-        sender
+        lane
     }
 
     async fn unload(&self, name: &str) {
@@ -393,8 +398,40 @@ impl Session {
                 };
                 for listener in listeners {
                     let lane = session.event_lane(&listener);
-                    if lane.send((*event).clone()).is_err() {
-                        tracing::warn!(plugin = listener.plugin, "cannot queue a plugin event");
+                    match lane.sender.try_send((*event).clone()) {
+                        Ok(()) => lane
+                            .overflow_notified
+                            .store(false, std::sync::atomic::Ordering::Relaxed),
+                        Err(mpsc::error::TrySendError::Full(event)) => {
+                            if event.event.is_durable() && event.event.kind() != "notice" {
+                                if !lane
+                                    .overflow_notified
+                                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    session.notify(
+                                        &listener.plugin,
+                                        rholet_protocol::NoticeLevel::Warning,
+                                        format!(
+                                            "the {} event listener is too slow and missed {} at sequence {}; resynchronize with session.events using after={}",
+                                            listener.offer.name,
+                                            event.event.kind(),
+                                            event.seq,
+                                            event.seq.saturating_sub(1)
+                                        ),
+                                    );
+                                }
+                            } else {
+                                tracing::debug!(
+                                    plugin = listener.plugin,
+                                    seq = event.seq,
+                                    kind = event.event.kind(),
+                                    "dropping a volatile event for a slow listener"
+                                );
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            tracing::warn!(plugin = listener.plugin, "cannot queue a plugin event");
+                        }
                     }
                 }
             }

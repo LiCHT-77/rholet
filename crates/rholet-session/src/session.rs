@@ -14,7 +14,7 @@ use rholet_store::{Config, Paths};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -35,7 +35,7 @@ pub struct Session {
     pub outputs: Mutex<HashMap<CallId, String>>,
     pub flushes: mpsc::UnboundedSender<CallId>,
     pub connections: Mutex<HashMap<u32, Connection>>,
-    pub event_lanes: Mutex<HashMap<String, mpsc::UnboundedSender<EventEnvelope>>>,
+    pub event_lanes: Mutex<HashMap<String, Arc<EventLane>>>,
     pub context_cover: Mutex<Option<(u32, MessageId)>>,
     pub listening: Notify,
     pub shutdown: CancellationToken,
@@ -61,6 +61,12 @@ pub struct Connection {
     pub plugin: String,
     pub rpc: RpcClient,
     pub notifications: Arc<tokio::sync::Mutex<mpsc::Receiver<Notification>>>,
+}
+
+pub struct EventLane {
+    pub sender: mpsc::Sender<EventEnvelope>,
+    /// Set after the first durable event overflow reported to the user, reset when the lane catches up.
+    pub overflow_notified: AtomicBool,
 }
 
 impl Session {
