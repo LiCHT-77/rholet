@@ -152,7 +152,13 @@ export default definePlugin((rholet) => {
       const system = [system_prompt, environment, ...(await instructions())].join("\n\n");
       const fixedOverhead =
         estimateText(system) + estimateText(JSON.stringify(rholet.tools.list())) + output_reserve_tokens;
-      const budget = configuredMaxTokens ?? Math.max(1_000, modelContextTokens() - fixedOverhead);
+      const contextLimit = modelContextTokens();
+      if (configuredMaxTokens === undefined && fixedOverhead >= contextLimit) {
+        throw new Error(
+          `the fixed context overhead alone needs about ${Math.ceil(fixedOverhead)} tokens, but ${rholet.session.model} fits ${contextLimit}`,
+        );
+      }
+      const budget = configuredMaxTokens ?? Math.max(1, contextLimit - fixedOverhead);
       const current = visible(messages, covered);
       if (estimate(current) > budget) {
         try {
@@ -162,9 +168,15 @@ export default definePlugin((rholet) => {
           rholet.ui.notify(`could not compact the conversation: ${error.message}`, "warning");
         }
       }
+      const result = visible(messages, covered);
+      if (configuredMaxTokens === undefined && estimate(result) > budget) {
+        throw new Error(
+          `the conversation still needs about ${Math.ceil(estimate(result))} tokens after compaction, but only ${Math.floor(budget)} fit in ${rholet.session.model}`,
+        );
+      }
       return {
         system,
-        messages: visible(messages, covered),
+        messages: result,
         covers_until: rholet.state.get<Compaction>("compaction")?.covers_until,
       };
     },

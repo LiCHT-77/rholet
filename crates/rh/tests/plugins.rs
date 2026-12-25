@@ -374,7 +374,7 @@ async fn the_context_budget_follows_the_current_model() {
         r#"{
           "model": "anthropic/large",
           "plugins": {"context": {"config": {
-            "context_tokens": {"anthropic/small": 1000, "anthropic/large": 100000},
+            "context_tokens": {"anthropic/small": 4000, "anthropic/large": 100000},
             "output_reserve_tokens": 0,
             "keep_tokens": 100
           }}}
@@ -396,6 +396,28 @@ async fn the_context_budget_follows_the_current_model() {
         !client.call("session.get", json!({})).await["state"]["plugin_state"]["context"]["compaction"]
             .is_null()
     );
+}
+
+#[tokio::test]
+async fn an_impossible_context_budget_fails_instead_of_sending_an_unfittable_request() {
+    let home = Home::new(
+        r#"{
+          "model": "anthropic/tiny",
+          "plugins": {"context": {"config": {
+            "context_tokens": {"anthropic/tiny": 1},
+            "output_reserve_tokens": 0
+          }}}
+        }"#,
+    )
+    .await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hello").await, "");
+    let outcome = &client.state().last_outcome;
+    assert!(
+        matches!(outcome, Some(TurnOutcome::Failed { error }) if error.contains("fixed context overhead")),
+        "{outcome:?}"
+    );
+    assert_eq!(home.model.count(), 0);
 }
 
 #[tokio::test]

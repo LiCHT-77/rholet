@@ -87,8 +87,12 @@ fn decide(body: &Value, last: &Value, seen: usize) -> Reply {
         return Reply::Many;
     }
     let system = body["system"][0]["text"].as_str().unwrap_or_default();
-    if system.starts_with("Summarize the conversation below") && text.contains("cut-summary") {
-        return Reply::Cut;
+    if system.starts_with("Summarize the conversation below") {
+        return if text.contains("cut-summary") {
+            Reply::Cut
+        } else {
+            Reply::Text("summary".into())
+        };
     }
     if text == "flaky" && seen == 1 {
         return Reply::Overloaded;
