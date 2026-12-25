@@ -46,6 +46,9 @@ impl Paths {
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.json")
     }
+    pub(crate) fn legacy_config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
     pub fn plugins_dir(&self) -> PathBuf {
         self.data_dir.join("plugins")
     }
