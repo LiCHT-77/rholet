@@ -119,6 +119,7 @@
                 old.nativeBuildInputs
                 ++ testTools pkgs
                 ++ [
+                  pkgs.cacert
                   pkgs.clippy
                   pkgs.rustfmt
                 ];
