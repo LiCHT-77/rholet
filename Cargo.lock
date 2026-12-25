@@ -2289,6 +2289,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "futures-util",
+ "rholet-chatgpt",
  "rholet-client",
  "rholet-plugin",
  "rholet-protocol",
