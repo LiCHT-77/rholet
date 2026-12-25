@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient, SessionConnection, Update};
 use rholet_protocol::{
-    EventEnvelope, SessionId, SessionSummary, Snapshot,
+    EventEnvelope, HistoryPage, SessionId, SessionSummary, Snapshot,
     method::{CommandInfo, CreateParams, Empty, session as methods},
 };
 use serde_json::Value;
@@ -18,6 +18,7 @@ const RETRY: [Duration; 4] = [
 pub enum Message {
     Snapshot(Box<Snapshot>, RpcClient),
     Event(EventEnvelope),
+    History { generation: u64, page: Box<HistoryPage> },
     Disconnected(String),
     Stopped,
     Shutdown,
@@ -152,6 +153,28 @@ impl Connection {
                     .await
                     .map_or_else(|e| Message::Error(format!("{e:#}")), Message::Sessions),
             )
+        });
+    }
+
+    pub fn load_history(&self, rpc: &RpcClient, before: rholet_protocol::MessageId, generation: u64) {
+        let (rpc, messages) = (rpc.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            match rpc
+                .call::<HistoryPage>(
+                    methods::HISTORY,
+                    rholet_protocol::method::HistoryParams {
+                        before: Some(before),
+                        limit: None,
+                    },
+                )
+                .await
+            {
+                Ok(page) => messages.send(Message::History {
+                    generation,
+                    page: Box::new(page),
+                }),
+                Err(e) => messages.send(Message::Error(e.message)),
+            }
         });
     }
 

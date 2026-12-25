@@ -178,6 +178,19 @@ fn message_lines(
     lines
 }
 
+pub(crate) fn message_line_count(
+    state: &SessionState,
+    messages: &[ChatMessage],
+    width: usize,
+    expanded: bool,
+) -> usize {
+    let tools = tool_index(state);
+    messages
+        .iter()
+        .map(|message| message_lines(message, &tools, width, expanded).len())
+        .sum()
+}
+
 fn notice_lines(notice: &Notice, width: usize) -> Vec<Line<'static>> {
     let color = match notice.level {
         NoticeLevel::Info => Color::Blue,
@@ -282,7 +295,9 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'st
         }
     }
     total -= trailing;
-    app.scroll = app.scroll.min(total.saturating_sub(height));
+    let max_scroll = total.saturating_sub(height);
+    app.scroll = app.scroll.min(max_scroll);
+    let needs_history = app.wants_history && app.scroll >= max_scroll;
     let end = total - app.scroll;
     let start = end.saturating_sub(height);
 
@@ -300,6 +315,9 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'st
         if offset >= end {
             break;
         }
+    }
+    if needs_history {
+        app.request_history();
     }
     visible
 }
@@ -428,6 +446,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
 
     let height = body.height as usize;
     app.height = height;
+    app.width = width;
     let visible = transcript_window(app, width, height);
     frame.render_widget(Paragraph::new(visible), body);
 
@@ -725,6 +744,48 @@ mod tests {
         assert!(f.screen().starts_with("• n0\n"));
         f.key(KeyCode::PageDown, KeyModifiers::NONE);
         assert!(f.screen().starts_with("• n4\n"));
+    }
+
+    #[tokio::test]
+    async fn scrolling_to_the_top_loads_older_history() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": "current answer"}]),
+        ));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.history"));
+        assert_eq!(request["params"]["before"], json!("2"));
+        f.server
+            .tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "messages": [{"id": "1", "role": "user", "blocks": [{"type": "text", "text": "older question"}], "created_at": 0}],
+                        "tools": [],
+                        "has_more": false
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        assert!(matches!(message, Message::History { .. }));
+        f.app.on_message(message);
+        let screen = f.screen();
+        assert!(
+            screen.contains("older question") && screen.contains("current answer"),
+            "{screen}"
+        );
+        assert!(!f.app.has_history);
     }
 
     #[tokio::test]

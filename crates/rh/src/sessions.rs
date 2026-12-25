@@ -125,9 +125,6 @@ pub async fn send_and_report(
 pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<()> {
     let session = endpoint.connect().await?.attach(session).await?;
     let snapshot: Snapshot = session.rpc.call(methods::GET, Empty {}).await?;
-    if as_json {
-        return print(json!(snapshot));
-    }
     let mut state = snapshot.state;
     let mut has_history = snapshot.has_history;
     let mut before = snapshot.history_before;
@@ -146,6 +143,15 @@ pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<(
         }
         has_history = page.has_more;
         before = page.next_before;
+    }
+    if as_json {
+        return print(json!(Snapshot {
+            seq: snapshot.seq,
+            status: snapshot.status,
+            state,
+            has_history: false,
+            history_before: None,
+        }));
     }
     for message in &state.messages {
         print(match message.role {
