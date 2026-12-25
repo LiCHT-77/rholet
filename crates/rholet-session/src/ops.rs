@@ -1,11 +1,12 @@
-use crate::{
-    registry::{Kind, Offer},
-    session::{Connection, Session},
-};
+use crate::session::{Connection, Session};
 use futures_util::future::BoxFuture;
-use rholet_chatgpt::ChatGpt;
+use rholet_auth::ProviderAuth;
 use rholet_client::RpcClient;
-use rholet_plugin::{HostOps, PluginError, host::OpResult};
+use rholet_plugin::{
+    HostOps, PluginError,
+    host::OpResult,
+    registry::{Kind, Offer},
+};
 use rholet_protocol::{
     Approval, ApprovalId, Block, CallId, DeltaKind, ErrorObject, Event, MAX_LIVE_OUTPUT, NoticeLevel, TurnId,
     Usage, keep_tail,
@@ -101,10 +102,13 @@ impl HostOps for Session {
                 }
                 "accounts.get" => {
                     let name = text(&args, "name")?;
-                    if name != "chatgpt" {
-                        return Err(PluginError::new(format!("there is no account named {name}")));
-                    }
-                    let access = ChatGpt::new(&self.paths).access().await;
+                    let entry = self.provider(&name).await?;
+                    let auth: Option<ProviderAuth> = parse(entry.offer.spec["auth"].clone())?;
+                    let auth = auth.ok_or_else(|| {
+                        PluginError::new(format!("the provider {name} has no account sign-in"))
+                    })?;
+                    let connection = auth.connect(&self.paths, &name).map_err(PluginError::new)?;
+                    let access = connection.access().await;
                     Ok(json!(access.map_err(|e| PluginError {
                         retryable: e.is_retryable(),
                         ..PluginError::new(e)

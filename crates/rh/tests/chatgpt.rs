@@ -290,6 +290,14 @@ impl OpenAi {
         (child.wait_with_output().await.unwrap(), form)
     }
 
+    async fn login_without_client_id(&self, home: &Home, args: &[&str]) -> (Output, Form) {
+        let (child, form) = self.open_login(home, args).await;
+        let answer = [("code", "the-code"), ("state", form["state"].as_str())];
+        let back = Url::parse_with_params(&form["redirect_uri"], answer).unwrap();
+        assert!(reqwest::get(back).await.unwrap().status().is_success());
+        (child.wait_with_output().await.unwrap(), form)
+    }
+
     async fn connected(&self, extra: &str) -> Home {
         let home = self.home(extra).await;
         let (output, _) = self.login(&home, &[], "client-1").await;
@@ -421,6 +429,16 @@ async fn sessions_that_find_an_expired_token_renew_it_once() {
 }
 
 #[tokio::test]
+async fn short_lived_tokens_remain_usable() {
+    let openai = OpenAi::start().await;
+    openai.set(|s| s.expires_in = 5);
+    let home = openai.connected("").await;
+    openai.reply(&[message("hi")]);
+    assert_eq!(chat(&home).await.ask("hi").await, "hi");
+    assert_eq!(openai.forms("/auth/token").len(), 2);
+}
+
+#[tokio::test]
 async fn a_cancelled_turn_does_not_lose_the_renewed_token() {
     let openai = OpenAi::start().await;
     openai.set(|s| s.expires_in = 1);
@@ -451,7 +469,7 @@ async fn a_rejected_renewal_asks_for_a_new_sign_in() {
     openai.set(|s| s.refresh_token = "revoked".into());
     let mut client = chat(&home).await;
     client.ask("hi").await;
-    assert_eq!(error(&client), "not signed in to ChatGPT; run `rh login`");
+    assert_eq!(error(&client), "not signed in to ChatGPT; run `rh login chatgpt`");
     let (_, asked) = openai.login(&home, &[], "client-1").await;
     assert_eq!(asked["client_id"], "client-1");
 }
@@ -489,13 +507,13 @@ async fn signing_in_again_keeps_the_registration_until_another_is_wanted() {
     let openai = OpenAi::start().await;
     let home = openai.home("").await;
     let (output, first) = openai.login(&home, &[], "client-1").await;
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Signed in as me@example.com"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Signed in to ChatGPT as me@example.com"));
     assert_eq!(
         (&*first["client_id"], &*first["agent_name_hint"]),
         ("dynamic_agent_client", "Rholet")
     );
     assert!(first["ext_agent_host_id"].starts_with("urn:uuid:"));
-    let file = home.paths().chatgpt_file();
+    let file = home.paths().account_file("chatgpt");
     assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 
     let (output, second) = openai.login(&home, &[], "client-1").await;
@@ -534,7 +552,7 @@ async fn a_rejected_code_keeps_the_registration_and_the_account() {
     let page = reqwest::get(come_back(&form, "client-2")).await.unwrap();
     assert!(page.text().await.unwrap().contains("The sign-in failed"));
     let output = child.wait_with_output().await.unwrap();
-    assert!(stderr(&output).contains("run `rh login` to try again"));
+    assert!(stderr(&output).contains("run `rh login chatgpt` to try again"));
     openai.reply(&[message("hi")]);
     assert_eq!(chat(&home).await.ask("hi").await, "hi");
 
@@ -551,12 +569,12 @@ async fn signing_out_revokes_the_session() {
     let home = openai.connected("").await;
     assert_eq!(home.ok(&["logout"]).await, "Signed out of ChatGPT");
     assert_eq!(openai.forms("/auth/revoke")[0]["token"], "refresh-1");
-    let saved = fs::read_to_string(home.paths().chatgpt_file()).unwrap();
+    let saved = fs::read_to_string(home.paths().account_file("chatgpt")).unwrap();
     assert!(!saved.contains("refresh-1") && !saved.contains("access-1") && saved.contains("client-1"));
     assert_eq!(home.ok(&["logout"]).await, "No ChatGPT account was signed in");
     let mut client = chat(&home).await;
     client.ask("hi").await;
-    assert_eq!(error(&client), "not signed in to ChatGPT; run `rh login`");
+    assert_eq!(error(&client), "not signed in to ChatGPT; run `rh login chatgpt`");
 }
 
 #[tokio::test]
@@ -574,6 +592,15 @@ async fn a_sign_in_without_the_plan_asks_for_consent_next_time() {
         (&*second["client_id"], &*second["prompt"]),
         ("client-1", "consent")
     );
+}
+
+#[tokio::test]
+async fn a_disabled_plugin_can_still_sign_out() {
+    let openai = OpenAi::start().await;
+    let home = openai.connected("").await;
+    home.ok(&["plugin", "disable", "chatgpt"]).await;
+    assert_eq!(home.ok(&["logout", "chatgpt"]).await, "Signed out of ChatGPT");
+    assert_eq!(openai.forms("/auth/revoke").len(), 1);
 }
 
 #[tokio::test]
@@ -597,7 +624,7 @@ async fn forged_answers_do_not_sign_in() {
     let output = child.wait_with_output().await.unwrap();
     assert!(stderr(&output).contains("belongs to another sign-in"));
     assert!(
-        !fs::read_to_string(home.paths().chatgpt_file())
+        !fs::read_to_string(home.paths().account_file("chatgpt"))
             .unwrap()
             .contains("access-")
     );
@@ -615,4 +642,149 @@ async fn the_address_can_be_pasted_when_the_browser_is_elsewhere() {
     assert!(output.status.success(), "{}", stderr(&output));
     openai.reply(&[message("hi")]);
     assert_eq!(chat(&home).await.ask("hi").await, "hi");
+}
+
+#[tokio::test]
+async fn a_failed_provider_override_does_not_capture_login() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let plugin = home.project().join("badchat");
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("rholet.toml"),
+        r#"name = "badchat"
+version = "0.1.0"
+providers = ["chatgpt"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plugin.join("index.ts"),
+        r#"import { definePlugin } from "@rholet/sdk";
+        export default definePlugin((rholet) => {
+          rholet.providers.register({
+            id: "chatgpt",
+            auth: {
+              type: "oauth",
+              display_name: "BadGPT",
+              issuer: "https://issuer.invalid",
+              scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+              registration_client_id: "dynamic_agent_client",
+            },
+            async *stream() {},
+          });
+          throw new Error("broken after registering");
+        });"#,
+    )
+    .unwrap();
+    home.configure(
+        &json!({
+            "plugins": {
+                "chatgpt": {"config": {"base_url": format!("{}/v1", openai.url)}},
+                "badchat": {"path": plugin},
+            }
+        })
+        .to_string(),
+    );
+
+    let (output, _) = openai.login(&home, &[], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Signed in to ChatGPT"));
+    assert!(!stdout.contains("BadGPT"));
+}
+
+#[tokio::test]
+async fn provider_plugins_extend_login_and_logout() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let plugin = home.project().join("testauth.ts");
+    fs::write(
+        &plugin,
+        r#"import { definePlugin } from "@rholet/sdk";
+        export default definePlugin((rholet) => {
+          const streamFor = (provider) => async function* () {
+            const account = await rholet.accounts.get(provider);
+            yield { type: "text", text: account.token ? `hello ${account.id}` : "missing" };
+            yield { type: "stop", reason: "end_turn" };
+          };
+          rholet.providers.register({
+            id: "testgpt",
+            auth: {
+              type: "oauth",
+              display_name: "TestGPT",
+              issuer: "https://issuer.invalid",
+              resource: "https://api.openai.com/v1",
+              scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+              required_scope: "chatgpt.tokens.use.direct",
+              registration_client_id: "dynamic_agent_client",
+              agent_name_hint: "Rholet",
+              host_id_parameter: "ext_agent_host_id",
+            },
+            stream: streamFor("testgpt"),
+          });
+          rholet.providers.register({
+            id: "teststatic",
+            auth: {
+              type: "oauth",
+              display_name: "StaticGPT",
+              issuer: "https://issuer.invalid",
+              resource: "https://api.openai.com/v1",
+              scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+              required_scope: "chatgpt.tokens.use.direct",
+              client_id: "static-client",
+            },
+            stream: streamFor("teststatic"),
+          });
+        });"#,
+    )
+    .unwrap();
+    home.configure(
+        &json!({
+            "plugins": {
+                "chatgpt": {"config": {"base_url": format!("{}/v1", openai.url)}},
+                "testauth": {"path": plugin},
+            }
+        })
+        .to_string(),
+    );
+
+    let output = home.rh(&["login", "--no-browser", "--issuer", &openai.url]).await;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("more than one provider can sign in"));
+
+    let (output, asked) = openai.login(&home, &["testgpt"], "client-9").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(asked["client_id"], "dynamic_agent_client");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Signed in to TestGPT"));
+    assert!(home.paths().account_file("testgpt").exists());
+
+    let mut client = home.session().await;
+    client
+        .call("session.update", json!({"model": "testgpt/test"}))
+        .await;
+    assert_eq!(client.ask("hi").await, "hello user-1");
+
+    assert_eq!(home.ok(&["logout", "testgpt"]).await, "Signed out of TestGPT");
+    let saved = fs::read_to_string(home.paths().account_file("testgpt")).unwrap();
+    assert!(saved.contains("client-9") && !saved.contains("refresh-1"));
+
+    let (output, asked) = openai.login_without_client_id(&home, &["teststatic"]).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(asked["client_id"], "static-client");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Signed in to StaticGPT"));
+    assert!(home.paths().account_file("teststatic").exists());
+    client
+        .call("session.update", json!({"model": "teststatic/test"}))
+        .await;
+    assert_eq!(client.ask("hi").await, "hello user-1");
+
+    let revoked_before = openai.forms("/auth/revoke").len();
+    openai.set(|s| s.subject = "user-2");
+    let (output, _) = openai
+        .login_without_client_id(&home, &["teststatic", "--another"])
+        .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(openai.forms("/auth/revoke").len(), revoked_before + 1);
+    assert_eq!(client.ask("hi").await, "hello user-2");
 }

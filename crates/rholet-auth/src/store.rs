@@ -22,7 +22,7 @@ pub struct Registration {
     pub client_id: String,
 }
 
-/// A registration of Rholet with one ChatGPT account and workspace. It outlives its sign-ins.
+/// A registration of Rholet with one provider account and workspace. It outlives its sign-ins.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
     pub issuer: String,
@@ -37,7 +37,8 @@ pub struct Account {
 pub enum Session {
     SignedIn(Tokens),
     SignedOut,
-    PlanDeclined,
+    #[serde(rename = "plan_declined", alias = "scope_declined")]
+    ScopeDeclined,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -60,10 +61,10 @@ pub struct LockedStore {
 }
 
 impl Store {
-    pub fn new(paths: &Paths) -> Self {
+    pub fn new(paths: &Paths, provider: &str) -> Self {
         Self {
             dir: paths.state_dir.clone(),
-            file: paths.chatgpt_file(),
+            file: paths.account_file(provider),
         }
     }
 

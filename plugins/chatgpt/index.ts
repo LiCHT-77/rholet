@@ -1,6 +1,7 @@
 import {
   type Block,
   type ModelMessage,
+  type ProviderAuth,
   type ProviderRequest,
   type Response,
   type StreamEvent,
@@ -19,6 +20,7 @@ interface Item {
 interface Origin {
   model: string;
   account: string;
+  legacy_account?: string;
 }
 
 interface Reasoning extends Origin {
@@ -52,7 +54,9 @@ const toOutput = (blocks: Block[], origin: Origin) => {
       case "thinking": {
         const data: Reasoning | undefined = block.provider_data;
         const readable =
-          data?.provider === PROVIDER && data.model === origin.model && data.account === origin.account;
+          data?.provider === PROVIDER &&
+          data.model === origin.model &&
+          (data.account === origin.account || data.account === origin.legacy_account);
         return readable ? [data.item] : [];
       }
       case "tool_call": {
@@ -106,7 +110,7 @@ const ERRORS: Record<string, { retryable: boolean; hint?: string }> = {
 
 const failure = (error: { code?: string; message?: string } | undefined, status?: number) => {
   const known = ERRORS[error?.code ?? ""];
-  const hint = known?.hint ?? (status === 401 ? "run `rh login` to sign in again" : undefined);
+  const hint = known?.hint ?? (status === 401 ? "run `rh login chatgpt` to sign in again" : undefined);
   const text = [error?.message ?? error?.code ?? "no explanation was given", hint].filter(Boolean).join("; ");
   const transient = status !== undefined && (status === 408 || status === 429 || status >= 500);
   return Object.assign(new Error(`ChatGPT error${status ? ` ${status}` : ""}: ${text}`), {
@@ -148,7 +152,12 @@ async function* readStream(response: Response, origin: Origin): AsyncGenerator<S
         previous = item.type;
         if (item.type === "reasoning" && item.encrypted_content) {
           const { type, id, summary, encrypted_content } = item;
-          const reasoning: Reasoning = { provider: PROVIDER, ...origin, item: { type, id, summary, encrypted_content } };
+          const reasoning: Reasoning = {
+            provider: PROVIDER,
+            model: origin.model,
+            account: origin.account,
+            item: { type, id, summary, encrypted_content },
+          };
           yield { type: "thinking_data", provider_data: reasoning };
         } else if (item.type === "function_call") {
           called = true;
@@ -183,21 +192,39 @@ async function* readStream(response: Response, origin: Origin): AsyncGenerator<S
 }
 
 export default definePlugin((rholet) => {
-  const { base_url = "https://api.openai.com/v1", headers: extraHeaders = {}, extra_body = {} } = rholet.config;
+  const {
+    base_url = "https://api.openai.com/v1",
+    headers: extraHeaders = {},
+    extra_body = {},
+  } = rholet.config;
+  const auth: ProviderAuth = {
+    type: "oauth",
+    display_name: "ChatGPT",
+    issuer: "https://auth.openai.com",
+    resource: "https://api.openai.com/v1",
+    scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+    required_scope: "chatgpt.tokens.use.direct",
+    registration_client_id: "dynamic_agent_client",
+    agent_name_hint: "Rholet",
+    host_id_parameter: "ext_agent_host_id",
+    usage_url: "https://chatgpt.com/settings/usage",
+  };
 
   const connect = async (signal: AbortSignal) => {
-    const { id, token } = await rholet.accounts.get("chatgpt", { signal });
+    const { id, client_id, token } = await rholet.accounts.get("chatgpt", { signal });
     return {
       account: id,
+      legacy_account: client_id,
       headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...extraHeaders },
     };
   };
 
   rholet.providers.register({
     id: PROVIDER,
+    auth,
     async *stream({ model, system, messages, tools }: ProviderRequest, { signal }) {
-      const { account, headers } = await connect(signal);
-      const origin = { model, account };
+      const { account, legacy_account, headers } = await connect(signal);
+      const origin = { model, account, legacy_account };
       const response = await rholet.http.fetch(`${base_url}/responses`, {
         method: "POST",
         headers,

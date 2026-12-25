@@ -1,6 +1,7 @@
-use crate::{hub::Hub, registry::Registry};
+use crate::hub::Hub;
 use anyhow::Result;
 use rholet_client::{LocalBroker, Notification, RpcClient};
+use rholet_plugin::registry::Registry;
 use rholet_plugin::{PluginHost, PluginSpec};
 use rholet_protocol::{
     Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, MessageId, Notice, NoticeId,
@@ -172,7 +173,7 @@ impl Session {
             .registry
             .lock()
             .unwrap()
-            .unique(crate::registry::Kind::Command)
+            .unique(rholet_plugin::registry::Kind::Command)
         {
             let info = CommandInfo {
                 name: entry.offer.name.clone(),

@@ -2292,7 +2292,7 @@ dependencies = [
  "clap_complete",
  "futures-util",
  "reqwest",
- "rholet-chatgpt",
+ "rholet-auth",
  "rholet-client",
  "rholet-plugin",
  "rholet-protocol",
@@ -2308,6 +2308,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rholet-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "base64",
+ "futures-util",
+ "jsonwebtoken",
+ "reqwest",
+ "rholet-plugin",
+ "rholet-protocol",
+ "rholet-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "rholet-bench"
 version = "0.1.0"
 dependencies = [
@@ -2319,25 +2340,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "rholet-chatgpt"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aws-lc-rs",
- "base64",
- "jsonwebtoken",
- "reqwest",
- "rholet-protocol",
- "rholet-store",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -2402,7 +2404,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-util",
- "rholet-chatgpt",
+ "rholet-auth",
  "rholet-client",
  "rholet-plugin",
  "rholet-protocol",

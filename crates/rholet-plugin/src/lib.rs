@@ -3,6 +3,7 @@ pub mod host;
 pub mod install;
 mod modules;
 mod ops;
+pub mod registry;
 pub mod transpile;
 
 pub use catalog::{Activate, Manifest, PluginSpec};

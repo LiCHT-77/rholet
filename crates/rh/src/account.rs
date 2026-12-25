@@ -1,15 +1,26 @@
 use crate::print;
 use anyhow::Result;
-use rholet_chatgpt::ChatGpt;
+use rholet_auth::discover_provider;
 use rholet_store::Paths;
 use std::process::{Command, Stdio};
 use tokio::io::BufReader;
 
-const USAGE: &str = "https://chatgpt.com/settings/usage";
-
-pub async fn login(paths: &Paths, issuer: &str, another: bool, browser: bool) -> Result<()> {
-    let login = ChatGpt::new(paths).login(issuer, another).await?;
-    print("Continue with ChatGPT in your browser:")?;
+pub async fn login(
+    paths: &Paths,
+    provider: Option<&str>,
+    issuer: Option<&str>,
+    another: bool,
+    browser: bool,
+) -> Result<()> {
+    let sign_in = discover_provider(paths, provider, false).await?;
+    for message in &sign_in.messages {
+        eprintln!("rh: {message}");
+    }
+    let provider = sign_in.name;
+    let connection = sign_in.auth.connect(paths, &provider)?;
+    let spec = connection.spec().clone();
+    let login = connection.login(issuer, another).await?;
+    print(format!("Continue with {} in your browser:", spec.display_name))?;
     print(format!("\n{}\n", login.url()))?;
     print("If the browser runs on another machine, paste the address it ends up at here.")?;
     if browser {
@@ -27,17 +38,29 @@ pub async fn login(paths: &Paths, issuer: &str, another: bool, browser: bool) ->
     }
     let email = login.finish(BufReader::new(tokio::io::stdin())).await?;
     let who = email.map_or(String::new(), |email| format!(" as {email}"));
+    let usage = spec
+        .usage_url
+        .map(|url| format!(" Manage usage: {url}"))
+        .unwrap_or_default();
     print(format!(
-        "\nSigned in{who}. You're using your ChatGPT plan with the models named chatgpt/...\n\
-         /models lists them. Manage usage: {USAGE}"
+        "\nSigned in to {}{who}. The models of this account are named {provider}/...; \
+         /models lists them.{usage}",
+        spec.display_name
     ))
 }
 
-pub async fn logout(paths: &Paths) -> Result<()> {
-    let signed_in = ChatGpt::new(paths).logout().await?;
+pub async fn logout(paths: &Paths, provider: Option<&str>) -> Result<()> {
+    let sign_in = discover_provider(paths, provider, true).await?;
+    for message in &sign_in.messages {
+        eprintln!("rh: {message}");
+    }
+    let provider = sign_in.name;
+    let connection = sign_in.auth.connect(paths, &provider)?;
+    let display_name = connection.spec().display_name.clone();
+    let signed_in = connection.logout().await?;
     print(if signed_in {
-        "Signed out of ChatGPT"
+        format!("Signed out of {display_name}")
     } else {
-        "No ChatGPT account was signed in"
+        format!("No {display_name} account was signed in")
     })
 }

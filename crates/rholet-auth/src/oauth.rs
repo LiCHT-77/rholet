@@ -10,11 +10,6 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::error::Error;
 
-pub const ISSUER: &str = "https://auth.openai.com";
-pub const RESOURCE: &str = "https://api.openai.com/v1";
-const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
-pub const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
-
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct Failure {
@@ -86,7 +81,8 @@ pub struct Issuer {
     pub issuer: String,
     pub authorization_endpoint: String,
     token_endpoint: String,
-    revocation_endpoint: String,
+    #[serde(default)]
+    revocation_endpoint: Option<String>,
     jwks_uri: String,
 }
 
@@ -100,17 +96,18 @@ pub struct Grant {
 }
 
 impl Grant {
-    pub fn into_session(self, previous_refresh_token: Option<&str>) -> Session {
-        let plan = self
-            .scope
-            .is_none_or(|scope| scope.split_whitespace().any(|s| s == PLAN_SCOPE));
+    pub fn into_session(self, required_scope: Option<&str>, previous_refresh_token: Option<&str>) -> Session {
+        let covered = required_scope.is_none_or(|required| {
+            self.scope
+                .is_none_or(|scope| scope.split_whitespace().any(|s| s == required))
+        });
         match self.refresh_token.or(previous_refresh_token.map(str::to_owned)) {
-            Some(refresh_token) if plan => Session::SignedIn(Tokens {
+            Some(refresh_token) if covered => Session::SignedIn(Tokens {
                 access_token: self.access_token,
                 refresh_token,
                 expires_at: now_ms() + self.expires_in * 1000,
             }),
-            _ => Session::PlanDeclined,
+            _ => Session::ScopeDeclined,
         }
     }
 }
@@ -141,12 +138,15 @@ impl Issuer {
     }
 
     pub async fn revoke(&self, client_id: &str, refresh_token: &str) -> Result<(), Failure> {
+        let Some(endpoint) = &self.revocation_endpoint else {
+            return Ok(());
+        };
         let form = [
             ("token", refresh_token),
             ("token_type_hint", "refresh_token"),
             ("client_id", client_id),
         ];
-        send(HTTP.post(&self.revocation_endpoint).form(&form)).await?;
+        send(HTTP.post(endpoint).form(&form)).await?;
         Ok(())
     }
 

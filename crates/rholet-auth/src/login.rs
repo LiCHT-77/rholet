@@ -1,6 +1,6 @@
 use crate::{
-    ChatGpt,
-    oauth::{Issuer, RESOURCE, SCOPE},
+    OAuthProvider,
+    oauth::Issuer,
     store::{Account, Registration, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,7 +15,6 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const NEW_CLIENT: &str = "dynamic_agent_client";
 const PORT: u16 = 1455;
 const CALLBACK: &str = "/auth/callback";
 const MAX_REQUEST: usize = 64 * 1024;
@@ -38,7 +37,7 @@ impl Client {
 
 /// A sign-in that waits for the user to finish it in a browser.
 pub struct Login {
-    chatgpt: ChatGpt,
+    provider: OAuthProvider,
     issuer: Issuer,
     client: Client,
     listener: TcpListener,
@@ -81,7 +80,7 @@ async fn respond(mut stream: TcpStream, status: &str, text: &str) {
 
 impl Login {
     pub(crate) async fn start(
-        chatgpt: ChatGpt,
+        provider: OAuthProvider,
         issuer: Issuer,
         host_id: String,
         client: Client,
@@ -96,31 +95,71 @@ impl Login {
         let (state, nonce, verifier) = (secret(), secret(), secret());
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes());
         let challenge = BASE64_URL_SAFE_NO_PAD.encode(digest);
-        let mut params = vec![
-            ("response_type", "code"),
-            ("redirect_uri", &redirect_uri),
-            ("resource", RESOURCE),
-            ("scope", SCOPE),
-            ("state", &state),
-            ("nonce", &nonce),
-            ("code_challenge", &challenge),
-            ("code_challenge_method", "S256"),
-            ("ext_agent_host_id", &host_id),
+        let spec = &provider.spec;
+        const RESERVED: &[&str] = &[
+            "response_type",
+            "redirect_uri",
+            "resource",
+            "scope",
+            "state",
+            "nonce",
+            "code_challenge",
+            "code_challenge_method",
+            "client_id",
         ];
-        params.push(("client_id", client.id().unwrap_or(NEW_CLIENT)));
+        for key in spec.authorization_params.keys() {
+            ensure!(
+                !RESERVED.contains(&key.as_str()) && Some(key) != spec.host_id_parameter.as_ref(),
+                "authorization_params.{key} is reserved"
+            );
+        }
+        let mut params = vec![
+            ("response_type".into(), "code".into()),
+            ("redirect_uri".into(), redirect_uri.clone()),
+            ("scope".into(), spec.scope.clone()),
+            ("state".into(), state.clone()),
+            ("nonce".into(), nonce.clone()),
+            ("code_challenge".into(), challenge),
+            ("code_challenge_method".into(), "S256".into()),
+        ];
+        if let Some(resource) = &spec.resource {
+            params.push(("resource".into(), resource.clone()));
+        }
+        if let Some(parameter) = &spec.host_id_parameter {
+            params.push((parameter.clone(), host_id));
+        }
+        params.extend(spec.authorization_params.clone());
+        let registered = spec
+            .client_id
+            .as_deref()
+            .or(spec.registration_client_id.as_deref())
+            .expect("the client was validated");
+        params.push(("client_id".into(), client.id().unwrap_or(registered).to_owned()));
         match &client {
-            Client::New => params.push(("agent_name_hint", "Rholet")),
+            Client::New => {
+                if let Some(hint) = &spec.agent_name_hint
+                    && !spec.authorization_params.contains_key("agent_name_hint")
+                {
+                    params.push(("agent_name_hint".into(), hint.clone()));
+                }
+            }
             Client::Pending(_) => {}
             Client::Known(account) => {
-                params.extend(account.email.as_deref().map(|email| ("login_hint", email)));
-                if matches!(account.session, Session::PlanDeclined) {
-                    params.push(("prompt", "consent"));
+                if let Some(email) = &account.email
+                    && !spec.authorization_params.contains_key("login_hint")
+                {
+                    params.push(("login_hint".into(), email.clone()));
+                }
+                if matches!(account.session, Session::ScopeDeclined)
+                    && !spec.authorization_params.contains_key("prompt")
+                {
+                    params.push(("prompt".into(), "consent".into()));
                 }
             }
         }
         let url = Url::parse_with_params(&issuer.authorization_endpoint, params)?;
         Ok(Self {
-            chatgpt,
+            provider,
             issuer,
             client,
             listener,
@@ -155,26 +194,28 @@ impl Login {
     }
 
     async fn complete(self, Callback { code, client_id }: Callback) -> Result<Option<String>> {
-        let form = [
+        let mut form = vec![
             ("grant_type", "authorization_code"),
-            ("client_id", &client_id),
-            ("code", &code),
-            ("code_verifier", &self.verifier),
-            ("redirect_uri", &self.redirect_uri),
-            ("resource", RESOURCE),
+            ("client_id", client_id.as_str()),
+            ("code", code.as_str()),
+            ("code_verifier", self.verifier.as_str()),
+            ("redirect_uri", self.redirect_uri.as_str()),
         ];
-        if !matches!(self.client, Client::Known(_)) {
-            let mut store = self.chatgpt.store.lock().await?;
+        if let Some(resource) = &self.provider.spec.resource {
+            form.push(("resource", resource));
+        }
+        if self.provider.spec.registration_client_id.is_some() && !matches!(self.client, Client::Known(_)) {
+            let mut store = self.provider.store.lock().await?;
             store.host.pending = Some(Registration {
                 issuer: self.issuer.issuer.clone(),
                 client_id: client_id.clone(),
             });
             store.save()?;
         }
-        let grant = self.issuer.grant(&form).await.context(
-            "OpenAI did not complete the sign-in; run `rh login` to try again. \
-             It also refuses accounts whose plan does not cover the use in other apps",
-        )?;
+        let grant = self.issuer.grant(&form).await.context(format!(
+            "{} did not complete the sign-in; run `rh login {}` to try again",
+            self.provider.spec.display_name, self.provider.provider
+        ))?;
         let id_token = grant.id_token.as_deref().context("the ID token is missing")?;
         let identity = self
             .issuer
@@ -184,7 +225,8 @@ impl Login {
         if let Client::Known(known) = &self.client {
             ensure!(
                 known.subject == identity.subject,
-                "that is not the account connected before; use `rh login --another` to replace it"
+                "that is not the account connected before; use `rh login {} --another` to replace it",
+                self.provider.provider
             );
         }
         let account = Account {
@@ -192,25 +234,28 @@ impl Login {
             client_id,
             subject: identity.subject,
             email: identity.email.clone(),
-            session: grant.into_session(None),
+            session: grant.into_session(self.provider.spec.required_scope.as_deref(), None),
         };
-        let declined = matches!(account.session, Session::PlanDeclined);
+        let declined = matches!(account.session, Session::ScopeDeclined);
         let replaced = {
-            let mut store = self.chatgpt.store.lock().await?;
+            let mut store = self.provider.store.lock().await?;
             let client_id = account.client_id.clone();
+            let subject = account.subject.clone();
             let replaced = store.host.account.replace(account);
             store.host.pending = None;
             store.save()?;
-            replaced.filter(|old| old.client_id != client_id)
+            replaced.filter(|old| old.client_id != client_id || old.subject != subject)
         };
         if let Some(old) = replaced
             && let Session::SignedIn(tokens) = &old.session
         {
-            let _ = self.chatgpt.revoke(&old, &tokens.refresh_token).await;
+            let _ = self.provider.revoke(&old, &tokens.refresh_token).await;
         }
         ensure!(
             !declined,
-            "the use of your ChatGPT plan was not allowed; run `rh login` again to allow it"
+            "the access {} needs was not allowed; run `rh login {}` again to allow it",
+            self.provider.spec.display_name,
+            self.provider.provider
         );
         Ok(identity.email)
     }
@@ -263,7 +308,7 @@ impl Login {
         if url.path() != CALLBACK || params.get("state") != Some(&self.state) {
             return None;
         }
-        let known = self.client.id();
+        let known = self.client.id().or(self.provider.spec.client_id.as_deref());
         let mut read = || {
             if params.get("iss").is_some_and(|iss| *iss != self.issuer.issuer) {
                 bail!("the answer came from another sign-in service");
@@ -278,7 +323,7 @@ impl Login {
                 }
                 (_, Some(known)) => known.to_owned(),
                 (given, None) => given
-                    .filter(|id| id != NEW_CLIENT)
+                    .filter(|id| Some(id) != self.provider.spec.registration_client_id.as_ref())
                     .context("the registration was not completed")?,
             };
             let code = params

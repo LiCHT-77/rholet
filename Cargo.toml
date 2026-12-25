@@ -9,7 +9,7 @@ rust-version = "1.98"
 repository = "https://github.com/LiCHT-77/rholet"
 
 [workspace.dependencies]
-rholet-chatgpt = { path = "crates/rholet-chatgpt" }
+rholet-auth = { path = "crates/rholet-auth" }
 rholet-client = { path = "crates/rholet-client" }
 rholet-plugin = { path = "crates/rholet-plugin" }
 rholet-protocol = { path = "crates/rholet-protocol" }
