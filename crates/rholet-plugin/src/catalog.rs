@@ -63,6 +63,7 @@ macro_rules! builtins {
 const BUILTINS: &[(&str, &str)] = builtins![
     "agent-loop",
     "anthropic",
+    "chatgpt",
     "commands",
     "context",
     "hooks",

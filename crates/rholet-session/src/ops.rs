@@ -3,6 +3,7 @@ use crate::{
     session::{Connection, Session},
 };
 use futures_util::future::BoxFuture;
+use rholet_chatgpt::ChatGpt;
 use rholet_client::RpcClient;
 use rholet_plugin::{HostOps, PluginError, host::OpResult};
 use rholet_protocol::{
@@ -97,6 +98,17 @@ impl HostOps for Session {
                     };
                     let answer = self.request_approval(approval, &self.shutdown).await;
                     Ok(json!(answer.ok_or_else(PluginError::aborted)?.decision))
+                }
+                "accounts.get" => {
+                    let name = text(&args, "name")?;
+                    if name != "chatgpt" {
+                        return Err(PluginError::new(format!("there is no account named {name}")));
+                    }
+                    let access = ChatGpt::new(&self.paths).access().await;
+                    Ok(json!(access.map_err(|e| PluginError {
+                        retryable: e.is_retryable(),
+                        ..PluginError::new(e)
+                    })?))
                 }
                 "sessions.list" => Ok(json!(self.broker.list().await.map_err(failed)?)),
                 "sessions.create" => {

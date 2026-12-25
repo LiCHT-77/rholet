@@ -1,3 +1,4 @@
+mod account;
 mod args;
 mod plugin;
 mod run;
@@ -197,6 +198,18 @@ async fn dispatch(args: Args) -> Result<ExitCode> {
         Some(Command::Plugin(command)) => {
             ensure_local("rh plugin")?;
             plugin::run(&paths, command)?;
+        }
+        Some(Command::Login {
+            another,
+            no_browser,
+            issuer,
+        }) => {
+            ensure_local("rh login")?;
+            account::login(&paths, &issuer, another, !no_browser).await?;
+        }
+        Some(Command::Logout) => {
+            ensure_local("rh logout")?;
+            account::logout(&paths).await?;
         }
         Some(Command::Trust { dir, remove }) => {
             ensure_local("rh trust")?;

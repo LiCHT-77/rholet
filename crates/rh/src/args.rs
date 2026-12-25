@@ -172,6 +172,19 @@ pub enum Command {
     /// Manage plugins
     #[command(subcommand)]
     Plugin(PluginCommand),
+    /// Sign in with ChatGPT to use your plan with the chatgpt/... models
+    Login {
+        /// Connect another account or workspace instead of the one used before
+        #[arg(long)]
+        another: bool,
+        /// Only print the address to open
+        #[arg(long)]
+        no_browser: bool,
+        #[arg(long, hide = true, default_value = rholet_chatgpt::ISSUER)]
+        issuer: String,
+    },
+    /// Sign out of ChatGPT
+    Logout,
     /// Use the .rholet/config.toml of a directory
     Trust {
         #[arg(default_value = ".")]

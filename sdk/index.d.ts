@@ -81,6 +81,8 @@ export interface Rholet {
     request(request: { title: string; detail?: string; reason?: string }, options?: CallOptions): Promise<Decision>;
   };
   readonly sessions: Sessions;
+  /** Accounts the user signed in to with `rh login`. */
+  readonly accounts: { get(name: "chatgpt", options?: CallOptions): Promise<Account> };
   readonly fs: FileSystem;
   readonly process: Processes;
   readonly http: { fetch(url: string, options?: FetchOptions): Promise<Response> };
@@ -92,6 +94,13 @@ export interface Rholet {
   updateSession(patch: { title?: string; model?: string }): void;
   env(name: string): string | undefined;
   sleep(ms: number, options?: CallOptions): Promise<void>;
+}
+
+export interface Account {
+  /** Changes when the user connects another account. */
+  id: string;
+  /** Bearer token that is valid for the next minutes. Get a new one for every request. */
+  token: string;
 }
 
 export type Block =
