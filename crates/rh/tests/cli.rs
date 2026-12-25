@@ -52,6 +52,7 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn missing_ca_certificates_are_explained_and_do_not_hang() {
     let home = Home::new("").await;
