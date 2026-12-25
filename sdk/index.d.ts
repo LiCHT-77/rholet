@@ -103,6 +103,8 @@ export interface Rholet {
 export interface Account {
   /** Changes when the user connects another account. */
   id: string;
+  /** OAuth client registration that issued the token. Earlier versions used it as `id`. */
+  client_id?: string;
   /** Bearer token that is valid for the next minutes. Get a new one for every request. */
   token: string;
 }

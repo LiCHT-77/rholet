@@ -20,6 +20,7 @@ interface Item {
 interface Origin {
   model: string;
   account: string;
+  legacy_account?: string;
 }
 
 interface Reasoning extends Origin {
@@ -53,7 +54,9 @@ const toOutput = (blocks: Block[], origin: Origin) => {
       case "thinking": {
         const data: Reasoning | undefined = block.provider_data;
         const readable =
-          data?.provider === PROVIDER && data.model === origin.model && data.account === origin.account;
+          data?.provider === PROVIDER &&
+          data.model === origin.model &&
+          (data.account === origin.account || data.account === origin.legacy_account);
         return readable ? [data.item] : [];
       }
       case "tool_call": {
@@ -149,7 +152,12 @@ async function* readStream(response: Response, origin: Origin): AsyncGenerator<S
         previous = item.type;
         if (item.type === "reasoning" && item.encrypted_content) {
           const { type, id, summary, encrypted_content } = item;
-          const reasoning: Reasoning = { provider: PROVIDER, ...origin, item: { type, id, summary, encrypted_content } };
+          const reasoning: Reasoning = {
+            provider: PROVIDER,
+            model: origin.model,
+            account: origin.account,
+            item: { type, id, summary, encrypted_content },
+          };
           yield { type: "thinking_data", provider_data: reasoning };
         } else if (item.type === "function_call") {
           called = true;
@@ -203,9 +211,10 @@ export default definePlugin((rholet) => {
   };
 
   const connect = async (signal: AbortSignal) => {
-    const { id, token } = await rholet.accounts.get("chatgpt", { signal });
+    const { id, client_id, token } = await rholet.accounts.get("chatgpt", { signal });
     return {
       account: id,
+      legacy_account: client_id,
       headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...extraHeaders },
     };
   };
@@ -214,8 +223,8 @@ export default definePlugin((rholet) => {
     id: PROVIDER,
     auth,
     async *stream({ model, system, messages, tools }: ProviderRequest, { signal }) {
-      const { account, headers } = await connect(signal);
-      const origin = { model, account };
+      const { account, legacy_account, headers } = await connect(signal);
+      const origin = { model, account, legacy_account };
       const response = await rholet.http.fetch(`${base_url}/responses`, {
         method: "POST",
         headers,

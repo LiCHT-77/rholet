@@ -99,6 +99,8 @@ pub struct OAuthProvider {
 pub struct Access {
     /// Stays the same until another account is connected.
     pub id: String,
+    /// OAuth client registration that issued the token. Earlier versions used it as `id`.
+    pub client_id: String,
     pub token: String,
 }
 
@@ -168,6 +170,7 @@ impl Account {
             Session::SignedIn(tokens) if tokens.expires_at > now_ms() + RENEW_BEFORE_MS => {
                 AccountAccess::Ready(Access {
                     id: self.subject.clone(),
+                    client_id: self.client_id.clone(),
                     token: tokens.access_token.clone(),
                 })
             }
@@ -243,6 +246,7 @@ impl OAuthProvider {
             Err(AccountAccess::Renew) => match &account.session {
                 Session::SignedIn(tokens) if tokens.expires_at > now_ms() => Ok(Access {
                     id: account.subject.clone(),
+                    client_id: account.client_id.clone(),
                     token: tokens.access_token.clone(),
                 }),
                 _ => Err(AccountAccess::Renew),
