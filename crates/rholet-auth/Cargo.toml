@@ -1,5 +1,5 @@
 [package]
-name = "rholet-chatgpt"
+name = "rholet-auth"
 version.workspace = true
 edition.workspace = true
 
@@ -10,8 +10,10 @@ workspace = true
 anyhow.workspace = true
 aws-lc-rs.workspace = true
 base64.workspace = true
+futures-util.workspace = true
 jsonwebtoken.workspace = true
 reqwest = { workspace = true, features = ["form", "json"] }
+rholet-plugin.workspace = true
 rholet-protocol.workspace = true
 rholet-store.workspace = true
 serde.workspace = true

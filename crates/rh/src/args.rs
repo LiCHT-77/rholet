@@ -172,19 +172,24 @@ pub enum Command {
     /// Manage plugins
     #[command(subcommand)]
     Plugin(PluginCommand),
-    /// Sign in with ChatGPT to use your plan with the chatgpt/... models
+    /// Sign in to a provider account
     Login {
+        /// Provider such as chatgpt. Needed when more than one can sign in
+        provider: Option<String>,
         /// Connect another account or workspace instead of the one used before
         #[arg(long)]
         another: bool,
         /// Only print the address to open
         #[arg(long)]
         no_browser: bool,
-        #[arg(long, hide = true, default_value = rholet_chatgpt::ISSUER)]
-        issuer: String,
+        #[arg(long, hide = true)]
+        issuer: Option<String>,
     },
-    /// Sign out of ChatGPT
-    Logout,
+    /// Sign out of a provider account
+    Logout {
+        /// Provider such as chatgpt. Needed when more than one can sign in
+        provider: Option<String>,
+    },
     /// Use the .rholet/config.json of a directory
     Trust {
         #[arg(default_value = ".")]

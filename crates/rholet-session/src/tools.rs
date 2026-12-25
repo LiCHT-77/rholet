@@ -1,9 +1,9 @@
-use crate::{
+use crate::{schema, session::Session};
+use rholet_plugin::{
+    PluginError,
+    host::OpResult,
     registry::{Entry, Kind},
-    schema,
-    session::Session,
 };
-use rholet_plugin::{PluginError, host::OpResult};
 use rholet_protocol::{
     Approval, ApprovalId, Block, CallId, Decision, Event, NoticeLevel, ToolResult, ToolRun, ToolStatus,
     now_ms,

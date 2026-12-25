@@ -1,8 +1,9 @@
-use crate::{
+use crate::session::Session;
+use rholet_plugin::{
+    Activate, Limits, PluginError, PluginHost, PluginSpec, catalog,
+    host::OpResult,
     registry::{Entry, Kind},
-    session::Session,
 };
-use rholet_plugin::{Activate, Limits, PluginError, PluginHost, PluginSpec, catalog, host::OpResult};
 use rholet_protocol::{ErrorObject, Event, NoticeLevel, PluginInfo, PluginState, RpcResult};
 use rholet_store::{Config, Index, config::find_project};
 use serde_json::{Value, json};

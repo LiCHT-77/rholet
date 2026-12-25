@@ -1,7 +1,6 @@
 mod hub;
 mod ops;
 mod plugins;
-mod registry;
 mod schema;
 mod server;
 mod session;

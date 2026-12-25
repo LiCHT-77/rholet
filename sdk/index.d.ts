@@ -8,7 +8,11 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
-/** Runs once per session process, when the plugin loads. */
+/**
+ * Runs when the plugin loads. Besides session processes, `rh login` and `rh logout`
+ * load provider plugins in a limited CLI host to read the `auth` they register.
+ * In that host, session-scoped operations are unavailable and `session.id` is empty.
+ */
 export type Setup = (rholet: Rholet) => void | Promise<void>;
 export function definePlugin(setup: Setup): Setup;
 
@@ -81,8 +85,8 @@ export interface Rholet {
     request(request: { title: string; detail?: string; reason?: string }, options?: CallOptions): Promise<Decision>;
   };
   readonly sessions: Sessions;
-  /** Accounts the user signed in to with `rh login`. */
-  readonly accounts: { get(name: "chatgpt", options?: CallOptions): Promise<Account> };
+  /** Accounts the user signed in to with `rh login <provider>`. */
+  readonly accounts: { get(name: string, options?: CallOptions): Promise<Account> };
   readonly fs: FileSystem;
   readonly process: Processes;
   readonly http: { fetch(url: string, options?: FetchOptions): Promise<Response> };
@@ -243,9 +247,47 @@ export type StreamEvent =
   | ({ type: "usage" } & Partial<Usage>)
   | { type: "stop"; reason: string };
 
+interface OAuthProviderAuthBase {
+  type: "oauth";
+  /** Shown to the user, for example `ChatGPT`. */
+  display_name: string;
+  issuer: string;
+  /** OAuth resource indicator, when the authorization server uses one. */
+  resource?: string;
+  scope: string;
+  /** Scope without which the sign-in cannot serve provider requests. */
+  required_scope?: string;
+  /** Agent name sent while a new dynamic registration is made. */
+  agent_name_hint?: string;
+  /** Authorization parameter that carries this machine's stable id. */
+  host_id_parameter?: string;
+  /** Extra static authorization parameters. */
+  authorization_params?: Record<string, string>;
+  usage_url?: string;
+}
+
+/** OpenID Connect authorization-code sign-in with PKCE and refresh tokens. */
+export type OAuthProviderAuth = OAuthProviderAuthBase &
+  (
+    | {
+        /** Client id registered with the authorization server ahead of time. */
+        client_id: string;
+        registration_client_id?: never;
+      }
+    | {
+        client_id?: never;
+        /** Client id asked for while the server completes a dynamic registration. */
+        registration_client_id: string;
+      }
+  );
+
+export type ProviderAuth = OAuthProviderAuth;
+
 export interface Provider {
   /** The part of `provider/model` before the slash. */
   id: string;
+  /** Machine-wide account sign-in used by `rh login/logout` and `accounts.get`. */
+  auth?: ProviderAuth;
   /** Errors with `retryable: true` are retried by the agent loop. */
   stream(request: ProviderRequest, options: { signal: AbortSignal }): AsyncIterable<StreamEvent>;
   /** Model names without the provider prefix. */

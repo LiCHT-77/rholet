@@ -200,16 +200,24 @@ async fn dispatch(args: Args) -> Result<ExitCode> {
             plugin::run(&paths, command)?;
         }
         Some(Command::Login {
+            provider,
             another,
             no_browser,
             issuer,
         }) => {
             ensure_local("rh login")?;
-            account::login(&paths, &issuer, another, !no_browser).await?;
+            account::login(
+                &paths,
+                provider.as_deref(),
+                issuer.as_deref(),
+                another,
+                !no_browser,
+            )
+            .await?;
         }
-        Some(Command::Logout) => {
+        Some(Command::Logout { provider }) => {
             ensure_local("rh logout")?;
-            account::logout(&paths).await?;
+            account::logout(&paths, provider.as_deref()).await?;
         }
         Some(Command::Trust { dir, remove }) => {
             ensure_local("rh trust")?;

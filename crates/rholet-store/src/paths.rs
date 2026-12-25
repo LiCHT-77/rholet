@@ -73,8 +73,15 @@ impl Paths {
     pub fn token_file(&self) -> PathBuf {
         self.state_dir.join("serve-token")
     }
-    pub fn chatgpt_file(&self) -> PathBuf {
-        self.state_dir.join("chatgpt.json")
+    pub fn account_file(&self, provider: &str) -> PathBuf {
+        let mut encoded = String::new();
+        for b in provider.bytes() {
+            match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => encoded.push(b as char),
+                _ => encoded.push_str(&format!("%{b:02x}")),
+            }
+        }
+        self.state_dir.join(format!("{encoded}.json"))
     }
     pub fn socket_file(&self, id: &SessionId) -> PathBuf {
         self.runtime_dir.join(format!("{id}.sock"))

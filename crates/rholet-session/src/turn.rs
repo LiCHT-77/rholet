@@ -1,8 +1,5 @@
-use crate::{
-    registry::Kind,
-    session::{ActiveTurn, Session, Stream},
-};
-use rholet_plugin::{PluginError, host::OpResult};
+use crate::session::{ActiveTurn, Session, Stream};
+use rholet_plugin::{PluginError, host::OpResult, registry::Kind};
 use rholet_protocol::{Block, ChatMessage, Event, MessageId, Role, ToolStatus, TurnId, TurnOutcome, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
