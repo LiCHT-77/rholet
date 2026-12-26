@@ -546,16 +546,16 @@ impl App {
             (self.approval_choice as isize + direction).rem_euclid(APPROVAL_OPTIONS.len() as isize) as usize;
     }
 
-    fn approval_key_decision(c: char) -> Option<Decision> {
+    fn approval_key_choice(c: char) -> Option<usize> {
         if let Some(index) = c.to_digit(10).and_then(|n| n.checked_sub(1))
-            && let Some((_, decision)) = APPROVAL_OPTIONS.get(index as usize)
+            && (index as usize) < APPROVAL_OPTIONS.len()
         {
-            return Some(*decision);
+            return Some(index as usize);
         }
         match c.to_ascii_lowercase() {
-            'y' => Some(Decision::Allow),
-            'a' => Some(Decision::AllowAlways),
-            'n' => Some(Decision::Deny),
+            'y' => Some(0),
+            'a' => Some(1),
+            'n' => Some(2),
             _ => None,
         }
     }
@@ -698,22 +698,37 @@ impl App {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
-        let deciding = self.editor.is_empty() && self.approval().is_some();
+        if self.approval().is_some() {
+            match key.code {
+                KeyCode::Char(c) if !control && Self::approval_key_choice(c).is_some() => {
+                    self.approval_choice = Self::approval_key_choice(c).expect("checked by the guard");
+                }
+                KeyCode::Up | KeyCode::Left => self.move_approval_choice(-1),
+                KeyCode::Down | KeyCode::Right => self.move_approval_choice(1),
+                KeyCode::Enter => {
+                    let decision = self.selected_decision();
+                    self.respond(decision);
+                }
+                KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
+                    self.call(methods::CANCEL, json!({}));
+                }
+                KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
+                KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
+                KeyCode::Char('o') if control => self.expanded = !self.expanded,
+                KeyCode::PageUp => self.scroll_up(self.height),
+                KeyCode::PageDown => self.scroll_down(self.height),
+                KeyCode::F(1) => self.overlay = Some(Overlay::Help { scroll: 0 }),
+                _ => {}
+            }
+            self.sync_suggestion_selection();
+            return;
+        }
         let suggesting = !self.suggestions().is_empty();
         match key.code {
-            KeyCode::Char(c) if deciding && !control && Self::approval_key_decision(c).is_some() => {
-                self.respond(Self::approval_key_decision(c).expect("checked by the guard"))
-            }
-            KeyCode::Up | KeyCode::Left if deciding => self.move_approval_choice(-1),
-            KeyCode::Down | KeyCode::Right if deciding => self.move_approval_choice(1),
-            KeyCode::Enter if newline => self.editor.insert("\n"),
-            KeyCode::Enter if deciding => {
-                let decision = self.selected_decision();
-                self.respond(decision);
-            }
             KeyCode::Char('r') if matches!(self.link, Link::Stopped) && self.editor.is_empty() => {
                 self.switch(self.connection.session.clone());
             }
+            KeyCode::Enter if newline => self.editor.insert("\n"),
             KeyCode::Enter if suggesting => {
                 self.complete();
                 self.submit();

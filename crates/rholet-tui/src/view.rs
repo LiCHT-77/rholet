@@ -31,7 +31,7 @@ const KEYS: [(&str, &str); 16] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
-    ("↑/↓ + Enter", "choose an approval; y/a/n also work"),
+    ("↑/↓ + Enter", "choose an approval"),
     ("Up / Down", "history or command selection"),
     ("PageUp / PageDown", "scroll"),
     ("Drag", "copy transcript text"),
@@ -397,18 +397,6 @@ fn approval_lines(approval: &Approval, more: usize, width: usize, selected: usiz
             "",
         ));
     }
-    let detail = detail_lines(approval, width);
-    let hidden = detail.len().saturating_sub(MAX_DETAIL_ROWS);
-    lines.extend(detail.into_iter().take(MAX_DETAIL_ROWS));
-    if hidden > 0 {
-        lines.push(
-            Line::styled(
-                format!("  … {hidden} more lines; all of it is above"),
-                Color::Yellow,
-            )
-            .into(),
-        );
-    }
     let options: Vec<_> = APPROVAL_OPTIONS
         .iter()
         .enumerate()
@@ -433,6 +421,18 @@ fn approval_lines(approval: &Approval, more: usize, width: usize, selected: usiz
     }
     if more > 0 {
         lines.push(Line::styled(format!("  {more} more waiting"), DIM).into());
+    }
+    let detail = detail_lines(approval, width);
+    let hidden = detail.len().saturating_sub(MAX_DETAIL_ROWS);
+    lines.extend(detail.into_iter().take(MAX_DETAIL_ROWS));
+    if hidden > 0 {
+        lines.push(
+            Line::styled(
+                format!("  … {hidden} more lines; all of it is above"),
+                Color::Yellow,
+            )
+            .into(),
+        );
     }
     lines
 }
@@ -991,7 +991,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_approval_is_answered_with_one_key_but_not_while_typing() {
+    async fn approval_shortcuts_move_the_selection_without_submitting() {
         let mut f = Fixture::new(60, 20).await;
         f.event(json!({"type": "approval.requested", "approval": {
             "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
@@ -1000,18 +1000,32 @@ mod tests {
             screen.contains("Allow this?") && screen.contains("write x") && screen.contains("+new"),
             "{screen}"
         );
-        f.type_text("y");
+        f.key(KeyCode::Char('2'), KeyModifiers::NONE);
+        assert!(f.screen().contains("❯ 2. Always allow"));
+        assert!(f.server.rx.try_recv().is_err());
         f.app.approval_seen.as_mut().unwrap().1 = 0;
-        f.type_text("y");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
         let request = f.request().await;
         assert_eq!(request["method"], "approval.respond");
         assert_eq!(
             request["params"],
-            json!({"approval_id": "a1", "decision": "allow"})
+            json!({"approval_id": "a1", "decision": "allow_always"})
         );
-        f.app.editor.insert("wh");
-        f.type_text("y");
-        assert_eq!(f.app.editor.text(), "why");
+    }
+
+    #[tokio::test]
+    async fn a_draft_is_kept_but_not_sent_while_an_approval_is_open() {
+        let mut f = Fixture::new(60, 20).await;
+        f.type_text("2 please handle this");
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.type_text("x");
+        assert_eq!(f.app.editor.text(), "2 please handle this");
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+        assert_eq!(f.app.editor.text(), "2 please handle this");
     }
 
     #[tokio::test]
@@ -1038,6 +1052,24 @@ mod tests {
         assert_eq!(
             request["params"],
             json!({"approval_id": "a1", "decision": "deny"})
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_choices_stay_visible_in_a_short_terminal() {
+        let mut f = Fixture::new(40, 12).await;
+        let detail = (0..30)
+            .map(|i| format!("+line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": detail, "created_at": 1}}));
+        let screen = f.screen();
+        assert!(
+            screen.contains("1. Allow once")
+                && screen.contains("2. Always allow")
+                && screen.contains("3. Deny"),
+            "{screen}"
         );
     }
 
