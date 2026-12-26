@@ -168,11 +168,17 @@ async fn effort_overrides_extra_body_and_default_removes_it() {
     assert_eq!(home.model.request(2)["output_config"]["static_option"], true);
 
     home.ok(&["send", &id, "/model openai/test"]).await;
-    assert_eq!(home.ok(&["run", "-s", &id, "openai reset"]).await, "echo: openai reset");
+    assert_eq!(
+        home.ok(&["run", "-s", &id, "openai reset"]).await,
+        "echo: openai reset"
+    );
     assert!(home.model.request(3)["reasoning_effort"].is_null());
 
     home.ok(&["send", &id, "/effort max"]).await;
-    assert_eq!(home.ok(&["run", "-s", &id, "openai dynamic"]).await, "echo: openai dynamic");
+    assert_eq!(
+        home.ok(&["run", "-s", &id, "openai dynamic"]).await,
+        "echo: openai dynamic"
+    );
     assert_eq!(home.model.request(4)["reasoning_effort"], "max");
 }
 
