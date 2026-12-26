@@ -48,25 +48,29 @@ pub struct MappedLine {
     pub copy: CopyText,
 }
 
+struct CopyState {
+    copied_prefix_width: usize,
+    continuation: bool,
+    leading: String,
+    text: String,
+}
+
 fn flush_wrapped(
     lines: &mut Vec<MappedLine>,
     line: &mut Vec<Span<'static>>,
     rest: &str,
     prefix_width: usize,
-    copied_prefix_width: usize,
-    continuation: bool,
-    leading: &mut String,
-    copy: &mut String,
+    copy: &mut CopyState,
 ) {
     let rendered = Line::from(std::mem::replace(line, vec![Span::raw(rest.to_owned())]));
     lines.push(MappedLine {
         line: rendered,
         copy: CopyText {
             prefix_width,
-            copied_prefix_width,
-            continuation,
-            leading: std::mem::take(leading),
-            text: std::mem::take(copy),
+            copied_prefix_width: copy.copied_prefix_width,
+            continuation: copy.continuation,
+            leading: std::mem::take(&mut copy.leading),
+            text: std::mem::take(&mut copy.text),
         },
     });
 }
@@ -88,59 +92,43 @@ pub fn wrap_mapped_with_copy_prefix(
     let mut line = vec![Span::raw(first.to_owned())];
     let mut column = first.width();
     let mut prefix_width = first.width();
-    let mut copied_prefix_width = copy_prefix.width();
-    let mut continuation = false;
-    let mut leading = String::new();
-    let mut copy = copy_prefix.to_owned();
+    let mut copy = CopyState {
+        copied_prefix_width: copy_prefix.width(),
+        continuation: false,
+        leading: String::new(),
+        text: copy_prefix.to_owned(),
+    };
     let mut fresh = true;
     for span in spans {
         for word in span.content.split_word_bounds() {
             let wide = word.width();
             if column + wide > width && !fresh {
-                flush_wrapped(
-                    &mut lines,
-                    &mut line,
-                    rest,
-                    prefix_width,
-                    copied_prefix_width,
-                    continuation,
-                    &mut leading,
-                    &mut copy,
-                );
+                flush_wrapped(&mut lines, &mut line, rest, prefix_width, &mut copy);
                 column = rest.width();
                 prefix_width = rest.width();
-                continuation = true;
-                copied_prefix_width = 0;
+                copy.continuation = true;
+                copy.copied_prefix_width = 0;
                 fresh = true;
                 if word.trim().is_empty() {
-                    leading = word.to_owned();
+                    copy.leading = word.to_owned();
                     continue;
                 }
             }
             if column + wide <= width {
                 line.push(Span::styled(word.to_owned(), span.style));
-                copy.push_str(word);
+                copy.text.push_str(word);
                 column += wide;
             } else {
                 for grapheme in word.graphemes(true) {
                     if column + grapheme.width() > width {
-                        flush_wrapped(
-                            &mut lines,
-                            &mut line,
-                            rest,
-                            prefix_width,
-                            copied_prefix_width,
-                            continuation,
-                            &mut leading,
-                            &mut copy,
-                        );
+                        flush_wrapped(&mut lines, &mut line, rest, prefix_width, &mut copy);
                         column = rest.width();
                         prefix_width = rest.width();
-                        continuation = true;
-                        copied_prefix_width = 0;
+                        copy.continuation = true;
+                        copy.copied_prefix_width = 0;
                     }
                     line.push(Span::styled(grapheme.to_owned(), span.style));
-                    copy.push_str(grapheme);
+                    copy.text.push_str(grapheme);
                     column += grapheme.width();
                 }
             }
@@ -152,10 +140,10 @@ pub fn wrap_mapped_with_copy_prefix(
         line: rendered,
         copy: CopyText {
             prefix_width,
-            copied_prefix_width,
-            continuation,
-            leading,
-            text: copy,
+            copied_prefix_width: copy.copied_prefix_width,
+            continuation: copy.continuation,
+            leading: copy.leading,
+            text: copy.text,
         },
     });
     lines
