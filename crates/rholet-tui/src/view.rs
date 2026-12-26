@@ -1,6 +1,7 @@
 use crate::{
     app::{App, Link, Overlay},
-    text::{CopyText, MappedLine, markdown_mapped, plain, wrap_mapped},
+    markdown::markdown_mapped,
+    text::{CopyText, MappedLine, plain, wrap_mapped},
 };
 use ratatui::{
     Frame,
@@ -184,14 +185,17 @@ fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, exp
             (Block::Text { text }, Role::User) => {
                 lines.extend(styled(text, Style::new().bold(), width, "› ", "  "))
             }
-            (Block::Text { text }, Role::Assistant) => {
-                lines.extend(markdown_mapped(text.trim(), width).into_iter().map(Row::from))
-            }
+            (Block::Text { text }, Role::Assistant) => lines.extend(
+                markdown_mapped(text.trim_end(), width, Style::new())
+                    .into_iter()
+                    .map(Row::from),
+            ),
             (Block::Thinking { text, .. }, _) if !text.is_empty() => {
-                let shown = styled(text.trim(), DIM.italic(), width, "", "");
+                let shown = markdown_mapped(text.trim_end(), width, DIM.italic());
                 let count = shown.len();
                 let mut shown: Vec<_> = shown
                     .into_iter()
+                    .map(Row::from)
                     .skip(if expanded { 0 } else { count.saturating_sub(3) })
                     .collect();
                 if !expanded {
@@ -832,6 +836,17 @@ mod tests {
             head: (1, 11),
         });
         assert_eq!(f.app.selected_text(), "    indented");
+    }
+
+    #[tokio::test]
+    async fn a_reply_can_start_with_indented_code() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "\n    ---\n    a: 1\n"}]),
+        ));
+        assert!(f.screen().starts_with("  ---\n  a: 1\n"));
     }
 
     #[tokio::test]

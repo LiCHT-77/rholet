@@ -1,13 +1,20 @@
-use ratatui::{
-    style::{Color, Modifier, Style, Stylize},
-    text::{Line, Span},
-};
+use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub fn plain(text: &str) -> String {
+    plain_with_tabs(text, |_| 4)
+}
+
+/// Tabs reach the next multiple of four columns, which is how Markdown measures indentation.
+pub fn plain_with_tab_stops(text: &str) -> String {
+    plain_with_tabs(text, |column| 4 - column % 4)
+}
+
+fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    let mut column = 0;
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
@@ -23,11 +30,24 @@ pub fn plain(text: &str) -> String {
             },
             '\r' if chars.peek() == Some(&'\n') => {}
             // What follows overwrites the line, as progress bars do.
-            '\r' => out.truncate(out.rfind('\n').map_or(0, |i| i + 1)),
-            '\t' => out.push_str("    "),
-            '\n' => out.push('\n'),
+            '\r' => {
+                out.truncate(out.rfind('\n').map_or(0, |i| i + 1));
+                column = 0;
+            }
+            '\t' => {
+                let width = tab_width(column);
+                out.extend(std::iter::repeat_n(' ', width));
+                column += width;
+            }
+            '\n' => {
+                out.push('\n');
+                column = 0;
+            }
             c if c.is_control() => {}
-            c => out.push(c),
+            c => {
+                out.push(c);
+                column += 1;
+            }
         }
     }
     out
@@ -87,7 +107,7 @@ pub fn wrap_mapped_with_copy_prefix(
     copy_prefix: &str,
 ) -> Vec<MappedLine> {
     debug_assert!(first.starts_with(copy_prefix));
-    let width = width.max(first.width() + 2);
+    let width = width.max(first.width().max(rest.width()) + 2);
     let mut lines = Vec::new();
     let mut line = vec![Span::raw(first.to_owned())];
     let mut column = first.width();
@@ -152,95 +172,6 @@ pub fn wrap_mapped_with_copy_prefix(
 #[cfg(test)]
 pub fn wrap(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &str) -> Vec<Line<'static>> {
     wrap_mapped(spans, width, first, rest)
-        .into_iter()
-        .map(|mapped| mapped.line)
-        .collect()
-}
-
-fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(['`', '*']) {
-        let marker = if rest[start..].starts_with("**") {
-            "**"
-        } else {
-            &rest[start..=start]
-        };
-        let body = &rest[start + marker.len()..];
-        let end = body.find(marker).filter(|end| *end > 0 && marker != "*");
-        spans.push(Span::styled(rest[..start].to_owned(), base));
-        rest = match end {
-            Some(end) => {
-                let style = if marker == "`" {
-                    base.fg(Color::Cyan)
-                } else {
-                    base.add_modifier(Modifier::BOLD)
-                };
-                spans.push(Span::styled(body[..end].to_owned(), style));
-                &body[end + marker.len()..]
-            }
-            None => {
-                spans.push(Span::styled(marker.to_owned(), base));
-                body
-            }
-        };
-    }
-    spans.push(Span::styled(rest.to_owned(), base));
-    spans.retain(|s| !s.content.is_empty());
-    spans
-}
-
-pub fn markdown_mapped(text: &str, width: usize) -> Vec<MappedLine> {
-    let mut lines = Vec::new();
-    let mut in_code = false;
-    for raw in plain(text).lines() {
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            lines.extend(wrap_mapped(
-                vec![raw.to_owned().fg(Color::Cyan)],
-                width,
-                "  ",
-                "  ",
-            ));
-            continue;
-        }
-        let indent = &raw[..raw.len() - trimmed.len()];
-        let level = trimmed.bytes().take_while(|b| *b == b'#').count();
-        if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
-            lines.extend(wrap_mapped(
-                inline(trimmed[level..].trim(), Style::new().bold()),
-                width,
-                "",
-                "",
-            ));
-        } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            lines.extend(wrap_mapped_with_copy_prefix(
-                inline(item, Style::new()),
-                width,
-                &format!("{indent}• "),
-                &format!("{indent}  "),
-                indent,
-            ));
-        } else {
-            lines.extend(wrap_mapped_with_copy_prefix(
-                inline(trimmed, Style::new()),
-                width,
-                indent,
-                indent,
-                indent,
-            ));
-        }
-    }
-    lines
-}
-
-#[cfg(test)]
-pub fn markdown(text: &str, width: usize) -> Vec<Line<'static>> {
-    markdown_mapped(text, width)
         .into_iter()
         .map(|mapped| mapped.line)
         .collect()
@@ -313,12 +244,5 @@ mod tests {
             }
             assert_eq!(reconstructed, text);
         }
-    }
-
-    #[test]
-    fn markdown_marks_become_styles() {
-        let lines = markdown("# Title\n- a `b` **c** d*e\n```rs\nlet *x*;\n```", 40);
-        assert_eq!(text(&lines), ["Title", "• a b c d*e", "  let *x*;"]);
-        assert!(lines[0].spans[1].style.add_modifier.contains(Modifier::BOLD));
     }
 }
