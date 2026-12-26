@@ -4,14 +4,15 @@ use agent_client_protocol::{Agent, Client, Error as AcpError, ErrorCode, Stdio};
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient};
 use rholet_protocol::{
-    Approval, Block, Decision, DeltaKind, ErrorObject, Event, EventEnvelope, NoticeLevel, Role, Snapshot,
-    ToolRun, ToolStatus, TurnOutcome,
+    Approval, Block, Decision, DeltaKind, ErrorObject, Event, EventEnvelope, NoticeLevel, Role,
+    SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
     method::{self, CommandInfo, notification, session},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 type BridgeResult<T> = std::result::Result<T, AcpError>;
@@ -314,6 +315,26 @@ impl Bridge {
         request: acp::CloseSessionRequest,
     ) -> BridgeResult<acp::CloseSessionResponse> {
         let id = request.session_id.0.as_ref();
+        let broker = self.endpoint.connect().await.map_err(internal)?;
+        let summaries = broker.list().await.map_err(|error| rpc_error(error, None))?;
+        let Some(summary) = summaries.iter().find(|summary| summary.meta.id.as_str() == id) else {
+            return Err(acp::Error::session_not_found(id.to_owned()).into());
+        };
+        if summary.status != SessionStatus::Stopped {
+            let connection = broker
+                .attach(id)
+                .await
+                .map_err(|error| rpc_error(error, Some(id)))?;
+            let _: Value =
+                rpc_call(&connection.rpc, session::CANCEL, json!({"clear_queue": true}), id).await?;
+            let wait = rpc_call::<method::WaitResult>(
+                &connection.rpc,
+                session::WAIT,
+                method::WaitParams { prompt_id: None },
+                id,
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+        }
         let broker = self.endpoint.connect().await.map_err(internal)?;
         broker
             .stop(id)
