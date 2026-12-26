@@ -194,6 +194,8 @@ export interface Access {
   title?: string;
   detail?: string;
   path?: string;
+  /** Additional paths the call accesses. Policies evaluate every path together with `path`. */
+  paths?: string[];
   command?: string;
 }
 
