@@ -213,7 +213,7 @@ impl Bridge {
             request.system_prompt.is_some(),
             !request.config_options.is_empty(),
         )?;
-        let cwd_path = self.normalize_cwd(&request.cwd)?;
+        let cwd_path = self.normalize_new_cwd(&request.cwd)?;
         let cwd = cwd_path
             .to_str()
             .ok_or_else(|| invalid("cwd is not valid UTF-8"))?
@@ -434,15 +434,18 @@ impl Bridge {
         if !matches!(self.endpoint, Endpoint::Local(_)) {
             return Ok(cwd.to_path_buf());
         }
-        let canonical = std::fs::canonicalize(cwd)
-            .map_err(|_| invalid(format!("cwd does not name a directory: {}", cwd.display())))?;
-        if !canonical.is_dir() {
+        Ok(std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()))
+    }
+
+    fn normalize_new_cwd(&self, cwd: &std::path::Path) -> BridgeResult<std::path::PathBuf> {
+        let normalized = self.normalize_cwd(cwd)?;
+        if matches!(self.endpoint, Endpoint::Local(_)) && !normalized.is_dir() {
             return Err(invalid(format!(
                 "cwd does not name a directory: {}",
                 cwd.display()
             )));
         }
-        Ok(canonical)
+        Ok(normalized)
     }
 
     async fn validate_existing_session(&self, id: &str, cwd: &std::path::Path) -> BridgeResult<()> {

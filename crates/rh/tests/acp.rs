@@ -3,6 +3,7 @@ mod common;
 use base64::Engine as _;
 use common::{Home, eventually};
 use serde_json::{Value, json};
+use std::fs;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -433,4 +434,35 @@ async fn acp_rejects_an_embedded_binary_it_cannot_deliver() {
         "{error}"
     );
     assert_eq!(home.model.count(), 0);
+}
+
+#[tokio::test]
+async fn acp_loads_history_after_the_cwd_is_moved() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    assert_eq!(
+        acp.prompt(&session, "remember me").await["stopReason"],
+        "end_turn"
+    );
+    acp.call("session/close", json!({"sessionId": session})).await;
+    let cwd = home.project();
+    fs::rename(&cwd, home.path("moved-project")).unwrap();
+
+    let list = acp.call("session/list", json!({"cwd": cwd})).await;
+    assert!(
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["sessionId"] == session)
+    );
+    acp.updates.clear();
+    acp.call(
+        "session/load",
+        json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+    )
+    .await;
+
+    assert!(acp.update_texts("user_message_chunk").contains("remember me"));
 }
