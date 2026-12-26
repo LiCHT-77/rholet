@@ -121,7 +121,7 @@ export default definePlugin((rholet) => {
     return start;
   };
 
-  const compact = async (covered: ModelMessage[], focus: string, signal: AbortSignal) => {
+  const compact = async (covered: ModelMessage[], focus: string, signal: AbortSignal, turn_id?: string) => {
     let last: string | undefined;
     for (const message of covered) {
       if (message.role !== "tool" && message.id !== "summary") last = message.id;
@@ -132,7 +132,7 @@ export default definePlugin((rholet) => {
         system: focus ? `${SUMMARIZE}\nThe user asks to keep in particular: ${focus}` : SUMMARIZE,
         messages: [{ role: "user", id: "compact", blocks: [{ type: "text", text: covered.map(render).join("\n") }] }],
       },
-      { signal },
+      { signal, turn_id },
     );
     if (answer.stop_reason === "max_tokens") {
       throw new Error("the summary was cut off at the output token limit");
@@ -147,7 +147,7 @@ export default definePlugin((rholet) => {
   };
 
   rholet.context.register({
-    async build({ messages, covered }, { signal }) {
+    async build({ messages, covered, turn_id }, { signal }) {
       const environment = `<environment>\nWorking directory: ${rholet.session.cwd}\nDate: ${new Date().toISOString().slice(0, 10)}\n</environment>`;
       const system = [system_prompt, environment, ...(await instructions())].join("\n\n");
       const fixedOverhead =
@@ -162,7 +162,8 @@ export default definePlugin((rholet) => {
       const current = visible(messages, covered);
       if (estimate(current) > budget) {
         try {
-          if (await compact(current.slice(0, tailStart(current, keep_tokens)), "", signal)) rholet.ui.notify("compacted the conversation");
+          if (await compact(current.slice(0, tailStart(current, keep_tokens)), "", signal, turn_id))
+            rholet.ui.notify("compacted the conversation");
         } catch (error: any) {
           signal.throwIfAborted();
           rholet.ui.notify(`could not compact the conversation: ${error.message}`, "warning");

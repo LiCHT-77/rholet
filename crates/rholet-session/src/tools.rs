@@ -1,4 +1,8 @@
-use crate::{schema, session::Session};
+use crate::{
+    schema,
+    session::Session,
+    telemetry::{ErrorStatus, SpanStatus, attrs, utf16_len},
+};
 use rholet_plugin::{
     PluginError,
     host::OpResult,
@@ -93,6 +97,13 @@ impl Session {
         mut call: ToolCall,
         cancel: &CancellationToken,
     ) -> OpResult<ToolResult> {
+        let turn_id = self.turn.lock().unwrap().as_ref().map(|turn| turn.id.clone());
+        let parent = turn_id
+            .as_ref()
+            .and_then(|turn_id| self.telemetry.turn_context(turn_id));
+        let telemetry = self
+            .telemetry
+            .start_child(parent, "rholet.tool", attrs(json!({"tool": call.name})));
         let tool = self.registry.lock().unwrap().find(Kind::Tool, &call.name);
         let mut access = json!({"kind": "other"});
         let mut ready = Err(message(
@@ -130,8 +141,14 @@ impl Session {
         } else {
             (status, content)
         };
-        self.finish_tool(&call.id, status, content.clone())
-            .map_err(PluginError::new)?;
+        let finished = self.finish_tool(&call.id, status, content.clone());
+        finish_tool_telemetry(
+            telemetry,
+            status,
+            &content,
+            finished.as_ref().err().map(String::as_str),
+        );
+        finished.map_err(PluginError::new)?;
         if status == ToolStatus::Cancelled {
             return Err(PluginError::aborted());
         }
@@ -376,6 +393,50 @@ impl Session {
             let _ = self.finish_tool(&call_id, status, vec![Block::Text { text: reason.into() }]);
         }
     }
+}
+
+fn finish_tool_telemetry(
+    telemetry: crate::telemetry::Span,
+    status: ToolStatus,
+    content: &[Block],
+    journal_error: Option<&str>,
+) {
+    let status_name = serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into());
+    let output_chars = content
+        .iter()
+        .map(|block| match block {
+            Block::Text { text } | Block::Thinking { text, .. } => utf16_len(text),
+            Block::ToolCall { input, .. } => {
+                serde_json::to_string(input).map_or(0, |input| utf16_len(&input))
+            }
+            Block::Image { .. } => 0,
+        })
+        .sum::<usize>();
+    let end = attrs(json!({
+        "status": status_name,
+        "output.chars": output_chars,
+    }));
+    let status = if let Some(message) = journal_error {
+        SpanStatus::Error {
+            error: Some(ErrorStatus {
+                name: "journal_error".into(),
+                message: message.chars().take(500).collect(),
+            }),
+        }
+    } else if matches!(status, ToolStatus::Failed | ToolStatus::Interrupted) {
+        SpanStatus::Error {
+            error: Some(ErrorStatus {
+                name: "tool_error".into(),
+                message: format!("the tool finished as {status_name}"),
+            }),
+        }
+    } else {
+        SpanStatus::Ok
+    };
+    telemetry.finish(end, status);
 }
 
 #[cfg(test)]

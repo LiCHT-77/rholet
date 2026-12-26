@@ -641,6 +641,35 @@ async fn the_context_budget_follows_the_current_model() {
         !client.call("session.get", json!({})).await["state"]["plugin_state"]["context"]["compaction"]
             .is_null()
     );
+
+    let lines: Vec<Value> = fs::read_to_string(home.paths().telemetry_file(&client.session.id))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let turns: Vec<_> = lines
+        .iter()
+        .filter(|line| line["name"] == "rholet.turn")
+        .collect();
+    let requests: Vec<_> = lines
+        .iter()
+        .filter(|line| line["name"] == "rholet.ai.request")
+        .collect();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|request| turns.iter().any(|turn| request["parentId"] == turn["id"]))
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["parentId"] == turns[1]["id"])
+            .count(),
+        2,
+        "compaction and the visible request share the second turn"
+    );
 }
 
 #[tokio::test]

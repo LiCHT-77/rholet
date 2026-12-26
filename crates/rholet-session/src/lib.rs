@@ -4,6 +4,7 @@ mod plugins;
 mod schema;
 mod server;
 mod session;
+mod telemetry;
 mod tools;
 mod turn;
 

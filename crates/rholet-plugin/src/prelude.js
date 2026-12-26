@@ -341,7 +341,8 @@
       },
     });
     const model = {
-      complete: (request, { signal } = {}) => op("model.complete", request, signal),
+      complete: (request, { signal, turn_id } = {}) =>
+        op("model.complete", turn_id ? { ...request, turn_id } : request, signal),
       list: () => op("model.list"),
     };
     const toolContext = (meta, signal) => ({
@@ -381,8 +382,8 @@
         list: () => opSync("tools.list"),
       },
       providers: {
-        register: ({ id, auth, stream, models }) =>
-          register("provider", id, { auth: auth ?? null }, {
+        register: ({ id, auth, api, stream, models }) =>
+          register("provider", id, { auth: auth ?? null, api: api ?? null }, {
             stream: async ({ stream_id, request }, signal) => {
               for await (const event of stream(request, { signal })) {
                 signal.throwIfAborted();

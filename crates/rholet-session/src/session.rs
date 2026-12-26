@@ -1,4 +1,4 @@
-use crate::hub::Hub;
+use crate::{hub::Hub, telemetry::Span};
 use anyhow::Result;
 use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::registry::Registry;
@@ -43,6 +43,7 @@ pub struct Session {
     pub context_cover: Mutex<Option<(u32, MessageId)>>,
     pub listening: Notify,
     pub shutdown: CancellationToken,
+    pub telemetry: crate::telemetry::Telemetry,
 }
 
 #[derive(Clone)]
@@ -59,6 +60,14 @@ pub enum ApprovalSlot {
 pub struct Stream {
     pub message: ChatMessage,
     pub live: bool,
+    pub telemetry: ModelTelemetry,
+}
+
+pub struct ModelTelemetry {
+    pub span: Span,
+    pub first_chunk_ms: Option<f64>,
+    pub response_id: Option<String>,
+    pub metrics: crate::telemetry::Attributes,
 }
 
 pub struct Connection {

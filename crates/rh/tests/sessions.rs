@@ -275,8 +275,71 @@ async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
     let mut client = home.attach(&id).await;
     assert_eq!(client.state().last_outcome, Some(TurnOutcome::Interrupted));
     assert_eq!(client.state().tools[0].status, ToolStatus::Interrupted);
+    let lines: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&id))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let interrupted = lines
+        .iter()
+        .find(|line| line["name"] == "rholet.turn" && line["attributes"]["outcome"] == "interrupted")
+        .expect("the recovered turn is recorded");
+    assert_eq!(interrupted["attributes"]["recovered"], true);
+    let request = lines
+        .iter()
+        .find(|line| line["name"] == "rholet.ai.request")
+        .expect("the interrupted turn's model request");
+    assert_eq!(interrupted["id"], request["parentId"]);
+    assert_eq!(interrupted["traceId"], request["traceId"]);
+    assert!(interrupted["startedMs"].as_f64().unwrap() <= request["startedMs"].as_f64().unwrap());
+    assert!(interrupted["endedMs"].as_f64().unwrap() > interrupted["startedMs"].as_f64().unwrap());
     assert_eq!(client.ask("hello").await, "echo: hello");
     assert_eq!(home.read("count.txt").unwrap(), "x\n");
+}
+
+#[tokio::test]
+async fn cancelling_compaction_records_an_aborted_model_request() {
+    let home = Home::new(r#"{"plugins":{"context":{"config":{"max_tokens":300,"keep_tokens":20}}}}"#).await;
+    let mut client = home.session().await;
+    let first = format!("{}slow-summary", "x".repeat(180));
+    assert_eq!(client.ask(&first).await, format!("echo: {first}"));
+    client.prompt(&"y".repeat(900)).await;
+    eventually("the compaction request started", async || {
+        home.model.requests.lock().unwrap().iter().any(|request| {
+            request["system"]
+                .to_string()
+                .contains("Summarize the conversation below")
+        })
+    })
+    .await;
+
+    client.call("session.cancel", json!({})).await;
+    client.until_idle().await;
+    let lines: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&client.session.id))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compaction = lines
+        .iter()
+        .filter(|line| line["name"] == "rholet.ai.request")
+        .find(|span| span["attributes"]["stop"] == "aborted")
+        .expect("an aborted compaction span");
+    assert_eq!(compaction["status"]["status"], "ok");
+    assert!(
+        lines.iter().any(|line| {
+            line["type"] == "metric"
+                && line["name"] == "rholet.ai.request.duration"
+                && line["context"]["spanId"] == compaction["id"]
+        }),
+        "the aborted request still records its duration"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["status"]["error"]["name"] == "telemetry.abandoned"),
+        "cancellation finishes spans instead of abandoning them"
+    );
 }
 
 #[tokio::test]
@@ -427,4 +490,90 @@ async fn the_list_is_as_current_as_the_sessions() {
         client.call("session.cancel", json!({})).await;
         client.until_idle().await;
     }
+}
+
+#[tokio::test]
+async fn model_turn_and_tool_telemetry_are_recorded_without_content() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .ask(r#"call write {"path": "telemetry.txt", "content": "secret telemetry content"}"#)
+        .await;
+
+    let path = home.paths().telemetry_file(&id);
+    eventually("the turn telemetry settles", async || {
+        std::fs::read_to_string(&path).is_ok_and(|text| text.contains("\"name\":\"rholet.turn\""))
+    })
+    .await;
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let spans: Vec<_> = lines.iter().filter(|line| line["type"] == "span").collect();
+    let turn = spans
+        .iter()
+        .find(|span| span["name"] == "rholet.turn")
+        .expect("a turn span");
+    assert_eq!(turn["attributes"]["outcome"], "completed");
+    assert_eq!(turn["status"]["status"], "ok");
+
+    let requests: Vec<_> = spans
+        .iter()
+        .filter(|span| span["name"] == "rholet.ai.request")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|span| span["parentId"] == turn["id"] && span["traceId"] == turn["traceId"])
+    );
+    assert!(requests.iter().all(|span| {
+        span["attributes"]["provider"] == "anthropic"
+            && span["attributes"]["api"] == "anthropic-messages"
+            && span["attributes"]["model"] == "test"
+    }));
+    assert_eq!(requests[0]["attributes"]["stop"], "toolUse");
+    assert_eq!(requests[1]["attributes"]["stop"], "stop");
+    assert_eq!(requests[0]["attributes"]["response.id"], "msg_test");
+    assert_eq!(requests[0]["attributes"]["usage.input"], 10);
+    assert_eq!(requests[0]["attributes"]["usage.output"], 7);
+    assert!(requests.iter().all(|span| {
+        span["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == "rholet.ai.first_chunk")
+    }));
+    assert!(
+        requests[0]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == "rholet.ai.block" && event["attributes"]["type"] == "tool_call")
+    );
+
+    let tool = spans
+        .iter()
+        .find(|span| span["name"] == "rholet.tool")
+        .expect("a tool span");
+    assert_eq!(tool["parentId"], turn["id"]);
+    assert_eq!(tool["attributes"]["tool"], "write");
+    assert_eq!(tool["attributes"]["status"], "completed");
+    assert!(tool["attributes"]["output.chars"].as_u64().unwrap() > 0);
+
+    let metrics: Vec<_> = lines.iter().filter(|line| line["type"] == "metric").collect();
+    for name in [
+        "rholet.ai.request.duration",
+        "rholet.ai.first_chunk.duration",
+        "rholet.ai.tokens",
+    ] {
+        assert!(
+            metrics.iter().any(|metric| metric["name"] == name),
+            "missing {name}"
+        );
+    }
+    assert!(!raw.contains("secret telemetry content"));
+    assert!(!raw.contains("telemetry.txt"));
 }

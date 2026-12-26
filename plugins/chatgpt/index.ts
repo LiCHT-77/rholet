@@ -134,6 +134,9 @@ async function* readStream(response: Response, origin: Origin): AsyncGenerator<S
   for await (const { data } of response.events()) {
     const event = JSON.parse(data);
     switch (event.type) {
+      case "response.created":
+        if (typeof event.response?.id === "string") yield { type: "response", id: event.response.id };
+        break;
       case "response.output_item.added":
         if (event.item.type === "message" && previous === "message") yield { type: "text", text: "\n\n" };
         break;
@@ -221,6 +224,7 @@ export default definePlugin((rholet) => {
 
   rholet.providers.register({
     id: PROVIDER,
+    api: "openai-responses",
     auth,
     async *stream({ model, system, messages, tools }: ProviderRequest, { signal }) {
       const { account, legacy_account, headers } = await connect(signal);

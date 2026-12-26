@@ -88,7 +88,9 @@ fn decide(body: &Value, last: &Value, seen: usize) -> Reply {
     }
     let system = body["system"][0]["text"].as_str().unwrap_or_default();
     if system.starts_with("Summarize the conversation below") {
-        return if text.contains("cut-summary") {
+        return if text.contains("slow-summary") {
+            Reply::Slow
+        } else if text.contains("cut-summary") {
             Reply::Cut
         } else {
             Reply::Text("summary".into())
@@ -109,7 +111,7 @@ fn decide(body: &Value, last: &Value, seen: usize) -> Reply {
 
 fn anthropic(reply: &Reply, seen: usize) -> Vec<Value> {
     let mut events = vec![
-        json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 3}}}),
+        json!({"type": "message_start", "message": {"id": "msg_test", "usage": {"input_tokens": 10, "cache_read_input_tokens": 3}}}),
     ];
     let mut block = |index: usize, start: Value, deltas: Vec<Value>| {
         events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));

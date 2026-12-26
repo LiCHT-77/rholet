@@ -1,4 +1,7 @@
-use crate::session::{Connection, Session};
+use crate::{
+    session::{Connection, Session},
+    telemetry::attrs,
+};
 use futures_util::future::BoxFuture;
 use rholet_auth::ProviderAuth;
 use rholet_client::{RpcClient, check_compatible_session};
@@ -52,6 +55,9 @@ enum StreamEvent {
         name: String,
         input: Value,
     },
+    Response {
+        id: String,
+    },
     Usage {
         #[serde(flatten)]
         usage: Usage,
@@ -73,7 +79,7 @@ impl HostOps for Session {
                         return Err(PluginError::aborted());
                     }
                     match op.as_str() {
-                        "turn.context" => self.build_context(&cancel).await,
+                        "turn.context" => self.build_context(&cancel, Some(&turn_id)).await,
                         "turn.take_queued" => {
                             Ok(self.take_queued(&turn_id).map_err(PluginError::new)?.into())
                         }
@@ -85,9 +91,27 @@ impl HostOps for Session {
                     }
                 }
                 "model.complete" => {
-                    let cancel = CancellationToken::new();
-                    let _cancel_on_drop = cancel.clone().drop_guard();
-                    Ok(json!(self.generate(parse(args)?, false, None, &cancel).await?))
+                    let mut args = args;
+                    let turn_id = args
+                        .get("turn_id")
+                        .and_then(Value::as_str)
+                        .map(|id| TurnId(id.into()));
+                    if let Some(object) = args.as_object_mut() {
+                        object.remove("turn_id");
+                    }
+                    let (cancel, _cancel_on_drop) = if let Some(turn_id) = &turn_id {
+                        let turn = self
+                            .turn
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .filter(|turn| &turn.id == turn_id);
+                        (turn.ok_or_else(PluginError::aborted)?.cancel, None)
+                    } else {
+                        let cancel = CancellationToken::new();
+                        (cancel.clone(), Some(cancel.drop_guard()))
+                    };
+                    Ok(json!(self.generate(parse(args)?, false, turn_id, &cancel).await?))
                 }
                 "model.list" => Ok(json!(self.models().await)),
                 "approvals.request" => {
@@ -283,6 +307,18 @@ impl Session {
     fn stream_event(&self, id: u32, event: StreamEvent) -> OpResult<()> {
         let mut streams = self.streams.lock().unwrap();
         let stream = streams.get_mut(&id).ok_or_else(PluginError::aborted)?;
+        if stream.telemetry.first_chunk_ms.is_none() {
+            let elapsed = stream.telemetry.span.elapsed_ms();
+            stream.telemetry.first_chunk_ms = Some(elapsed);
+            stream
+                .telemetry
+                .span
+                .add_event("rholet.ai.first_chunk", attrs(json!({})));
+        }
+        if let StreamEvent::Response { id } = event {
+            stream.telemetry.response_id = Some(id);
+            return Ok(());
+        }
         let message = &mut stream.message;
         let message_id = message.id.clone();
         let live = match event {
@@ -332,6 +368,7 @@ impl Session {
                 message.blocks.push(block.clone());
                 Event::MessageBlock { message_id, block }
             }
+            StreamEvent::Response { .. } => return Ok(()),
             StreamEvent::Usage { usage } => {
                 *message.usage.get_or_insert_default() += usage;
                 return Ok(());

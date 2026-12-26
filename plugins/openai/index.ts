@@ -89,11 +89,17 @@ const STOP_REASONS: Record<string, string> = { stop: "end_turn", tool_calls: "to
 
 async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
   const calls = new Map<number, { id: string; name: string; json: string }>();
+  let response_id: string | undefined;
   let reason: string | undefined;
   for await (const { data } of response.events()) {
     if (data === "[DONE]") break;
     const chunk = JSON.parse(data);
     if (chunk.error) throw Object.assign(new Error(chunk.error.message), { retryable: true });
+    if (!response_id && typeof chunk.id === "string") {
+      const id = chunk.id;
+      response_id = id;
+      yield { type: "response", id };
+    }
     if (chunk.usage) {
       const cached = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
       yield {
@@ -153,6 +159,7 @@ const register = (rholet: Rholet, id: string, endpoint: Endpoint) => {
 
   rholet.providers.register({
     id,
+    api: "openai-completions",
     async *stream(request: ProviderRequest, { signal }) {
       const response = await rholet.http.fetch(`${endpoint.base_url}/chat/completions`, {
         method: "POST",
