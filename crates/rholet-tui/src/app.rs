@@ -270,6 +270,9 @@ impl App {
     }
 
     pub fn approval(&self) -> Option<&Approval> {
+        if !matches!(&self.link, Link::Up(_)) {
+            return None;
+        }
         self.live.as_ref()?.0.state.approvals.first()
     }
 
@@ -382,7 +385,7 @@ impl App {
                 if let Some(Overlay::Models { query, selected, .. }) = &mut self.overlay {
                     query.push_str(text.trim_matches(['\r', '\n']));
                     *selected = 0;
-                } else {
+                } else if self.approval().is_none() {
                     self.editor.insert(&text);
                     self.sync_suggestion_selection();
                 }
@@ -705,7 +708,7 @@ impl App {
                 }
                 KeyCode::Up | KeyCode::Left => self.move_approval_choice(-1),
                 KeyCode::Down | KeyCode::Right => self.move_approval_choice(1),
-                KeyCode::Enter => {
+                KeyCode::Enter if key.modifiers.is_empty() => {
                     let decision = self.selected_decision();
                     self.respond(decision);
                 }

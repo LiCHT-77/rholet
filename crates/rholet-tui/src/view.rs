@@ -1014,6 +1014,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn modified_enter_does_not_answer_an_approval() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.key(KeyCode::Enter, KeyModifiers::ALT);
+        assert!(f.server.rx.try_recv().is_err());
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+        assert_eq!(
+            request["params"],
+            json!({"approval_id": "a1", "decision": "allow"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_hides_a_stale_approval_and_can_restart() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        assert!(f.screen().contains("Allow this?"));
+        f.app.on_message(Message::Stopped);
+        assert!(matches!(f.app.link, Link::Stopped));
+        assert!(!f.screen().contains("Allow this?"));
+        f.key(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(matches!(f.app.link, Link::Down(_)));
+    }
+
+    #[tokio::test]
     async fn a_draft_is_kept_but_not_sent_while_an_approval_is_open() {
         let mut f = Fixture::new(60, 20).await;
         f.type_text("2 please handle this");
