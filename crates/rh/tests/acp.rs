@@ -1,0 +1,271 @@
+mod common;
+
+use common::Home;
+use serde_json::{Value, json};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+struct Acp {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: BufReader<tokio::process::ChildStdout>,
+    next_id: u64,
+    updates: Vec<Value>,
+    permission_requests: Vec<Value>,
+    permission_option: &'static str,
+}
+
+impl Acp {
+    async fn start(home: &Home) -> Self {
+        let mut command = home.command(&["acp"]);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = tokio::process::Command::from(command).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut acp = Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 0,
+            updates: Vec::new(),
+            permission_requests: Vec::new(),
+            permission_option: "allow",
+        };
+        let initialize = acp
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {"session": {"notices": {}}},
+                    "clientInfo": {"name": "acp-test", "version": "0"},
+                }),
+            )
+            .await;
+        assert_eq!(initialize["protocolVersion"], 1);
+        assert_eq!(initialize["agentCapabilities"]["loadSession"], true);
+        acp
+    }
+
+    async fn write(&mut self, value: Value) {
+        let mut line = serde_json::to_string(&value).unwrap();
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        id
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        self.write(json!({"jsonrpc": "2.0", "method": method, "params": params}))
+            .await;
+    }
+
+    async fn read_message(&mut self) -> Value {
+        loop {
+            let mut line = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(10), self.stdout.read_line(&mut line))
+                .await
+                .expect("timed out waiting for an ACP message")
+                .unwrap();
+            assert_ne!(read, 0, "the ACP server closed stdout");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["method"] == "session/request_permission" {
+                self.permission_requests.push(message.clone());
+                let outcome = if self.permission_option == "cancelled" {
+                    json!({"outcome": "cancelled"})
+                } else {
+                    json!({"outcome": "selected", "optionId": self.permission_option})
+                };
+                self.write(json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"].clone(),
+                    "result": {"outcome": outcome},
+                }))
+                .await;
+                continue;
+            }
+            return message;
+        }
+    }
+
+    async fn wait_response(&mut self, id: u64) -> std::result::Result<Value, Value> {
+        loop {
+            let message = self.read_message().await;
+            if message["method"] == "session/update" {
+                self.updates.push(message.clone());
+            }
+            if message.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = message.get("error") {
+                    return Err(error.clone());
+                }
+                return Ok(message["result"].clone());
+            }
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params).await;
+        self.wait_response(id)
+            .await
+            .unwrap_or_else(|error| panic!("{method}: {error}"))
+    }
+
+    async fn new_session(&mut self, home: &Home) -> String {
+        let response = self
+            .call("session/new", json!({"cwd": home.project(), "mcpServers": []}))
+            .await;
+        response["sessionId"].as_str().unwrap().to_owned()
+    }
+
+    async fn prompt(&mut self, session: &str, text: &str) -> Value {
+        self.call(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": text}],
+            }),
+        )
+        .await
+    }
+
+    fn update_texts(&self, kind: &str) -> String {
+        self.updates
+            .iter()
+            .filter(|message| message["params"]["update"]["sessionUpdate"] == kind)
+            .filter_map(|message| message["params"]["update"]["content"]["text"].as_str())
+            .collect()
+    }
+}
+
+impl Drop for Acp {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+#[tokio::test]
+async fn acp_prompt_streams_and_completes() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+
+    let response = acp.prompt(&session, "hello").await;
+
+    assert_eq!(response["stopReason"], "end_turn");
+    assert_eq!(acp.update_texts("agent_thought_chunk"), "hmm");
+    assert_eq!(acp.update_texts("agent_message_chunk"), "echo: hello");
+    assert_eq!(home.model.count(), 1);
+}
+
+#[tokio::test]
+async fn acp_permission_request_controls_a_tool_call() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+
+    let response = acp
+        .prompt(&session, r#"call bash {"command": "echo yes > acp.txt"}"#)
+        .await;
+
+    assert_eq!(response["stopReason"], "end_turn");
+    assert_eq!(home.read("acp.txt").unwrap(), "yes\n");
+    assert_eq!(acp.permission_requests.len(), 1);
+    let options = acp.permission_requests[0]["params"]["options"]
+        .as_array()
+        .unwrap();
+    assert!(options.iter().any(|option| option["optionId"] == "allow"));
+    let tool_kinds: Vec<_> = acp
+        .updates
+        .iter()
+        .filter_map(|message| message["params"]["update"]["kind"].as_str())
+        .collect();
+    assert!(tool_kinds.contains(&"execute"));
+}
+
+#[tokio::test]
+async fn acp_cancel_stops_the_prompt() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let id = acp
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "slow"}],
+            }),
+        )
+        .await;
+
+    let mut cancelled = false;
+    let response = loop {
+        let message = acp.read_message().await;
+        if message["method"] == "session/update" {
+            acp.updates.push(message.clone());
+            if !cancelled && message["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
+                acp.notify("session/cancel", json!({"sessionId": session})).await;
+                cancelled = true;
+            }
+        }
+        if message.get("id").and_then(Value::as_u64) == Some(id) {
+            break message;
+        }
+    };
+
+    assert!(cancelled);
+    assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+}
+
+#[tokio::test]
+async fn acp_lists_loads_resumes_closes_and_deletes_sessions() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    assert_eq!(
+        acp.prompt(&session, "remember me").await["stopReason"],
+        "end_turn"
+    );
+
+    let list = acp.call("session/list", json!({})).await;
+    let sessions = list["sessions"].as_array().unwrap();
+    assert!(sessions.iter().any(|entry| entry["sessionId"] == session));
+
+    acp.updates.clear();
+    acp.call(
+        "session/load",
+        json!({"sessionId": session, "cwd": home.project(), "mcpServers": []}),
+    )
+    .await;
+    assert!(acp.update_texts("user_message_chunk").contains("remember me"));
+    assert!(
+        acp.update_texts("agent_message_chunk")
+            .contains("echo: remember me")
+    );
+
+    acp.call("session/close", json!({"sessionId": session})).await;
+    acp.call(
+        "session/resume",
+        json!({"sessionId": session, "cwd": home.project(), "mcpServers": []}),
+    )
+    .await;
+    acp.call("session/delete", json!({"sessionId": session})).await;
+
+    let list = acp.call("session/list", json!({})).await;
+    assert!(
+        !list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["sessionId"] == session)
+    );
+}

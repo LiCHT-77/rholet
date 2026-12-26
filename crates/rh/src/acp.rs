@@ -1,0 +1,970 @@
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::{self, schema as acp};
+use agent_client_protocol::{Agent, Client, Error as AcpError, ErrorCode, Stdio};
+use anyhow::Result;
+use rholet_client::{Endpoint, Live, RpcClient};
+use rholet_protocol::{
+    Approval, Block, Decision, DeltaKind, ErrorObject, Event, EventEnvelope, NoticeLevel, Role, Snapshot,
+    ToolRun, ToolStatus, TurnOutcome,
+    method::{self, CommandInfo, notification, session},
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as AsyncMutex, watch};
+
+type BridgeResult<T> = std::result::Result<T, AcpError>;
+
+#[derive(Clone)]
+pub struct Bridge {
+    endpoint: Endpoint,
+    sessions: Arc<AsyncMutex<HashMap<String, Arc<SessionHandle>>>>,
+    client_capabilities: Arc<Mutex<acp::ClientCapabilities>>,
+}
+
+struct SessionHandle {
+    id: String,
+    rpc: RpcClient,
+    seq: watch::Sender<u64>,
+}
+
+pub async fn run(endpoint: Endpoint) -> Result<()> {
+    let bridge = Bridge {
+        endpoint,
+        sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+        client_capabilities: Arc::new(Mutex::new(acp::ClientCapabilities::default())),
+    };
+
+    Agent
+        .v1()
+        .name("rholet")
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::InitializeRequest, responder, _connection| {
+                    respond(responder, bridge.initialize(request).await)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::NewSessionRequest, responder, connection| {
+                    respond(responder, bridge.new_session(request, connection).await)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::LoadSessionRequest, responder, connection| {
+                    respond(responder, bridge.load_session(request, connection).await)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::ResumeSessionRequest, responder, connection| {
+                    respond(responder, bridge.resume_session(request, connection).await)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::ListSessionsRequest, responder, _connection| {
+                    respond(responder, bridge.list_sessions(request).await)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::CloseSessionRequest, responder, _connection| {
+                    respond(responder, bridge.close_session(request).await)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::DeleteSessionRequest, responder, _connection| {
+                    respond(responder, bridge.delete_session(request).await)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::SetSessionTitleRequest, responder, connection| {
+                    respond(responder, bridge.set_session_title(request, connection).await)
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
+                async move |request: acp::PromptRequest, responder, connection| {
+                    let bridge = bridge.clone();
+                    let prompt_connection = connection.clone();
+                    connection.spawn(async move {
+                        respond(responder, bridge.prompt(request, prompt_connection).await)
+                    })?;
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            {
+                let bridge = bridge.clone();
+                async move |notification: acp::CancelNotification, _connection| {
+                    bridge.cancel(notification).await
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_to(Stdio::new())
+        .await?;
+    Ok(())
+}
+
+fn respond<T: agent_client_protocol::JsonRpcResponse>(
+    responder: v1::Responder<T>,
+    result: BridgeResult<T>,
+) -> agent_client_protocol::Result<()> {
+    match result {
+        Ok(response) => responder.respond(response),
+        Err(error) => responder.respond_with_error(error),
+    }
+}
+
+fn internal(error: impl ToString) -> AcpError {
+    AcpError::new(ErrorCode::INTERNAL_ERROR, error.to_string())
+}
+
+fn invalid(message: impl Into<String>) -> AcpError {
+    AcpError::new(ErrorCode::INVALID_PARAMS, message.into())
+}
+
+fn rpc_error(error: ErrorObject, session_id: Option<&str>) -> AcpError {
+    if error.code == ErrorObject::NOT_FOUND
+        && let Some(session_id) = session_id
+    {
+        return acp::Error::session_not_found(session_id.to_owned()).into();
+    }
+    let mut converted = AcpError::new(ErrorCode::new(error.code as i32), error.message);
+    converted.data = error.data;
+    converted
+}
+
+async fn rpc_call<T: DeserializeOwned>(
+    rpc: &RpcClient,
+    method_name: &str,
+    params: impl serde::Serialize,
+    session_id: &str,
+) -> BridgeResult<T> {
+    rpc.call(method_name, params)
+        .await
+        .map_err(|error| rpc_error(error, Some(session_id)))
+}
+
+impl Bridge {
+    async fn initialize(&self, request: acp::InitializeRequest) -> BridgeResult<acp::InitializeResponse> {
+        *self
+            .client_capabilities
+            .lock()
+            .expect("client capabilities mutex poisoned") = request.client_capabilities;
+        let capabilities = acp::AgentCapabilities::new()
+            .load_session(true)
+            .prompt_capabilities(acp::PromptCapabilities::new().image(true).embedded_context(true))
+            .session_capabilities(
+                acp::SessionCapabilities::new()
+                    .list(acp::SessionListCapabilities::new())
+                    .delete(acp::SessionDeleteCapabilities::new())
+                    .title(acp::SessionTitleCapabilities::new())
+                    .resume(acp::SessionResumeCapabilities::new())
+                    .close(acp::SessionCloseCapabilities::new()),
+            );
+        Ok(acp::InitializeResponse::new(ProtocolVersion::V1)
+            .agent_capabilities(capabilities)
+            .agent_info(acp::Implementation::new("rholet", env!("CARGO_PKG_VERSION")).title("Rholet")))
+    }
+
+    async fn new_session(
+        &self,
+        request: acp::NewSessionRequest,
+        connection: v1::ConnectionTo<Client>,
+    ) -> BridgeResult<acp::NewSessionResponse> {
+        validate_setup(
+            &request.mcp_servers,
+            &request.additional_directories,
+            request.system_prompt.is_some(),
+            !request.config_options.is_empty(),
+        )?;
+        if !request.cwd.is_absolute() {
+            return Err(invalid("cwd must be an absolute path"));
+        }
+        if matches!(self.endpoint, Endpoint::Local(_)) && !request.cwd.is_dir() {
+            return Err(invalid(format!(
+                "cwd does not name a directory: {}",
+                request.cwd.display()
+            )));
+        }
+        let cwd = request
+            .cwd
+            .to_str()
+            .ok_or_else(|| invalid("cwd is not valid UTF-8"))?
+            .to_owned();
+        let broker = self.endpoint.connect().await.map_err(internal)?;
+        let session_id = broker
+            .create(method::CreateParams {
+                cwd: Some(cwd),
+                model: None,
+                title: None,
+                parent: None,
+            })
+            .await
+            .map_err(|error| rpc_error(error, None))?;
+        let (handle, _snapshot) = self
+            .attach(session_id.as_str(), connection.clone(), false)
+            .await?;
+        send_commands(&handle, connection).await;
+        Ok(acp::NewSessionResponse::new(handle.id.clone()))
+    }
+
+    async fn load_session(
+        &self,
+        request: acp::LoadSessionRequest,
+        connection: v1::ConnectionTo<Client>,
+    ) -> BridgeResult<acp::LoadSessionResponse> {
+        validate_setup(
+            &request.mcp_servers,
+            &request.additional_directories,
+            request.system_prompt.is_some(),
+            !request.config_options.is_empty(),
+        )?;
+        self.validate_existing_session(request.session_id.0.as_ref(), &request.cwd)
+            .await?;
+        let (handle, _snapshot) = self
+            .attach(request.session_id.0.as_ref(), connection.clone(), true)
+            .await?;
+        send_commands(&handle, connection).await;
+        Ok(acp::LoadSessionResponse::new())
+    }
+
+    async fn resume_session(
+        &self,
+        request: acp::ResumeSessionRequest,
+        connection: v1::ConnectionTo<Client>,
+    ) -> BridgeResult<acp::ResumeSessionResponse> {
+        validate_setup(
+            &request.mcp_servers,
+            &request.additional_directories,
+            request.system_prompt.is_some(),
+            !request.config_options.is_empty(),
+        )?;
+        self.validate_existing_session(request.session_id.0.as_ref(), &request.cwd)
+            .await?;
+        let (handle, _snapshot) = self
+            .attach(request.session_id.0.as_ref(), connection.clone(), false)
+            .await?;
+        send_commands(&handle, connection).await;
+        Ok(acp::ResumeSessionResponse::new())
+    }
+
+    async fn list_sessions(
+        &self,
+        request: acp::ListSessionsRequest,
+    ) -> BridgeResult<acp::ListSessionsResponse> {
+        if request.cursor.is_some() {
+            return Err(invalid("unexpected session list cursor"));
+        }
+        let broker = self.endpoint.connect().await.map_err(internal)?;
+        let summaries = broker.list().await.map_err(|error| rpc_error(error, None))?;
+        let sessions = summaries
+            .into_iter()
+            .filter(|summary| {
+                request
+                    .cwd
+                    .as_ref()
+                    .is_none_or(|cwd| cwd.as_os_str().as_encoded_bytes() == summary.meta.cwd.as_bytes())
+            })
+            .map(|summary| {
+                acp::SessionInfo::new(summary.meta.id.to_string(), summary.meta.cwd).title(summary.meta.title)
+            })
+            .collect();
+        let mut response = acp::ListSessionsResponse::new(sessions);
+        response.next_cursor = None;
+        Ok(response)
+    }
+
+    async fn close_session(
+        &self,
+        request: acp::CloseSessionRequest,
+    ) -> BridgeResult<acp::CloseSessionResponse> {
+        let id = request.session_id.0.as_ref();
+        let broker = self.endpoint.connect().await.map_err(internal)?;
+        broker
+            .stop(id)
+            .await
+            .map_err(|error| rpc_error(error, Some(id)))?;
+        self.sessions.lock().await.remove(id);
+        Ok(acp::CloseSessionResponse::new())
+    }
+
+    async fn delete_session(
+        &self,
+        request: acp::DeleteSessionRequest,
+    ) -> BridgeResult<acp::DeleteSessionResponse> {
+        let id = request.session_id.0.as_ref();
+        let broker = self.endpoint.connect().await.map_err(internal)?;
+        broker
+            .delete(id)
+            .await
+            .map_err(|error| rpc_error(error, Some(id)))?;
+        self.sessions.lock().await.remove(id);
+        Ok(acp::DeleteSessionResponse::new())
+    }
+
+    async fn set_session_title(
+        &self,
+        request: acp::SetSessionTitleRequest,
+        connection: v1::ConnectionTo<Client>,
+    ) -> BridgeResult<acp::SetSessionTitleResponse> {
+        let id = request.session_id.0.as_ref();
+        let title = request.title.clone();
+        if title.trim().is_empty() {
+            return Err(invalid("the session title is empty"));
+        }
+        let (handle, _snapshot) = self.attach(id, connection, false).await?;
+        rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"title": title}), id).await?;
+        Ok(acp::SetSessionTitleResponse::new(title))
+    }
+
+    async fn prompt(
+        &self,
+        request: acp::PromptRequest,
+        connection: v1::ConnectionTo<Client>,
+    ) -> BridgeResult<acp::PromptResponse> {
+        let id = request.session_id.0.as_ref();
+        let (handle, _snapshot) = self.attach(id, connection.clone(), false).await?;
+        let (text, images) = prompt_input(request.prompt)?;
+        let result: method::PromptResult = rpc_call(
+            &handle.rpc,
+            session::PROMPT,
+            method::PromptParams { text, images },
+            id,
+        )
+        .await?;
+        let (prompt_id, command_text) = match result {
+            method::PromptResult::Queued { prompt_id } => (Some(prompt_id), None),
+            method::PromptResult::Command { output, .. } => (None, Some(output)),
+        };
+        if let Some(output) = command_text {
+            send_message_chunk(&connection, id, Role::Assistant, &output)?;
+            return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
+        }
+        let wait: method::WaitResult =
+            rpc_call(&handle.rpc, session::WAIT, method::WaitParams { prompt_id }, id).await?;
+        let snapshot: Snapshot = rpc_call(&handle.rpc, session::GET, json!({}), id).await?;
+        wait_for_seq(&handle, snapshot.seq).await;
+        match wait.outcome {
+            Some(TurnOutcome::Completed) => Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
+            Some(TurnOutcome::Cancelled) => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
+            Some(TurnOutcome::Incomplete { reason }) => match reason.as_str() {
+                "max_tokens" => Ok(acp::PromptResponse::new(acp::StopReason::MaxTokens)),
+                "max_steps" => Ok(acp::PromptResponse::new(acp::StopReason::MaxTurnRequests)),
+                _ => Err(internal(format!("the turn is incomplete: {reason}"))),
+            },
+            Some(TurnOutcome::Interrupted) => Err(internal("the turn was interrupted")),
+            Some(TurnOutcome::Failed { error }) => Err(internal(error)),
+            None => Err(internal("the turn ended without an outcome")),
+        }
+    }
+
+    async fn cancel(&self, notification: acp::CancelNotification) -> agent_client_protocol::Result<()> {
+        let id = notification.session_id.0.to_string();
+        let handle = { self.sessions.lock().await.get(&id).cloned() };
+        if let Some(handle) = handle {
+            let _: Value = rpc_call(&handle.rpc, session::CANCEL, json!({"clear_queue": true}), &id).await?;
+        }
+        Ok(())
+    }
+
+    async fn validate_existing_session(&self, id: &str, cwd: &std::path::Path) -> BridgeResult<()> {
+        let broker = self.endpoint.connect().await.map_err(internal)?;
+        let summaries = broker.list().await.map_err(|error| rpc_error(error, None))?;
+        let Some(summary) = summaries.iter().find(|summary| summary.meta.id.as_str() == id) else {
+            return Err(acp::Error::session_not_found(id.to_owned()).into());
+        };
+        if !cwd.is_absolute() {
+            return Err(invalid("cwd must be an absolute path"));
+        }
+        if std::path::Path::new(&summary.meta.cwd) != cwd {
+            return Err(invalid(format!(
+                "session cwd is {}, not {}",
+                summary.meta.cwd,
+                cwd.display()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn attach(
+        &self,
+        id: &str,
+        connection: v1::ConnectionTo<Client>,
+        replay: bool,
+    ) -> BridgeResult<(Arc<SessionHandle>, Snapshot)> {
+        if let Some(handle) = self.sessions.lock().await.get(id).cloned() {
+            let snapshot: Snapshot = rpc_call(&handle.rpc, session::GET, json!({}), id).await?;
+            if replay {
+                replay_history(&handle.rpc, &snapshot, &connection).await?;
+            }
+            return Ok((handle, snapshot));
+        }
+
+        let broker = self.endpoint.connect().await.map_err(internal)?;
+        let connection_to_session = broker
+            .attach(id)
+            .await
+            .map_err(|error| rpc_error(error, Some(id)))?;
+        let live = Live::subscribe(&connection_to_session.rpc)
+            .await
+            .map_err(|error| rpc_error(error, Some(id)))?;
+        let snapshot = live.0.clone();
+        let rholet_client::SessionConnection {
+            id: _,
+            rpc,
+            notifications,
+        } = connection_to_session;
+        let (seq, _) = watch::channel(snapshot.seq);
+        let handle = Arc::new(SessionHandle {
+            id: id.to_owned(),
+            rpc,
+            seq,
+        });
+        self.sessions.lock().await.insert(id.to_owned(), handle.clone());
+        if replay {
+            replay_history(&handle.rpc, &snapshot, &connection).await?;
+        }
+        tokio::spawn(forward_events(
+            id.to_owned(),
+            handle.clone(),
+            notifications,
+            live,
+            connection.clone(),
+            self.client_capabilities.clone(),
+            self.sessions.clone(),
+        ));
+        for approval in &snapshot.state.approvals {
+            spawn_permission(
+                connection.clone(),
+                id.to_owned(),
+                approval.clone(),
+                handle.rpc.clone(),
+            );
+        }
+        Ok((handle, snapshot))
+    }
+}
+
+async fn forward_events(
+    id: String,
+    handle: Arc<SessionHandle>,
+    notifications: tokio::sync::mpsc::Receiver<rholet_client::Notification>,
+    mut live: Live,
+    connection: v1::ConnectionTo<Client>,
+    client_capabilities: Arc<Mutex<acp::ClientCapabilities>>,
+    sessions: Arc<AsyncMutex<HashMap<String, Arc<SessionHandle>>>>,
+) {
+    let mut notifications = notifications;
+    while let Some(notification) = notifications.recv().await {
+        if notification.method != notification::EVENT {
+            continue;
+        }
+        let Ok(envelope) = serde_json::from_value::<EventEnvelope>(notification.params) else {
+            continue;
+        };
+        live.apply(&envelope);
+        if let Err(error) = forward_event(
+            &connection,
+            &id,
+            &envelope.event,
+            &live.0,
+            &handle.rpc,
+            &client_capabilities,
+        ) {
+            eprintln!("rh acp: cannot forward an update: {error}");
+            break;
+        }
+        handle.seq.send_replace(envelope.seq);
+    }
+    let mut sessions = sessions.lock().await;
+    if sessions
+        .get(&id)
+        .is_some_and(|current| Arc::ptr_eq(current, &handle))
+    {
+        sessions.remove(&id);
+    }
+}
+
+async fn wait_for_seq(handle: &Arc<SessionHandle>, target: u64) {
+    let mut rx = handle.seq.subscribe();
+    while *rx.borrow() < target {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn send_commands(handle: &Arc<SessionHandle>, connection: v1::ConnectionTo<Client>) {
+    let id = handle.id.clone();
+    let rpc = handle.rpc.clone();
+    tokio::spawn(async move {
+        let commands: Vec<CommandInfo> = match rpc.call(session::COMMAND_LIST, json!({})).await {
+            Ok(commands) => commands,
+            Err(_) => return,
+        };
+        let commands = commands
+            .into_iter()
+            .map(|command| {
+                let mut available = acp::AvailableCommand::new(command.name, command.description);
+                available.input = None;
+                available
+            })
+            .collect();
+        let _ = notify(
+            &connection,
+            &id,
+            acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(commands)),
+        );
+    });
+}
+
+fn spawn_permission(
+    connection: v1::ConnectionTo<Client>,
+    session_id: String,
+    approval: Approval,
+    rpc: RpcClient,
+) {
+    tokio::spawn(async move {
+        let mut title = approval.title.clone();
+        for detail in [&approval.detail, &approval.reason] {
+            if !detail.is_empty() {
+                title.push('\n');
+                title.push_str(detail);
+            }
+        }
+        let tool_call_id = approval
+            .call_id
+            .as_ref()
+            .map_or_else(|| approval.id.to_string(), ToString::to_string);
+        let fields = acp::ToolCallUpdateFields::new()
+            .title(title)
+            .kind(acp::ToolKind::Other);
+        let options = vec![
+            acp::PermissionOption::new("deny", "Deny", acp::PermissionOptionKind::RejectOnce),
+            acp::PermissionOption::new("allow", "Allow once", acp::PermissionOptionKind::AllowOnce),
+            acp::PermissionOption::new(
+                "allow_always",
+                "Always allow",
+                acp::PermissionOptionKind::AllowAlways,
+            ),
+        ];
+        let request = acp::RequestPermissionRequest::new(
+            session_id,
+            acp::ToolCallUpdate::new(tool_call_id, fields),
+            options,
+        );
+        let result = connection.send_request(request).block_task().await;
+        let decision = match result {
+            Ok(response) => match response.outcome {
+                acp::RequestPermissionOutcome::Selected(selected) => match selected.option_id.0.as_ref() {
+                    "allow" => Decision::Allow,
+                    "allow_always" => Decision::AllowAlways,
+                    _ => Decision::Deny,
+                },
+                acp::RequestPermissionOutcome::Cancelled => Decision::Deny,
+                _ => Decision::Deny,
+            },
+            Err(_) => Decision::Deny,
+        };
+        let _: Result<Value, ErrorObject> = rpc
+            .call(
+                session::APPROVAL_RESPOND,
+                json!({"approval_id": approval.id, "decision": decision}),
+            )
+            .await;
+    });
+}
+
+fn forward_event(
+    connection: &v1::ConnectionTo<Client>,
+    id: &str,
+    event: &Event,
+    snapshot: &Snapshot,
+    rpc: &RpcClient,
+    client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>,
+) -> BridgeResult<()> {
+    match event {
+        Event::MessageDelta { kind, text, .. } => {
+            let update = match kind {
+                DeltaKind::Thinking => acp::SessionUpdate::AgentThoughtChunk(content_chunk_text(text)),
+                _ => acp::SessionUpdate::AgentMessageChunk(content_chunk_text(text)),
+            };
+            notify(connection, id, update)
+        }
+        Event::ToolStarted { run } => notify_tool_call(connection, id, run),
+        Event::ToolStatusChanged { call_id, status } => {
+            if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
+                notify_tool_update(connection, id, run, Some(*status))
+            } else {
+                Ok(())
+            }
+        }
+        Event::ToolOutput { call_id, .. } => {
+            if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
+                notify_tool_update(connection, id, run, None)
+            } else {
+                Ok(())
+            }
+        }
+        Event::ToolFinished { call_id, .. } => {
+            if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
+                notify_tool_update(connection, id, run, None)
+            } else {
+                Ok(())
+            }
+        }
+        Event::ApprovalRequested { approval } => {
+            spawn_permission(connection.clone(), id.to_owned(), approval.clone(), rpc.clone());
+            Ok(())
+        }
+        Event::SessionUpdated { title, .. } => {
+            if let Some(title) = title {
+                notify(
+                    connection,
+                    id,
+                    acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().title(title.clone())),
+                )
+            } else {
+                Ok(())
+            }
+        }
+        Event::Notice { notice } => {
+            let notices = client_supports_notices(client_capabilities);
+            if notices {
+                let severity = match notice.level {
+                    NoticeLevel::Info => acp::NoticeSeverity::Info,
+                    NoticeLevel::Warning => acp::NoticeSeverity::Warning,
+                    NoticeLevel::Error => acp::NoticeSeverity::Error,
+                };
+                notify(
+                    connection,
+                    id,
+                    acp::SessionUpdate::Notice(acp::Notice::new(severity, notice.text.clone())),
+                )
+            } else if notice.level == NoticeLevel::Error {
+                send_message_chunk(connection, id, Role::Assistant, &notice.text)
+            } else {
+                Ok(())
+            }
+        }
+        Event::PersistenceFailed { error } => send_message_chunk(
+            connection,
+            id,
+            Role::Assistant,
+            &format!("persistence failed: {error}"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn client_supports_notices(client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>) -> bool {
+    client_capabilities
+        .lock()
+        .expect("client capabilities mutex poisoned")
+        .session
+        .as_ref()
+        .is_some_and(|session| session.notices.is_some())
+}
+
+async fn replay_history(
+    rpc: &RpcClient,
+    snapshot: &Snapshot,
+    connection: &v1::ConnectionTo<Client>,
+) -> BridgeResult<()> {
+    let id = snapshot.state.meta.id.as_str();
+    let mut pages = Vec::new();
+    let mut before = snapshot.history_before.clone();
+    while let Some(cursor) = before {
+        let page: rholet_protocol::HistoryPage =
+            rpc_call(rpc, session::HISTORY, json!({"before": cursor, "limit": 100}), id).await?;
+        before = page.next_before.clone();
+        pages.push(page);
+    }
+
+    let mut sent_tools = HashSet::new();
+    for page in pages.iter().rev() {
+        replay_messages(connection, id, &page.messages, &page.tools, &mut sent_tools)?;
+    }
+    replay_messages(
+        connection,
+        id,
+        &snapshot.state.messages,
+        &snapshot.state.tools,
+        &mut sent_tools,
+    )?;
+    if let Some(title) = &snapshot.state.meta.title {
+        notify(
+            connection,
+            id,
+            acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().title(title.clone())),
+        )?;
+    }
+    Ok(())
+}
+
+fn replay_messages(
+    connection: &v1::ConnectionTo<Client>,
+    session_id: &str,
+    messages: &[rholet_protocol::ChatMessage],
+    tools: &[ToolRun],
+    sent_tools: &mut HashSet<String>,
+) -> BridgeResult<()> {
+    for message in messages {
+        for block in &message.blocks {
+            if let Block::ToolCall { id, .. } = block {
+                if sent_tools.insert(id.to_string())
+                    && let Some(run) = tools.iter().find(|run| &run.call_id == id)
+                {
+                    notify_tool_call(connection, session_id, run)?;
+                }
+                continue;
+            }
+            if let Some(content) = rholet_content(block) {
+                let update = match message.role {
+                    Role::User => acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(content)),
+                    _ if matches!(block, Block::Thinking { .. }) => {
+                        acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(content))
+                    }
+                    _ => acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(content)),
+                };
+                notify(connection, session_id, update)?;
+            }
+        }
+    }
+    for run in tools {
+        if !run.status.is_finished() && sent_tools.insert(run.call_id.to_string()) {
+            notify_tool_call(connection, session_id, run)?;
+        }
+    }
+    Ok(())
+}
+
+fn rholet_content(block: &Block) -> Option<acp::ContentBlock> {
+    match block {
+        Block::Text { text } => Some(acp::ContentBlock::Text(acp::TextContent::new(text.clone()))),
+        Block::Thinking { text, .. } => Some(acp::ContentBlock::Text(acp::TextContent::new(text.clone()))),
+        Block::Image { media_type, data } => Some(acp::ContentBlock::Image(acp::ImageContent::new(
+            data.clone(),
+            media_type.clone(),
+        ))),
+        Block::ToolCall { .. } => None,
+    }
+}
+
+fn content_chunk_text(text: &str) -> acp::ContentChunk {
+    acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text.to_owned())))
+}
+
+fn send_message_chunk(
+    connection: &v1::ConnectionTo<Client>,
+    id: &str,
+    role: Role,
+    text: &str,
+) -> BridgeResult<()> {
+    let update = match role {
+        Role::User => acp::SessionUpdate::UserMessageChunk(content_chunk_text(text)),
+        _ => acp::SessionUpdate::AgentMessageChunk(content_chunk_text(text)),
+    };
+    notify(connection, id, update)
+}
+
+fn notify(connection: &v1::ConnectionTo<Client>, id: &str, update: acp::SessionUpdate) -> BridgeResult<()> {
+    connection.send_notification(acp::SessionNotification::new(id.to_owned(), update))
+}
+
+fn tool_kind(name: &str, input: &Value) -> acp::ToolKind {
+    match name {
+        "read" => acp::ToolKind::Read,
+        "write" | "edit" => acp::ToolKind::Edit,
+        "ls" | "glob" | "grep" => acp::ToolKind::Search,
+        "bash" => acp::ToolKind::Execute,
+        "mcp__ide__getDiagnostics" => acp::ToolKind::Other,
+        _ if input.get("url").is_some() => acp::ToolKind::Fetch,
+        _ => acp::ToolKind::Other,
+    }
+}
+
+fn tool_status(status: &ToolStatus) -> acp::ToolCallStatus {
+    match status {
+        ToolStatus::Completed => acp::ToolCallStatus::Completed,
+        ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Cancelled | ToolStatus::Interrupted => {
+            acp::ToolCallStatus::Failed
+        }
+        ToolStatus::Pending | ToolStatus::AwaitingApproval => acp::ToolCallStatus::Pending,
+        ToolStatus::Running => acp::ToolCallStatus::InProgress,
+    }
+}
+
+fn locations(run: &ToolRun) -> Vec<acp::ToolCallLocation> {
+    let input = &run.input;
+    let path = input
+        .get("path")
+        .or_else(|| input.get("file_path"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            input
+                .get("pattern")
+                .and_then(|_| input.get("root"))
+                .and_then(Value::as_str)
+        });
+    path.map(|path| vec![acp::ToolCallLocation::new(path)])
+        .unwrap_or_default()
+}
+
+fn tool_content(run: &ToolRun) -> Vec<acp::ToolCallContent> {
+    let mut content = Vec::new();
+    for block in &run.content {
+        match block {
+            Block::Text { text } | Block::Thinking { text, .. } => {
+                content.push(acp::ToolCallContent::Content(acp::Content::new(
+                    acp::ContentBlock::Text(acp::TextContent::new(text.clone())),
+                )))
+            }
+            Block::Image { media_type, data } => {
+                content.push(acp::ToolCallContent::Content(acp::Content::new(
+                    acp::ContentBlock::Image(acp::ImageContent::new(data.clone(), media_type.clone())),
+                )))
+            }
+            Block::ToolCall { .. } => {}
+        }
+    }
+    if content.is_empty() && !run.output.is_empty() {
+        content.push(acp::ToolCallContent::Content(acp::Content::new(
+            acp::ContentBlock::Text(acp::TextContent::new(run.output.clone())),
+        )));
+    }
+    content
+}
+
+fn notify_tool_call(connection: &v1::ConnectionTo<Client>, id: &str, run: &ToolRun) -> BridgeResult<()> {
+    let call = acp::ToolCall::new(run.call_id.to_string(), run.title.clone())
+        .name(run.name.clone())
+        .kind(tool_kind(&run.name, &run.input))
+        .status(tool_status(&run.status))
+        .content(tool_content(run))
+        .locations(locations(run))
+        .raw_input(run.input.clone());
+    notify(connection, id, acp::SessionUpdate::ToolCall(call))
+}
+
+fn notify_tool_update(
+    connection: &v1::ConnectionTo<Client>,
+    id: &str,
+    run: &ToolRun,
+    status: Option<ToolStatus>,
+) -> BridgeResult<()> {
+    let mut fields = acp::ToolCallUpdateFields::new()
+        .title(run.title.clone())
+        .name(run.name.clone())
+        .kind(tool_kind(&run.name, &run.input))
+        .content(tool_content(run))
+        .locations(locations(run))
+        .raw_input(run.input.clone());
+    let status = status.unwrap_or(run.status);
+    fields = fields.status(tool_status(&status));
+    notify(
+        connection,
+        id,
+        acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(run.call_id.to_string(), fields)),
+    )
+}
+
+fn validate_setup(
+    mcp_servers: &[acp::McpServer],
+    additional_directories: &[std::path::PathBuf],
+    has_system_prompt: bool,
+    has_config_options: bool,
+) -> BridgeResult<()> {
+    if !mcp_servers.is_empty() {
+        return Err(invalid("per-session MCP servers are not supported yet"));
+    }
+    if !additional_directories.is_empty() {
+        return Err(invalid("additional directories are not supported"));
+    }
+    if has_system_prompt {
+        return Err(invalid("per-session system prompts are not supported"));
+    }
+    if has_config_options {
+        return Err(invalid("session config options are not supported"));
+    }
+    Ok(())
+}
+
+fn prompt_input(prompt: Vec<acp::ContentBlock>) -> BridgeResult<(String, Vec<method::ImageInput>)> {
+    let mut text = Vec::new();
+    let mut images = Vec::new();
+    for block in prompt {
+        match block {
+            acp::ContentBlock::Text(content) => text.push(content.text),
+            acp::ContentBlock::Image(image) => images.push(method::ImageInput {
+                media_type: image.mime_type,
+                data: image.data,
+            }),
+            acp::ContentBlock::ResourceLink(link) => {
+                let mut line = format!("Resource: {} ({})", link.name, link.uri);
+                if let Some(description) = link.description {
+                    line.push_str(&format!("\n{description}"));
+                }
+                text.push(line);
+            }
+            acp::ContentBlock::Resource(resource) => match resource.resource {
+                acp::EmbeddedResourceResource::TextResourceContents(contents) => {
+                    text.push(format!("Resource: {}\n{}", contents.uri, contents.text));
+                }
+                acp::EmbeddedResourceResource::BlobResourceContents(contents) => {
+                    if contents
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|mime| mime.starts_with("image/"))
+                    {
+                        images.push(method::ImageInput {
+                            media_type: contents.mime_type.unwrap_or_else(|| "image/png".into()),
+                            data: contents.blob,
+                        });
+                    } else {
+                        text.push(format!("Resource: {} (binary embedded resource)", contents.uri));
+                    }
+                }
+                _ => return Err(invalid("unsupported embedded resource")),
+            },
+            acp::ContentBlock::Audio(_) => return Err(invalid("audio prompts are not supported")),
+            _ => return Err(invalid("unsupported prompt content")),
+        }
+    }
+    Ok((text.join("\n\n"), images))
+}

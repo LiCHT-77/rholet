@@ -1,4 +1,5 @@
 mod account;
+mod acp;
 mod args;
 mod plugin;
 mod run;
@@ -189,6 +190,7 @@ async fn dispatch(args: Args) -> Result<ExitCode> {
                 broker.delete(&session).await?;
             }
         }
+        Some(Command::Acp) => acp::run(endpoint.clone()).await?,
         Some(Command::Connect { session }) => connect(&endpoint, session).await?,
         Some(Command::Serve { listen, print_token }) => {
             ensure_local("rh serve")?;
