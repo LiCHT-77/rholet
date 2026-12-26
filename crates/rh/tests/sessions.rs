@@ -428,3 +428,89 @@ async fn the_list_is_as_current_as_the_sessions() {
         client.until_idle().await;
     }
 }
+
+#[tokio::test]
+async fn model_turn_and_tool_telemetry_are_recorded_without_content() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .ask(r#"call write {"path": "telemetry.txt", "content": "secret telemetry content"}"#)
+        .await;
+
+    let path = home.paths().telemetry_file(&id);
+    eventually("the turn telemetry settles", async || {
+        std::fs::read_to_string(&path).is_ok_and(|text| text.contains("\"name\":\"rholet.turn\""))
+    })
+    .await;
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let spans: Vec<_> = lines.iter().filter(|line| line["type"] == "span").collect();
+    let turn = spans
+        .iter()
+        .find(|span| span["name"] == "rholet.turn")
+        .expect("a turn span");
+    assert_eq!(turn["attributes"]["outcome"], "completed");
+    assert_eq!(turn["status"]["status"], "ok");
+
+    let requests: Vec<_> = spans
+        .iter()
+        .filter(|span| span["name"] == "rholet.ai.request")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|span| span["parentId"] == turn["id"] && span["traceId"] == turn["traceId"])
+    );
+    assert!(requests.iter().all(|span| {
+        span["attributes"]["provider"] == "anthropic"
+            && span["attributes"]["api"] == "anthropic-messages"
+            && span["attributes"]["model"] == "test"
+    }));
+    assert_eq!(requests[0]["attributes"]["stop"], "toolUse");
+    assert_eq!(requests[1]["attributes"]["stop"], "stop");
+    assert_eq!(requests[0]["attributes"]["response.id"], "msg_test");
+    assert_eq!(requests[0]["attributes"]["usage.input"], 10);
+    assert_eq!(requests[0]["attributes"]["usage.output"], 7);
+    assert!(requests.iter().all(|span| {
+        span["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == "rholet.ai.first_chunk")
+    }));
+    assert!(
+        requests[0]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["name"] == "rholet.ai.block" && event["attributes"]["type"] == "tool_call")
+    );
+
+    let tool = spans
+        .iter()
+        .find(|span| span["name"] == "rholet.tool")
+        .expect("a tool span");
+    assert_eq!(tool["parentId"], turn["id"]);
+    assert_eq!(tool["attributes"]["tool"], "write");
+    assert_eq!(tool["attributes"]["status"], "completed");
+    assert!(tool["attributes"]["output.chars"].as_u64().unwrap() > 0);
+
+    let metrics: Vec<_> = lines.iter().filter(|line| line["type"] == "metric").collect();
+    for name in [
+        "rholet.ai.request.duration",
+        "rholet.ai.first_chunk.duration",
+        "rholet.ai.tokens",
+    ] {
+        assert!(
+            metrics.iter().any(|metric| metric["name"] == name),
+            "missing {name}"
+        );
+    }
+    assert!(!raw.contains("secret telemetry content"));
+    assert!(!raw.contains("telemetry.txt"));
+}

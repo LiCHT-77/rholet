@@ -81,6 +81,7 @@ async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
     switch (event.type) {
       case "message_start": {
         const usage = event.message.usage;
+        if (typeof event.message.id === "string") yield { type: "response", id: event.message.id };
         yield {
           type: "usage",
           input_tokens: usage.input_tokens ?? 0,
@@ -154,6 +155,7 @@ export default definePlugin((rholet) => {
 
   rholet.providers.register({
     id: PROVIDER,
+    api: "anthropic-messages",
     async *stream(request: ProviderRequest, { signal }) {
       const response = await rholet.http.fetch(`${base_url}/v1/messages`, {
         method: "POST",

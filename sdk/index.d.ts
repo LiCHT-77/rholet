@@ -266,6 +266,7 @@ export type StreamEvent =
   /** Closes the open thinking block with data to send back on later requests. */
   | { type: "thinking_data"; provider_data: any }
   | { type: "tool_call"; id: string; name: string; input: any }
+  | { type: "response"; id: string }
   | ({ type: "usage" } & Partial<Usage>)
   | { type: "stop"; reason: string };
 
@@ -310,6 +311,8 @@ export interface Provider {
   id: string;
   /** Machine-wide account sign-in used by `rh login/logout` and `accounts.get`. */
   auth?: ProviderAuth;
+  /** API dialect used by the provider, for example `anthropic-messages` or `openai-completions`. */
+  api?: string;
   /** Errors with `retryable: true` are retried by the agent loop. */
   stream(request: ProviderRequest, options: { signal: AbortSignal }): AsyncIterable<StreamEvent>;
   /** Model names without the provider prefix. */

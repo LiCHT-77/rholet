@@ -2,6 +2,7 @@ use crate::{
     hub::{Hub, Outbox},
     plugins::load_config,
     session::{Session, write_index},
+    telemetry::Telemetry,
 };
 use anyhow::{Context, Result, bail};
 use rholet_client::{LocalBroker, Wire, broker::StartReport, rpc::answer};
@@ -62,6 +63,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
     let last = events.last().expect("a folded journal has events");
 
     let (flushes, due) = tokio::sync::mpsc::unbounded_channel();
+    let telemetry = Telemetry::open(&paths.telemetry_file(id));
     let session = Arc::new(Session {
         hub: Hub::new(state, journal, last),
         broker: LocalBroker::new(paths.clone(), exe),
@@ -81,6 +83,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         flushes,
         listening: Notify::new(),
         shutdown: CancellationToken::new(),
+        telemetry,
         paths,
     });
     tokio::spawn(session.clone().publish_outputs(due));

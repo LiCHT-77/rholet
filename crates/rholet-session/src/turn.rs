@@ -1,4 +1,7 @@
-use crate::session::{ActiveTurn, Session, Stream};
+use crate::{
+    session::{ActiveTurn, ModelTelemetry, Session, Stream},
+    telemetry::{ErrorStatus, SpanStatus, attrs, bounded_error, utf16_len},
+};
 use rholet_plugin::{PluginError, host::OpResult, registry::Kind};
 use rholet_protocol::{Block, ChatMessage, Event, MessageId, Role, ToolStatus, TurnId, TurnOutcome, now_ms};
 use serde::Deserialize;
@@ -27,13 +30,8 @@ struct OpenStream<'a> {
 }
 
 impl OpenStream<'_> {
-    fn take(&self) -> Option<ChatMessage> {
-        self.session
-            .streams
-            .lock()
-            .unwrap()
-            .remove(&self.id)
-            .map(|s| s.message)
+    fn take(&self) -> Option<Stream> {
+        self.session.streams.lock().unwrap().remove(&self.id)
     }
 }
 
@@ -76,6 +74,7 @@ impl Session {
             id: id.clone(),
             cancel: cancel.clone(),
         });
+        let telemetry = self.telemetry.start_turn(&id);
         let result = self.drive(&id, &cancel).await;
         let cancelled = cancel.is_cancelled();
         cancel.cancel();
@@ -87,20 +86,27 @@ impl Session {
         };
         self.settle_calls(ToolStatus::Cancelled, "the turn ended before this call ran");
         *self.turn.lock().unwrap() = None;
-        if let Err(error) = self.hub.commit(Event::TurnFinished {
+        let journal_error = match self.hub.commit(Event::TurnFinished {
             turn_id: id.clone(),
             outcome: outcome.clone(),
         }) {
-            tracing::error!("cannot finish the turn in the journal: {error}");
-            return;
+            Ok(_) => None,
+            Err(error) => {
+                tracing::error!("cannot finish the turn in the journal: {error}");
+                Some(error)
+            }
+        };
+        if journal_error.is_none() {
+            let _ = self
+                .run_hooks(
+                    "turn.after",
+                    json!({"turn_id": id, "outcome": outcome}),
+                    &self.shutdown,
+                )
+                .await;
         }
-        let _ = self
-            .run_hooks(
-                "turn.after",
-                json!({"turn_id": id, "outcome": outcome}),
-                &self.shutdown,
-            )
-            .await;
+        finish_turn(telemetry, &outcome, journal_error.as_deref());
+        self.telemetry.end_turn(&id);
     }
 
     async fn drive(self: &Arc<Self>, id: &TurnId, cancel: &CancellationToken) -> OpResult<()> {
@@ -213,10 +219,26 @@ impl Session {
             model = patched["model"].as_str().unwrap_or(&model).to_owned();
             request = serde_json::from_value(patched.take())?;
         }
-        let (provider, name) = model
+        let (provider_name, name) = model
             .split_once('/')
             .ok_or_else(|| PluginError::new(format!("{model} is not written as provider/model")))?;
-        let provider = self.provider(provider).await?;
+        let provider = self.provider(provider_name).await?;
+        let parent = turn_id
+            .as_ref()
+            .and_then(|turn_id| self.telemetry.turn_context(turn_id));
+        let metrics = attrs(json!({
+            "provider": provider_name,
+            "model": name,
+        }));
+        let span = self.telemetry.start_child(
+            parent,
+            "rholet.ai.request",
+            attrs(json!({
+                "provider": provider_name,
+                "api": provider.offer.spec["api"].as_str().unwrap_or(&provider.plugin),
+                "model": name,
+            })),
+        );
 
         let message = ChatMessage {
             id: MessageId::generate(),
@@ -241,32 +263,45 @@ impl Session {
             session: self,
             id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
         };
-        self.streams
-            .lock()
-            .unwrap()
-            .insert(stream.id, Stream { message, live });
+        self.streams.lock().unwrap().insert(
+            stream.id,
+            Stream {
+                message,
+                live,
+                telemetry: ModelTelemetry {
+                    span,
+                    first_chunk_ms: None,
+                    response_id: None,
+                    metrics,
+                },
+            },
+        );
         let args = json!({"stream_id": stream.id, "request": {
             "model": name, "system": request.system, "messages": request.messages, "tools": request.tools,
             "max_tokens": request.max_tokens,
         }});
         let result = self.invoke(&provider, "stream", args, cancel).await;
-        let mut message = stream.take().ok_or_else(PluginError::aborted)?;
+        let stream = stream.take().ok_or_else(PluginError::aborted)?;
+        let mut message = stream.message;
+        let telemetry = stream.telemetry;
         let error = match result {
-            Ok(_) if !message.blocks.is_empty() => {
-                if live {
-                    self.hub
-                        .commit(Event::MessageFinished {
-                            message: message.clone(),
-                        })
-                        .map_err(PluginError::new)?;
-                }
-                return Ok(message);
-            }
-            Ok(_) => PluginError {
+            Ok(_) if !message.blocks.is_empty() => None,
+            Ok(_) => Some(PluginError {
                 retryable: true,
                 ..PluginError::new("the model returned an empty response")
-            },
-            Err(e) => e,
+            }),
+            Err(e) => Some(e),
+        };
+        finish_model(telemetry, &message, error.as_ref());
+        let Some(error) = error else {
+            if live {
+                self.hub
+                    .commit(Event::MessageFinished {
+                        message: message.clone(),
+                    })
+                    .map_err(PluginError::new)?;
+            }
+            return Ok(message);
         };
         if live {
             message
@@ -281,5 +316,137 @@ impl Session {
             self.hub.commit(event).map_err(PluginError::new)?;
         }
         Err(error)
+    }
+}
+
+fn finish_turn(telemetry: crate::telemetry::Span, outcome: &TurnOutcome, journal_error: Option<&str>) {
+    let (kind, detail) = match outcome {
+        TurnOutcome::Completed => ("completed", None),
+        TurnOutcome::Cancelled => ("cancelled", None),
+        TurnOutcome::Interrupted => ("interrupted", None),
+        TurnOutcome::Incomplete { reason } => ("incomplete", Some(("reason", reason.as_str()))),
+        TurnOutcome::Failed { error } => ("failed", Some(("error", error.as_str()))),
+    };
+    let mut end = attrs(json!({"outcome": kind}));
+    if let Some((key, value)) = detail {
+        end.insert(key.into(), bounded_error(value).into());
+    }
+    let error = journal_error.map(|message| ErrorStatus {
+        name: "journal_error".into(),
+        message: bounded_error(message),
+    });
+    let status = match (outcome, error) {
+        (_, Some(error)) => SpanStatus::Error { error: Some(error) },
+        (TurnOutcome::Failed { error }, None) => SpanStatus::Error {
+            error: Some(ErrorStatus {
+                name: "turn_error".into(),
+                message: bounded_error(error),
+            }),
+        },
+        _ => SpanStatus::Ok,
+    };
+    telemetry.finish(end, status);
+}
+
+fn finish_model(mut telemetry: ModelTelemetry, message: &ChatMessage, error: Option<&PluginError>) {
+    for (index, block) in message.blocks.iter().enumerate() {
+        let (kind, chars, tool) = match block {
+            Block::Text { text } => ("text", utf16_len(text), None),
+            Block::Thinking { text, .. } => ("thinking", utf16_len(text), None),
+            Block::ToolCall { name, input, .. } => (
+                "tool_call",
+                serde_json::to_string(input).map_or(0, |input| utf16_len(&input)),
+                Some(name.as_str()),
+            ),
+            Block::Image { .. } => continue,
+        };
+        let mut event = attrs(json!({
+            "type": kind,
+            "index": index,
+            "chars": chars,
+        }));
+        if let Some(tool) = tool {
+            event.insert("tool".into(), tool.into());
+        }
+        telemetry.span.add_event("rholet.ai.block", event);
+    }
+
+    let stop = normalized_stop(message, error);
+    let mut end = attrs(json!({"stop": stop}));
+    if let Some(response_id) = &telemetry.response_id {
+        end.insert("response.id".into(), response_id.clone().into());
+    }
+    if let Some(usage) = message.usage {
+        end.insert("usage.input".into(), usage.input_tokens.into());
+        end.insert("usage.output".into(), usage.output_tokens.into());
+        end.insert("usage.cache_read".into(), usage.cache_read_tokens.into());
+        end.insert("usage.cache_write".into(), usage.cache_write_tokens.into());
+    }
+
+    let mut duration = telemetry.metrics.clone();
+    duration.insert("stop".into(), stop.clone().into());
+    telemetry.span.record_metric(
+        "histogram",
+        "rholet.ai.request.duration",
+        "ms",
+        telemetry.span.elapsed_ms(),
+        duration,
+    );
+    if let Some(first_chunk_ms) = telemetry.first_chunk_ms {
+        telemetry.span.record_metric(
+            "histogram",
+            "rholet.ai.first_chunk.duration",
+            "ms",
+            first_chunk_ms,
+            telemetry.metrics.clone(),
+        );
+    }
+    if let Some(usage) = message.usage {
+        for (kind, value) in [
+            ("input", usage.input_tokens),
+            ("output", usage.output_tokens),
+            ("cache_read", usage.cache_read_tokens),
+            ("cache_write", usage.cache_write_tokens),
+        ] {
+            let mut attributes = telemetry.metrics.clone();
+            attributes.insert("kind".into(), kind.into());
+            telemetry
+                .span
+                .record_metric("counter", "rholet.ai.tokens", "token", value as f64, attributes);
+        }
+    }
+
+    let status = match error {
+        Some(error) if !error.is_abort() => SpanStatus::Error {
+            error: Some(ErrorStatus {
+                name: "provider_error".into(),
+                message: bounded_error(&error.message),
+            }),
+        },
+        _ if stop == "error" => SpanStatus::Error {
+            error: Some(ErrorStatus {
+                name: "provider_error".into(),
+                message: "the provider reported an error".into(),
+            }),
+        },
+        _ => SpanStatus::Ok,
+    };
+    telemetry.span.finish(end, status);
+}
+
+fn normalized_stop(message: &ChatMessage, error: Option<&PluginError>) -> String {
+    if error.is_some_and(PluginError::is_abort) || message.stop_reason.as_deref() == Some("cancelled") {
+        return "aborted".into();
+    }
+    if error.is_some() {
+        return "error".into();
+    }
+    match message.stop_reason.as_deref() {
+        Some("end_turn" | "stop" | "pause_turn" | "stop_sequence") | None => "stop".into(),
+        Some("max_tokens" | "length") => "length".into(),
+        Some("tool_use" | "tool_calls") => "toolUse".into(),
+        Some("cancelled" | "aborted") => "aborted".into(),
+        Some("error" | "refusal" | "sensitive") => "error".into(),
+        Some(other) => other.into(),
     }
 }

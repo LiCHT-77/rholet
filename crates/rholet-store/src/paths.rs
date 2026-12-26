@@ -64,6 +64,9 @@ impl Paths {
     pub fn journal_file(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join("journal.jsonl")
     }
+    pub fn telemetry_file(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join("telemetry.jsonl")
+    }
     pub fn lock_file(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join("lock")
     }

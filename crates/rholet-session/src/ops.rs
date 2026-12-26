@@ -1,4 +1,7 @@
-use crate::session::{Connection, Session};
+use crate::{
+    session::{Connection, Session},
+    telemetry::attrs,
+};
 use futures_util::future::BoxFuture;
 use rholet_auth::ProviderAuth;
 use rholet_client::{RpcClient, check_compatible_session};
@@ -51,6 +54,9 @@ enum StreamEvent {
         id: CallId,
         name: String,
         input: Value,
+    },
+    Response {
+        id: String,
     },
     Usage {
         #[serde(flatten)]
@@ -283,6 +289,18 @@ impl Session {
     fn stream_event(&self, id: u32, event: StreamEvent) -> OpResult<()> {
         let mut streams = self.streams.lock().unwrap();
         let stream = streams.get_mut(&id).ok_or_else(PluginError::aborted)?;
+        if stream.telemetry.first_chunk_ms.is_none() {
+            let elapsed = stream.telemetry.span.elapsed_ms();
+            stream.telemetry.first_chunk_ms = Some(elapsed);
+            stream
+                .telemetry
+                .span
+                .add_event("rholet.ai.first_chunk", attrs(json!({})));
+        }
+        if let StreamEvent::Response { id } = event {
+            stream.telemetry.response_id = Some(id);
+            return Ok(());
+        }
         let message = &mut stream.message;
         let message_id = message.id.clone();
         let live = match event {
@@ -332,6 +350,7 @@ impl Session {
                 message.blocks.push(block.clone());
                 Event::MessageBlock { message_id, block }
             }
+            StreamEvent::Response { .. } => return Ok(()),
             StreamEvent::Usage { usage } => {
                 *message.usage.get_or_insert_default() += usage;
                 return Ok(());

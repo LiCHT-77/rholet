@@ -381,8 +381,8 @@
         list: () => opSync("tools.list"),
       },
       providers: {
-        register: ({ id, auth, stream, models }) =>
-          register("provider", id, { auth: auth ?? null }, {
+        register: ({ id, auth, api, stream, models }) =>
+          register("provider", id, { auth: auth ?? null, api: api ?? null }, {
             stream: async ({ stream_id, request }, signal) => {
               for await (const event of stream(request, { signal })) {
                 signal.throwIfAborted();
