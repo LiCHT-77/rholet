@@ -437,6 +437,22 @@ impl Bridge {
             .to_string();
         let id = request.session_id.0.as_ref();
         let (handle, _snapshot) = self.attach(id, connection.clone(), false).await?;
+        if model.is_empty() {
+            if handle.current_model().is_some() {
+                return Err(invalid("a model is written as provider/model"));
+            }
+            send_model_options(&handle, connection);
+            let unset = vec![
+                acp::SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    "",
+                    vec![acp::SessionConfigSelectOption::new("", "Unset")],
+                )
+                .category(acp::SessionConfigOptionCategory::Model),
+            ];
+            return Ok(acp::SetSessionConfigOptionResponse::new(unset));
+        }
         rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"model": model}), id).await?;
         handle.set_model(Some(model.clone()));
         send_model_options(&handle, connection);
@@ -1135,6 +1151,10 @@ fn validate_setup(
             .ok_or_else(|| invalid("the model config option must be a string"))?
             .0
             .to_string();
+        if model.is_empty() {
+            initial_model = None;
+            continue;
+        }
         if !model
             .split_once('/')
             .is_some_and(|(provider, name)| !provider.is_empty() && !name.is_empty())

@@ -587,4 +587,40 @@ async fn acp_changes_the_model_within_a_session() {
         .find(|opt| opt["id"] == "model")
         .unwrap();
     assert_eq!(initial_option["currentValue"], "anthropic/initial");
+
+    // Empty "Unset" value is accepted when no model is configured.
+    let mut cfg: Value =
+        serde_json::from_str(&fs::read_to_string(home.paths().config_file()).unwrap()).unwrap();
+    cfg.as_object_mut().unwrap().remove("model");
+    fs::write(home.paths().config_file(), serde_json::to_string(&cfg).unwrap()).unwrap();
+    let unset_session = acp
+        .call(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "mcpServers": [],
+                "configOptions": [{"configId": "model", "value": ""}],
+            }),
+        )
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unset_reply = acp
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId": unset_session,
+                "configId": "model",
+                "value": "",
+            }),
+        )
+        .await;
+    let unset_option = unset_reply["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|opt| opt["id"] == "model")
+        .unwrap();
+    assert_eq!(unset_option["currentValue"], "");
 }
