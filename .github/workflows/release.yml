@@ -3,12 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - Cargo.lock
-      - flake.nix
-      - flake.lock
+  workflow_dispatch:
 
 permissions:
   contents: read
