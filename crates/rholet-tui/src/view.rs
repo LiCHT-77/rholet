@@ -123,6 +123,13 @@ fn styled(text: &str, style: Style, width: usize, first: &str, rest: &str) -> Ve
     lines
 }
 
+fn break_truncated_copy(rows: &mut [Row]) {
+    if let Some(copy) = rows.first_mut().and_then(|row| row.copy.as_mut()) {
+        copy.continuation = false;
+        copy.leading.clear();
+    }
+}
+
 fn tool_lines(run: &ToolRun, width: usize, expanded: bool) -> Vec<Row> {
     let (mark, color) = match run.status {
         ToolStatus::Pending | ToolStatus::Running => ("●", Color::Yellow),
@@ -159,7 +166,9 @@ fn tool_lines(run: &ToolRun, width: usize, expanded: bool) -> Vec<Row> {
         lines.extend(output.into_iter().take(PREVIEW_ROWS));
         lines.push(Line::styled(format!("    … {hidden} more lines (Ctrl+O)"), DIM).into());
     } else {
-        lines.extend(output.into_iter().rev().take(PREVIEW_ROWS).rev());
+        let mut output: Vec<_> = output.into_iter().rev().take(PREVIEW_ROWS).rev().collect();
+        break_truncated_copy(&mut output);
+        lines.extend(output);
     }
     lines
 }
@@ -181,11 +190,14 @@ fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, exp
             (Block::Thinking { text, .. }, _) if !text.is_empty() => {
                 let shown = styled(text.trim(), DIM.italic(), width, "", "");
                 let count = shown.len();
-                lines.extend(
-                    shown
-                        .into_iter()
-                        .skip(if expanded { 0 } else { count.saturating_sub(3) }),
-                );
+                let mut shown: Vec<_> = shown
+                    .into_iter()
+                    .skip(if expanded { 0 } else { count.saturating_sub(3) })
+                    .collect();
+                if !expanded {
+                    break_truncated_copy(&mut shown);
+                }
+                lines.extend(shown);
             }
             (Block::Image { media_type, .. }, _) => {
                 lines.push(Line::styled(format!("  [{media_type}]"), DIM).into())
@@ -757,6 +769,30 @@ mod tests {
             head: (0, 6),
         });
         assert_eq!(f.app.selected_text(), "beta gamma delta");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_running_tool_output_starts_a_new_copied_line() {
+        let mut f = Fixture::new(20, 12).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "tool_call", "id": "c", "name": "run", "input": {}}]),
+        ));
+        let run =
+            json!({"call_id": "c", "name": "run", "input": {}, "title": "run tool", "status": "running"});
+        f.event(json!({"type": "tool.started", "run": run}));
+        f.event(json!({"type": "tool.output", "call_id": "c", "text": "x".repeat(110)}));
+        f.screen();
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (0, 0),
+            head: (1, 5),
+        });
+        assert!(
+            f.app.selected_text().starts_with("run tool\n"),
+            "{}",
+            f.app.selected_text()
+        );
     }
 
     #[tokio::test]
