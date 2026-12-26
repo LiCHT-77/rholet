@@ -1008,7 +1008,10 @@ fn prompt_input(prompt: Vec<acp::ContentBlock>) -> BridgeResult<(String, Vec<met
                             data: contents.blob,
                         });
                     } else {
-                        text.push(format!("Resource: {} (binary embedded resource)", contents.uri));
+                        let mime = contents.mime_type.as_deref().unwrap_or("unknown");
+                        return Err(invalid(format!(
+                            "embedded binary resources are not supported: {mime}"
+                        )));
                     }
                 }
                 _ => return Err(invalid("unsupported embedded resource")),
