@@ -19,6 +19,14 @@ use unicode_width::UnicodeWidthStr;
 const WHEEL: usize = 3;
 const MIN_APPROVAL_AGE_MS: u64 = 300;
 const MAX_LOCAL_NOTICES: usize = 200;
+const EFFORT_ROTATION: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn next_effort(current: Option<&str>) -> &'static str {
+    let index = current
+        .filter(|effort| *effort != "default")
+        .and_then(|effort| EFFORT_ROTATION.iter().position(|candidate| *candidate == effort));
+    EFFORT_ROTATION[index.map_or(0, |index| (index + 1) % EFFORT_ROTATION.len())]
+}
 
 fn copy_column(copy: &CopyText, visual_column: usize) -> usize {
     let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
@@ -663,6 +671,7 @@ impl App {
             }
             KeyCode::Enter => self.submit(),
             KeyCode::Tab => self.complete(),
+            KeyCode::BackTab => self.cycle_effort(),
             KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
                 self.call(methods::CANCEL, json!({}));
             }
@@ -759,11 +768,32 @@ impl App {
             self.editor.set(format!("/{} ", command.name));
         }
     }
+
+    fn cycle_effort(&mut self) {
+        let current = self
+            .live
+            .as_ref()
+            .and_then(|live| live.0.state.meta.effort.as_deref());
+        self.call(methods::UPDATE, json!({"effort": next_effort(current)}));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_rotation_covers_every_level_and_restarts_after_max_or_default() {
+        assert_eq!(next_effort(None), "none");
+        assert_eq!(next_effort(Some("none")), "minimal");
+        assert_eq!(next_effort(Some("minimal")), "low");
+        assert_eq!(next_effort(Some("low")), "medium");
+        assert_eq!(next_effort(Some("medium")), "high");
+        assert_eq!(next_effort(Some("high")), "xhigh");
+        assert_eq!(next_effort(Some("xhigh")), "max");
+        assert_eq!(next_effort(Some("max")), "none");
+        assert_eq!(next_effort(Some("default")), "none");
+    }
 
     #[tokio::test]
     async fn copying_clears_the_selection() {

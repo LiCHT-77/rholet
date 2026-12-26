@@ -40,6 +40,7 @@ const KEYS: [(&str, &str); 15] = [
     ("/model", "choose or set the model"),
     ("/new", "start another session here"),
     ("Tab", "complete a command"),
+    ("Shift+Tab", "cycle effort"),
     ("Ctrl+C", "clear the input, or leave when it is empty"),
     ("Ctrl+D, /quit", "leave; the session goes on"),
     ("/stop", "stop the session and leave"),
@@ -1129,6 +1130,21 @@ mod tests {
         f.app.editor.clear();
         f.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(f.app.quit);
+    }
+
+    #[tokio::test]
+    async fn shift_tab_cycles_effort() {
+        let mut f = Fixture::new(50, 14).await;
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.update"));
+        assert_eq!(request["params"]["effort"], json!("none"));
+
+        f.event(json!({"type": "session.updated", "effort": "none"}));
+        assert!(f.screen().contains("effort none"));
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let request = f.request().await;
+        assert_eq!(request["params"]["effort"], json!("minimal"));
     }
 
     #[tokio::test]
