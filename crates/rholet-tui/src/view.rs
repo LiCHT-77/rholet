@@ -1044,6 +1044,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stopped_session_does_not_lose_a_draft_on_enter() {
+        let mut f = Fixture::new(60, 20).await;
+        f.type_text("keep this draft");
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.app.on_message(Message::Stopped);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(f.app.editor.text(), "keep this draft");
+        assert!(f.server.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn a_draft_is_kept_but_not_sent_while_an_approval_is_open() {
         let mut f = Fixture::new(60, 20).await;
         f.type_text("2 please handle this");

@@ -563,35 +563,59 @@ impl App {
         }
     }
 
-    fn submit(&mut self) {
-        if self.editor.text().trim().is_empty() {
-            return;
-        }
-        if let Link::Down(_) = self.link {
-            return self.say(NoticeLevel::Error, "not connected to the session".into());
-        }
+    fn take_input(&mut self) -> String {
         let text = self.editor.take();
         self.scroll = 0;
         self.wants_history = false;
         self.history_scroll_extra = 0;
-        match text.trim() {
-            "/quit" => self.quit = true,
-            "/stop" => match &self.link {
-                Link::Up(rpc) => self.connection.shutdown(rpc),
-                Link::Stopped => self.quit = true,
-                Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
-            },
-            "/keys" => self.overlay = Some(Overlay::Help { scroll: 0 }),
-            "/sessions" => self.connection.list_sessions(),
-            "/model" => self.open_models(),
+        text
+    }
+
+    fn submit(&mut self) {
+        if self.editor.text().trim().is_empty() {
+            return;
+        }
+        let command = self.editor.text().trim().to_owned();
+        match command.as_str() {
+            "/quit" => {
+                self.take_input();
+                self.quit = true;
+            }
+            "/stop" => {
+                self.take_input();
+                match &self.link {
+                    Link::Up(rpc) => self.connection.shutdown(rpc),
+                    Link::Stopped => self.quit = true,
+                    Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
+                }
+            }
+            "/keys" => {
+                self.take_input();
+                self.overlay = Some(Overlay::Help { scroll: 0 });
+            }
+            "/sessions" => {
+                self.take_input();
+                self.connection.list_sessions();
+            }
+            "/model" => {
+                self.take_input();
+                self.open_models();
+            }
             "/new" => {
+                self.take_input();
                 if let Some(live) = &self.live {
                     let meta = &live.0.state.meta;
                     self.connection
                         .create_session(meta.cwd.clone(), meta.model.clone(), meta.effort.clone());
                 }
             }
-            _ => self.call(methods::PROMPT, json!({"text": text})),
+            _ => {
+                if !matches!(&self.link, Link::Up(_)) {
+                    return self.say(NoticeLevel::Error, "not connected to the session".into());
+                }
+                let text = self.take_input();
+                self.call(methods::PROMPT, json!({"text": text}));
+            }
         }
     }
 
