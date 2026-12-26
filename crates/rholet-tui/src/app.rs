@@ -1,9 +1,10 @@
 use crate::{
     connection::{Connection, Message},
     editor::Editor,
+    text::CopyText,
     view::Cache,
 };
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use rholet_client::{Live, RpcClient};
 use rholet_protocol::{
     Approval, Decision, Notice, NoticeId, NoticeLevel, SessionStatus, SessionSummary,
@@ -11,10 +12,68 @@ use rholet_protocol::{
     now_ms,
 };
 use serde_json::json;
+use std::io::Write;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const WHEEL: usize = 3;
 const MIN_APPROVAL_AGE_MS: u64 = 300;
 const MAX_LOCAL_NOTICES: usize = 200;
+
+fn slice_copy(copy: &CopyText, from_column: usize, to_column: usize) -> String {
+    let from = from_column.saturating_sub(copy.prefix_width);
+    let to = to_column.saturating_sub(copy.prefix_width);
+    if to <= from {
+        return String::new();
+    }
+    let mut column = 0;
+    let mut out = String::new();
+    for grapheme in copy.text.graphemes(true) {
+        let width = grapheme.width();
+        let next = column + width;
+        if next > from && column < to {
+            out.push_str(grapheme);
+        }
+        column = next;
+    }
+    out
+}
+
+fn copy_command(program: &str, args: &[&str], text: &str) -> bool {
+    let Ok(mut child) = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    written && child.wait().is_ok_and(|status| status.success())
+}
+
+fn copy_to_clipboard(text: &str) {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut stdout = std::io::stdout().lock();
+    let _ = write!(stdout, "\x1b]52;c;{}\x07", encoded);
+    let _ = stdout.flush();
+    drop(stdout);
+
+    #[cfg(target_os = "macos")]
+    let copied = copy_command("pbcopy", &[], text);
+    #[cfg(target_os = "linux")]
+    let copied = copy_command("wl-copy", &[], text)
+        || copy_command("xclip", &["-selection", "clipboard"], text)
+        || copy_command("xsel", &["--clipboard", "--input"], text);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let copied = false;
+    let _ = copied;
+}
 
 pub enum Link {
     Up(RpcClient),
@@ -30,6 +89,29 @@ pub enum Overlay {
         list: Vec<SessionSummary>,
         selected: usize,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
+}
+
+impl Selection {
+    fn at(row: usize, column: usize) -> Self {
+        Self {
+            anchor: (row, column),
+            head: (row, column),
+        }
+    }
+
+    pub fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
 }
 
 pub struct App {
@@ -55,6 +137,10 @@ pub struct App {
     pub frame: usize,
     pub quit: bool,
     pub cache: Cache,
+    pub copy_rows: Vec<Option<CopyText>>,
+    pub selection: Option<Selection>,
+    selecting: bool,
+    pub copy_status: Option<String>,
     pub approval_seen: Option<(rholet_protocol::ApprovalId, u64)>,
 }
 
@@ -83,6 +169,10 @@ impl App {
             frame: 0,
             quit: false,
             cache: Cache::default(),
+            copy_rows: Vec::new(),
+            selection: None,
+            selecting: false,
+            copy_status: None,
             approval_seen: None,
         }
     }
@@ -190,10 +280,89 @@ impl App {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll_up(WHEEL),
                 MouseEventKind::ScrollDown => self.scroll_down(WHEEL),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if self.overlay.is_none() && (mouse.row as usize) < self.height {
+                        self.selection = Some(Selection::at(mouse.row as usize, mouse.column as usize));
+                        self.selecting = true;
+                        self.copy_status = None;
+                    } else {
+                        self.selection = None;
+                        self.selecting = false;
+                    }
+                }
+                MouseEventKind::Drag(MouseButton::Left) if self.selecting => {
+                    let point = self.mouse_point(mouse.row, mouse.column);
+                    if let Some(selection) = &mut self.selection {
+                        selection.head = point;
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) if self.selecting => {
+                    let point = self.mouse_point(mouse.row, mouse.column);
+                    if let Some(selection) = &mut self.selection {
+                        selection.head = point;
+                    }
+                    self.selecting = false;
+                    self.finish_selection();
+                }
                 _ => {}
             },
             _ => {}
         }
+    }
+
+    fn mouse_point(&self, row: u16, column: u16) -> (usize, usize) {
+        (
+            (row as usize).min(self.height.saturating_sub(1)),
+            (column as usize).min(self.width.saturating_sub(1)),
+        )
+    }
+
+    fn finish_selection(&mut self) {
+        let Some(selection) = self.selection else { return };
+        if selection.anchor == selection.head {
+            self.selection = None;
+            return;
+        }
+        let text = self.selected_text();
+        if text.is_empty() {
+            self.selection = None;
+            return;
+        }
+        copy_to_clipboard(&text);
+        self.copy_status = Some(format!("copied {} characters", text.chars().count()));
+    }
+
+    pub fn selected_text(&self) -> String {
+        let Some(selection) = self.selection else {
+            return String::new();
+        };
+        let ((start_row, start_column), (end_row, end_column)) = selection.ordered();
+        let Some(last_row) = self.copy_rows.len().checked_sub(1) else {
+            return String::new();
+        };
+        let end_row = end_row.min(last_row);
+        if start_row > end_row {
+            return String::new();
+        }
+        let mut out = String::new();
+        for row in start_row..=end_row {
+            let copy = self.copy_rows.get(row).and_then(Option::as_ref);
+            if row > start_row {
+                match copy {
+                    Some(copy) if copy.continuation => out.push_str(&copy.leading),
+                    _ => out.push('\n'),
+                }
+            }
+            let Some(copy) = copy else { continue };
+            let from = if row == start_row { start_column } else { 0 };
+            let to = if row == end_row {
+                end_column.saturating_add(1)
+            } else {
+                usize::MAX
+            };
+            out.push_str(&slice_copy(copy, from, to));
+        }
+        out
     }
 
     fn call(&mut self, method: &'static str, params: serde_json::Value) {
