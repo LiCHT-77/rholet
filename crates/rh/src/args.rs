@@ -159,6 +159,8 @@ pub enum Command {
         #[arg(required = true)]
         sessions: Vec<String>,
     },
+    /// Serve the Agent Client Protocol on stdin and stdout
+    Acp,
     /// Speak JSON-RPC on stdin and stdout, with the broker or with one session
     Connect { session: Option<String> },
     /// Accept WebSocket clients
