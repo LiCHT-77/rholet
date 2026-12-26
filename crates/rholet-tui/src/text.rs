@@ -36,6 +36,7 @@ pub fn plain(text: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyText {
     pub prefix_width: usize,
+    pub copied_prefix_width: usize,
     pub continuation: bool,
     pub leading: String,
     pub text: String,
@@ -52,6 +53,7 @@ fn flush_wrapped(
     line: &mut Vec<Span<'static>>,
     rest: &str,
     prefix_width: usize,
+    copied_prefix_width: usize,
     continuation: bool,
     leading: &mut String,
     copy: &mut String,
@@ -61,6 +63,7 @@ fn flush_wrapped(
         line: rendered,
         copy: CopyText {
             prefix_width,
+            copied_prefix_width,
             continuation,
             leading: std::mem::take(leading),
             text: std::mem::take(copy),
@@ -69,14 +72,26 @@ fn flush_wrapped(
 }
 
 pub fn wrap_mapped(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &str) -> Vec<MappedLine> {
+    wrap_mapped_with_copy_prefix(spans, width, first, rest, "")
+}
+
+pub fn wrap_mapped_with_copy_prefix(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    first: &str,
+    rest: &str,
+    copy_prefix: &str,
+) -> Vec<MappedLine> {
+    debug_assert!(first.starts_with(copy_prefix));
     let width = width.max(first.width() + 2);
     let mut lines = Vec::new();
     let mut line = vec![Span::raw(first.to_owned())];
     let mut column = first.width();
     let mut prefix_width = first.width();
+    let mut copied_prefix_width = copy_prefix.width();
     let mut continuation = false;
     let mut leading = String::new();
-    let mut copy = String::new();
+    let mut copy = copy_prefix.to_owned();
     let mut fresh = true;
     for span in spans {
         for word in span.content.split_word_bounds() {
@@ -87,6 +102,7 @@ pub fn wrap_mapped(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &
                     &mut line,
                     rest,
                     prefix_width,
+                    copied_prefix_width,
                     continuation,
                     &mut leading,
                     &mut copy,
@@ -94,6 +110,7 @@ pub fn wrap_mapped(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &
                 column = rest.width();
                 prefix_width = rest.width();
                 continuation = true;
+                copied_prefix_width = 0;
                 fresh = true;
                 if word.trim().is_empty() {
                     leading = word.to_owned();
@@ -112,6 +129,7 @@ pub fn wrap_mapped(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &
                             &mut line,
                             rest,
                             prefix_width,
+                            copied_prefix_width,
                             continuation,
                             &mut leading,
                             &mut copy,
@@ -119,6 +137,7 @@ pub fn wrap_mapped(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &
                         column = rest.width();
                         prefix_width = rest.width();
                         continuation = true;
+                        copied_prefix_width = 0;
                     }
                     line.push(Span::styled(grapheme.to_owned(), span.style));
                     copy.push_str(grapheme);
@@ -133,6 +152,7 @@ pub fn wrap_mapped(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &
         line: rendered,
         copy: CopyText {
             prefix_width,
+            copied_prefix_width,
             continuation,
             leading,
             text: copy,
@@ -210,16 +230,18 @@ pub fn markdown_mapped(text: &str, width: usize) -> Vec<MappedLine> {
                 "",
             ));
         } else if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            lines.extend(wrap_mapped(
+            lines.extend(wrap_mapped_with_copy_prefix(
                 inline(item, Style::new()),
                 width,
                 &format!("{indent}• "),
                 &format!("{indent}  "),
+                &indent,
             ));
         } else {
-            lines.extend(wrap_mapped(
+            lines.extend(wrap_mapped_with_copy_prefix(
                 inline(trimmed, Style::new()),
                 width,
+                &indent,
                 &indent,
                 &indent,
             ));
@@ -273,6 +295,15 @@ mod tests {
         assert_eq!(lines[1].copy.text, "three");
         assert!(lines[1].copy.continuation);
         assert_eq!(lines[0].copy.prefix_width, 2);
+    }
+
+    #[test]
+    fn copied_prefix_is_kept_without_copying_generated_prefix() {
+        let lines =
+            wrap_mapped_with_copy_prefix(vec![Span::raw("nested".to_owned())], 20, "  • ", "    ", "  ");
+        assert_eq!(lines[0].copy.text, "  nested");
+        assert_eq!(lines[0].copy.prefix_width, 4);
+        assert_eq!(lines[0].copy.copied_prefix_width, 2);
     }
 
     #[test]

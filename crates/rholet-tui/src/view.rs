@@ -760,6 +760,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selection_keeps_source_indentation_in_markdown_text() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "hello\n    indented"}]),
+        ));
+        f.screen();
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (1, 0),
+            head: (1, 11),
+        });
+        assert_eq!(f.app.selected_text(), "    indented");
+    }
+
+    #[tokio::test]
     async fn dragging_into_the_blank_below_copies_through_the_last_line() {
         let mut f = Fixture::new(30, 10).await;
         f.event(message(

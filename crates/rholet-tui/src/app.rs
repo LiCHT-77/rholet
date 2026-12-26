@@ -20,9 +20,20 @@ const WHEEL: usize = 3;
 const MIN_APPROVAL_AGE_MS: u64 = 300;
 const MAX_LOCAL_NOTICES: usize = 200;
 
+fn copy_column(copy: &CopyText, visual_column: usize) -> usize {
+    let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
+    if visual_column < copy.copied_prefix_width {
+        visual_column
+    } else if visual_column < copy.prefix_width {
+        copy.copied_prefix_width
+    } else {
+        visual_column.saturating_sub(generated_width)
+    }
+}
+
 fn slice_copy(copy: &CopyText, from_column: usize, to_column: usize) -> String {
-    let from = from_column.saturating_sub(copy.prefix_width);
-    let to = to_column.saturating_sub(copy.prefix_width);
+    let from = copy_column(copy, from_column);
+    let to = copy_column(copy, to_column);
     if to <= from {
         return String::new();
     }
