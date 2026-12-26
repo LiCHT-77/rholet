@@ -37,6 +37,12 @@ fn next_effort(model: Option<&str>, current: Option<&str>) -> &'static str {
     rotation[index.map_or(0, |index| (index + 1) % rotation.len())]
 }
 
+pub const APPROVAL_OPTIONS: [(&str, Decision); 3] = [
+    ("Allow once", Decision::Allow),
+    ("Always allow", Decision::AllowAlways),
+    ("Deny", Decision::Deny),
+];
+
 fn copy_column(copy: &CopyText, visual_column: usize) -> usize {
     let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
     if visual_column < copy.copied_prefix_width {
@@ -216,6 +222,7 @@ pub struct App {
     selecting: bool,
     pub copy_status: Option<String>,
     pub approval_seen: Option<(rholet_protocol::ApprovalId, u64)>,
+    pub approval_choice: usize,
 }
 
 impl App {
@@ -248,6 +255,7 @@ impl App {
             selecting: false,
             copy_status: None,
             approval_seen: None,
+            approval_choice: 0,
         }
     }
 
@@ -363,6 +371,7 @@ impl App {
         let shown = self.approval().map(|a| a.id.clone());
         if self.approval_seen.as_ref().map(|(id, _)| id) != shown.as_ref() {
             self.approval_seen = shown.map(|id| (id, now_ms()));
+            self.approval_choice = 0;
         }
     }
 
@@ -526,6 +535,31 @@ impl App {
         }
     }
 
+    fn selected_decision(&self) -> Decision {
+        APPROVAL_OPTIONS
+            .get(self.approval_choice)
+            .map_or(Decision::Allow, |(_, decision)| *decision)
+    }
+
+    fn move_approval_choice(&mut self, direction: isize) {
+        self.approval_choice =
+            (self.approval_choice as isize + direction).rem_euclid(APPROVAL_OPTIONS.len() as isize) as usize;
+    }
+
+    fn approval_key_decision(c: char) -> Option<Decision> {
+        if let Some(index) = c.to_digit(10).and_then(|n| n.checked_sub(1))
+            && let Some((_, decision)) = APPROVAL_OPTIONS.get(index as usize)
+        {
+            return Some(*decision);
+        }
+        match c.to_ascii_lowercase() {
+            'y' => Some(Decision::Allow),
+            'a' => Some(Decision::AllowAlways),
+            'n' => Some(Decision::Deny),
+            _ => None,
+        }
+    }
+
     fn submit(&mut self) {
         if self.editor.text().trim().is_empty() {
             return;
@@ -667,13 +701,19 @@ impl App {
         let deciding = self.editor.is_empty() && self.approval().is_some();
         let suggesting = !self.suggestions().is_empty();
         match key.code {
-            KeyCode::Char('y') if deciding && !control => self.respond(Decision::Allow),
-            KeyCode::Char('a') if deciding && !control => self.respond(Decision::AllowAlways),
-            KeyCode::Char('n') if deciding && !control => self.respond(Decision::Deny),
+            KeyCode::Char(c) if deciding && !control && Self::approval_key_decision(c).is_some() => {
+                self.respond(Self::approval_key_decision(c).expect("checked by the guard"))
+            }
+            KeyCode::Up | KeyCode::Left if deciding => self.move_approval_choice(-1),
+            KeyCode::Down | KeyCode::Right if deciding => self.move_approval_choice(1),
+            KeyCode::Enter if newline => self.editor.insert("\n"),
+            KeyCode::Enter if deciding => {
+                let decision = self.selected_decision();
+                self.respond(decision);
+            }
             KeyCode::Char('r') if matches!(self.link, Link::Stopped) && self.editor.is_empty() => {
                 self.switch(self.connection.session.clone());
             }
-            KeyCode::Enter if newline => self.editor.insert("\n"),
             KeyCode::Enter if suggesting => {
                 self.complete();
                 self.submit();

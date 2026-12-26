@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Link, Overlay, filtered_models},
+    app::{APPROVAL_OPTIONS, App, Link, Overlay, filtered_models},
     markdown::markdown_mapped,
     text::{CopyText, MappedLine, plain, wrap_mapped},
 };
@@ -31,7 +31,7 @@ const KEYS: [(&str, &str); 16] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
-    ("y / a / n", "allow, always allow, deny"),
+    ("↑/↓ + Enter", "choose an approval; y/a/n also work"),
     ("Up / Down", "history or command selection"),
     ("PageUp / PageDown", "scroll"),
     ("Drag", "copy transcript text"),
@@ -372,7 +372,21 @@ fn detail_lines(approval: &Approval, width: usize) -> Vec<Row> {
     lines.collect()
 }
 
-fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Row> {
+fn approval_option_spans(index: usize, label: &'static str, chosen: bool) -> Vec<Span<'static>> {
+    let marker = if chosen { "❯" } else { " " };
+    let number = format!("{}. ", index + 1);
+    vec![
+        if chosen {
+            Span::styled(format!("{marker} "), Color::Magenta).bold()
+        } else {
+            Span::styled(format!("{marker} "), DIM)
+        },
+        if chosen { number.bold() } else { number.dim() },
+        if chosen { label.bold() } else { label.into() },
+    ]
+}
+
+fn approval_lines(approval: &Approval, more: usize, width: usize, selected: usize) -> Vec<Row> {
     let mut lines = styled(&approval.title, Style::new().bold(), width, "", "  ");
     if !approval.reason.is_empty() {
         lines.extend(styled(
@@ -395,18 +409,31 @@ fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Row> {
             .into(),
         );
     }
-    let mut keys = vec![
-        "y".bold(),
-        " allow  ".into(),
-        "a".bold(),
-        " always  ".into(),
-        "n".bold(),
-        " deny".into(),
-    ];
-    if more > 0 {
-        keys.push(Span::styled(format!("   {more} more waiting"), DIM));
+    let options: Vec<_> = APPROVAL_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, (label, _))| approval_option_spans(index, label, index == selected))
+        .collect();
+    let options_width = options
+        .iter()
+        .map(|spans| spans.iter().map(|span| span.content.width()).sum::<usize>())
+        .sum::<usize>()
+        + 3 * options.len().saturating_sub(1);
+    if options_width <= width {
+        let mut keys = Vec::new();
+        for (index, spans) in options.into_iter().enumerate() {
+            if index > 0 {
+                keys.push("   ".into());
+            }
+            keys.extend(spans);
+        }
+        lines.push(Line::from(keys).into());
+    } else {
+        lines.extend(options.into_iter().map(|spans| Line::from(spans).into()));
     }
-    lines.push(Line::from(keys).into());
+    if more > 0 {
+        lines.push(Line::styled(format!("  {more} more waiting"), DIM).into());
+    }
     lines
 }
 
@@ -498,7 +525,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let approvals = app.live.as_ref().map_or(0, |l| l.0.state.approvals.len());
     let approval = app
         .approval()
-        .map(|a| approval_lines(a, approvals - 1, width - 4))
+        .map(|a| approval_lines(a, approvals - 1, width - 4, app.approval_choice))
         .unwrap_or_default();
     let suggestions = app.suggestions();
     let suggestion_rows = suggestions.len().min(8);
@@ -545,7 +572,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
 
     if approval_rows > 0 {
         let border = Border::bordered()
-            .title(" Allow this? ")
+            .title(" Allow this? (↑/↓, Enter) ")
             .border_style(Color::Magenta);
         let approval_lines: Vec<_> = approval.into_iter().map(|row| row.line).collect();
         frame.render_widget(Paragraph::new(approval_lines).block(border), approval_area);
@@ -988,6 +1015,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_approval_is_chosen_with_arrows_and_enter() {
+        let mut f = Fixture::new(60, 24).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        let screen = f.screen();
+        assert!(
+            screen.contains("Allow this? (↑/↓, Enter)")
+                && screen.contains("❯ 1. Allow once")
+                && screen.contains("2. Always allow")
+                && screen.contains("3. Deny"),
+            "{screen}"
+        );
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(f.screen().contains("❯ 2. Always allow"));
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(f.screen().contains("❯ 3. Deny"));
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+        assert_eq!(
+            request["params"],
+            json!({"approval_id": "a1", "decision": "deny"})
+        );
+    }
+
+    #[tokio::test]
     async fn a_long_change_can_be_read_in_full_before_it_is_allowed() {
         let mut f = Fixture::new(40, 30).await;
         let detail = (0..60)
@@ -997,7 +1051,12 @@ mod tests {
         let approval = json!({"id": "a1", "title": "write x", "detail": detail, "created_at": 1});
         f.event(json!({"type": "approval.requested", "approval": approval}));
         let mut seen = f.screen();
-        assert!(seen.contains("44 more lines; all of it is above") && seen.contains("y allow"));
+        assert!(
+            seen.contains("44 more lines; all of it is above")
+                && seen.contains("1. Allow once")
+                && seen.contains("3. Deny"),
+            "{seen}"
+        );
         for _ in 0..20 {
             f.key(KeyCode::PageUp, KeyModifiers::NONE);
             seen.push_str(&f.screen());
