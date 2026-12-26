@@ -280,6 +280,51 @@ async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
 }
 
 #[tokio::test]
+async fn cancelling_compaction_records_an_aborted_model_request() {
+    let home = Home::new(r#"{"plugins":{"context":{"config":{"max_tokens":300,"keep_tokens":20}}}}"#).await;
+    let mut client = home.session().await;
+    let first = format!("{}slow-summary", "x".repeat(180));
+    assert_eq!(client.ask(&first).await, format!("echo: {first}"));
+    client.prompt(&"y".repeat(900)).await;
+    eventually("the compaction request started", async || {
+        home.model.requests.lock().unwrap().iter().any(|request| {
+            request["system"]
+                .to_string()
+                .contains("Summarize the conversation below")
+        })
+    })
+    .await;
+
+    client.call("session.cancel", json!({})).await;
+    client.until_idle().await;
+    let lines: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&client.session.id))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compaction = lines
+        .iter()
+        .filter(|line| line["name"] == "rholet.ai.request")
+        .find(|span| span["attributes"]["stop"] == "aborted")
+        .expect("an aborted compaction span");
+    assert_eq!(compaction["status"]["status"], "ok");
+    assert!(
+        lines.iter().any(|line| {
+            line["type"] == "metric"
+                && line["name"] == "rholet.ai.request.duration"
+                && line["context"]["spanId"] == compaction["id"]
+        }),
+        "the aborted request still records its duration"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["status"]["error"]["name"] == "telemetry.abandoned"),
+        "cancellation finishes spans instead of abandoning them"
+    );
+}
+
+#[tokio::test]
 async fn stopping_kills_running_commands_and_keeps_the_history() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;

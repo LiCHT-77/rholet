@@ -99,8 +99,18 @@ impl HostOps for Session {
                     if let Some(object) = args.as_object_mut() {
                         object.remove("turn_id");
                     }
-                    let cancel = CancellationToken::new();
-                    let _cancel_on_drop = cancel.clone().drop_guard();
+                    let (cancel, _cancel_on_drop) = if let Some(turn_id) = &turn_id {
+                        let turn = self
+                            .turn
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .filter(|turn| &turn.id == turn_id);
+                        (turn.ok_or_else(PluginError::aborted)?.cancel, None)
+                    } else {
+                        let cancel = CancellationToken::new();
+                        (cancel.clone(), Some(cancel.drop_guard()))
+                    };
                     Ok(json!(self.generate(parse(args)?, false, turn_id, &cancel).await?))
                 }
                 "model.list" => Ok(json!(self.models().await)),

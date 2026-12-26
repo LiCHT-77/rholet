@@ -88,7 +88,9 @@ fn decide(body: &Value, last: &Value, seen: usize) -> Reply {
     }
     let system = body["system"][0]["text"].as_str().unwrap_or_default();
     if system.starts_with("Summarize the conversation below") {
-        return if text.contains("cut-summary") {
+        return if text.contains("slow-summary") {
+            Reply::Slow
+        } else if text.contains("cut-summary") {
             Reply::Cut
         } else {
             Reply::Text("summary".into())
