@@ -254,6 +254,34 @@ async fn project_skill_links_cannot_escape_but_user_links_can() {
 }
 
 #[tokio::test]
+async fn an_explicitly_configured_shared_skill_root_is_still_scanned() {
+    let home = Home::new("").await;
+    let shared = home.path("shared-skills");
+    fs::create_dir_all(shared.join("shared-skill")).unwrap();
+    fs::write(
+        shared.join("shared-skill/SKILL.md"),
+        "---\nname: shared-skill\ndescription: Handles shared work. Use when the task is shared.\n---\n\nShared instructions.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(home.project().join(".agents")).unwrap();
+    std::os::unix::fs::symlink(&shared, home.project().join(".agents/skills")).unwrap();
+    let config = json!({
+        "plugins": {
+            "permissions": {"config": {"mode": "auto"}},
+            "skills": {"config": {"directories": [shared.to_string_lossy()]}}
+        }
+    })
+    .to_string();
+    home.configure(&config);
+
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let first = home.model.request(0);
+    let system = first["system"][0]["text"].as_str().unwrap();
+    assert!(system.contains("<name>shared-skill</name>"), "{system}");
+}
+
+#[tokio::test]
 async fn the_anthropic_plugin_sends_a_well_formed_conversation() {
     let home = Home::new(AUTO).await;
     home.write("AGENTS.md", "always use tabs");

@@ -171,10 +171,6 @@ export default definePlugin(async (rholet) => {
 
     const scan = async (root: Root) => {
       const resolved = root.path;
-      if (root.boundary && !isWithin(resolved, root.boundary)) {
-        warn(`skipping skills in ${root.path}: it resolves outside ${root.boundary}`);
-        return;
-      }
       let stat;
       try {
         stat = await rholet.fs.stat(resolved);
@@ -204,6 +200,10 @@ export default definePlugin(async (rholet) => {
         resolved = await rholet.fs.resolve(root.path);
       } catch (error: any) {
         warn(`cannot resolve skills in ${root.path}: ${error.message}`);
+        continue;
+      }
+      if (root.boundary && !isWithin(resolved, root.boundary)) {
+        warn(`skipping skills in ${root.path}: it resolves outside ${root.boundary}`);
         continue;
       }
       if (scanned.has(resolved)) continue;
