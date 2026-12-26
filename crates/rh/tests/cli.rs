@@ -135,6 +135,12 @@ async fn effort_is_configured_changed_and_sent_to_providers() {
     home.ok(&["send", &id, "/effort max"]).await;
     assert_eq!(home.ok(&["run", "-s", &id, "openai"]).await, "echo: openai");
     assert_eq!(home.model.request(2)["reasoning_effort"], "max");
+
+    assert_eq!(
+        home.ok(&["run", "-s", &id, "--effort", "low", "override"]).await,
+        "echo: override"
+    );
+    assert_eq!(home.model.request(3)["reasoning_effort"], "low");
 }
 
 #[tokio::test]

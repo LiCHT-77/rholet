@@ -19,15 +19,24 @@ pub async fn run(
 ) -> Result<ExitCode> {
     let prompt = read_text(&args.prompt)?;
     let broker = endpoint.connect().await?;
-    let (id, created, update_model) = match args.session {
-        Some(session) => (session, false, args.new.model),
-        None => (broker.create(create(args.new)?).await?.0, true, None),
+    let model_update = args.new.model.clone();
+    let effort_update = args.new.effort.clone();
+    let (id, created) = match args.session {
+        Some(session) => (session, false),
+        None => (broker.create(create(args.new)?).await?.0, true),
     };
     let mut session = broker.attach(&id).await?;
-    if let Some(model) = update_model {
+    if !created && (model_update.is_some() || effort_update.is_some()) {
+        let mut patch = serde_json::Map::new();
+        if let Some(model) = model_update {
+            patch.insert("model".into(), model.into());
+        }
+        if let Some(effort) = effort_update {
+            patch.insert("effort".into(), effort.into());
+        }
         session
             .rpc
-            .call::<Value>(methods::UPDATE, json!({"model": model}))
+            .call::<Value>(methods::UPDATE, Value::Object(patch))
             .await?;
     }
     let mut live = Live::subscribe(&session.rpc).await?;
