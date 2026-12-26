@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{Arc, Mutex},
@@ -338,32 +338,49 @@ fn unfinished_turn(inner: &Inner) -> Option<UnfinishedTurn> {
 }
 
 fn open_writer(path: &Path) -> std::io::Result<Writer> {
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .mode(0o600)
         .open(path)?;
     let mut len = file.metadata()?.len();
-    if len > 0 {
-        let bytes = fs::read(path)?;
-        let complete = if bytes.ends_with(b"\n") {
-            bytes.len()
-        } else {
-            bytes
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-                .map_or(0, |newline| newline + 1)
-        };
-        if complete != bytes.len() {
-            file.set_len(complete as u64)?;
-            len = complete as u64;
-            tracing::warn!(
-                "dropped a torn final line from the telemetry log {}",
-                path.display()
-            );
-        }
+    let complete = complete_len(&mut file, len)?;
+    if complete != len {
+        file.set_len(complete)?;
+        len = complete;
+        tracing::warn!(
+            "dropped a torn final line from the telemetry log {}",
+            path.display()
+        );
     }
     Ok(Writer { file, len })
+}
+
+fn complete_len(file: &mut File, len: u64) -> std::io::Result<u64> {
+    if len == 0 {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(len);
+    }
+
+    let mut end = len - 1;
+    let mut chunk = [0; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(chunk.len() as u64);
+        let read = (end - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk[..read])?;
+        if let Some(newline) = chunk[..read].iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + newline as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 fn write_record(inner: &Arc<Inner>, record: Value) {
