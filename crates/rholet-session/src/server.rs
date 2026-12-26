@@ -17,7 +17,13 @@ use rholet_protocol::{
 use rholet_store::{Journal, Paths, SessionLock, journal::fold, paths::create_runtime_dir};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{fs, io::Write, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
@@ -71,6 +77,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         host: Default::default(),
         loading: Default::default(),
         turn: Default::default(),
+        submissions: Mutex::new((0, CancellationToken::new())),
         work: Notify::new(),
         approvals: Default::default(),
         streams: Default::default(),

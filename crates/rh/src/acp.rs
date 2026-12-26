@@ -360,13 +360,23 @@ impl Bridge {
         let id = request.session_id.0.as_ref();
         let (handle, _snapshot) = self.attach(id, connection.clone(), false).await?;
         let (text, images) = prompt_input(request.prompt)?;
-        let result: method::PromptResult = rpc_call(
+        let result: method::PromptResult = match rpc_call(
             &handle.rpc,
             session::PROMPT,
             method::PromptParams { text, images },
             id,
         )
-        .await?;
+        .await
+        {
+            Ok(result) => result,
+            Err(error)
+                if error.code == ErrorCode::new(ErrorObject::CONFLICT as i32)
+                    && error.message == "the prompt was cancelled" =>
+            {
+                return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
+            }
+            Err(error) => return Err(error),
+        };
         let (prompt_id, command_text) = match result {
             method::PromptResult::Queued { prompt_id } => (Some(prompt_id), None),
             method::PromptResult::Command { output, .. } => (None, Some(output)),
