@@ -153,7 +153,11 @@ impl Session {
         Ok(queue.len())
     }
 
-    pub async fn build_context(self: &Arc<Self>, cancel: &CancellationToken) -> OpResult {
+    pub async fn build_context(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+        turn_id: Option<&TurnId>,
+    ) -> OpResult {
         let name = self.config().slots.context.clone();
         let context = self
             .slot(Kind::Context, &name)
@@ -166,14 +170,11 @@ impl Session {
             .filter(|(entry, _)| *entry == context.id)
             .map(|(_, id)| id.clone());
         let (messages, covered) = self.hub.read(|s| s.model_messages_after(cover.as_ref()));
-        let built = self
-            .invoke(
-                &context,
-                "build",
-                json!({"messages": messages, "covered": covered}),
-                cancel,
-            )
-            .await?;
+        let mut request = json!({"messages": messages, "covered": covered});
+        if let Some(turn_id) = turn_id {
+            request["turn_id"] = turn_id.as_str().into();
+        }
+        let built = self.invoke(&context, "build", request, cancel).await?;
         let cover = built
             .get("covers_until")
             .and_then(Value::as_str)
@@ -199,7 +200,7 @@ impl Session {
             })?;
         if live {
             if request.messages.is_null() {
-                let context = self.build_context(cancel).await?;
+                let context = self.build_context(cancel, turn_id.as_ref()).await?;
                 if !context["messages"].is_array() {
                     return Err(PluginError::new("the context plugin returned no messages"));
                 }

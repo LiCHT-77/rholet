@@ -79,7 +79,7 @@ impl HostOps for Session {
                         return Err(PluginError::aborted());
                     }
                     match op.as_str() {
-                        "turn.context" => self.build_context(&cancel).await,
+                        "turn.context" => self.build_context(&cancel, Some(&turn_id)).await,
                         "turn.take_queued" => {
                             Ok(self.take_queued(&turn_id).map_err(PluginError::new)?.into())
                         }
@@ -91,9 +91,17 @@ impl HostOps for Session {
                     }
                 }
                 "model.complete" => {
+                    let mut args = args;
+                    let turn_id = args
+                        .get("turn_id")
+                        .and_then(Value::as_str)
+                        .map(|id| TurnId(id.into()));
+                    if let Some(object) = args.as_object_mut() {
+                        object.remove("turn_id");
+                    }
                     let cancel = CancellationToken::new();
                     let _cancel_on_drop = cancel.clone().drop_guard();
-                    Ok(json!(self.generate(parse(args)?, false, None, &cancel).await?))
+                    Ok(json!(self.generate(parse(args)?, false, turn_id, &cancel).await?))
                 }
                 "model.list" => Ok(json!(self.models().await)),
                 "approvals.request" => {

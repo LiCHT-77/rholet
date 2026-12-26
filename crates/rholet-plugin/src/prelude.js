@@ -341,7 +341,8 @@
       },
     });
     const model = {
-      complete: (request, { signal } = {}) => op("model.complete", request, signal),
+      complete: (request, { signal, turn_id } = {}) =>
+        op("model.complete", turn_id ? { ...request, turn_id } : request, signal),
       list: () => op("model.list"),
     };
     const toolContext = (meta, signal) => ({
