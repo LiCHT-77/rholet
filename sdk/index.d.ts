@@ -257,7 +257,7 @@ export interface CompletionRequest {
   messages?: ModelMessage[];
   tools?: ToolDefinition[];
   max_tokens?: number;
-  /** Provider-specific reasoning effort. Defaults to the session's effort; `default` omits it. */
+  /** Provider-specific reasoning effort. Defaults to the session's effort; `default` asks providers to omit it. */
   effort?: string;
 }
 
@@ -268,6 +268,7 @@ export interface ProviderRequest {
   messages: ModelMessage[];
   tools: ToolDefinition[];
   max_tokens?: number;
+  /** Provider-specific reasoning effort. Providers treat `default` as no effort. */
   effort?: string;
 }
 

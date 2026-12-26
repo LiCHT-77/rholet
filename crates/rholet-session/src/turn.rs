@@ -224,9 +224,6 @@ impl Session {
             model = patched["model"].as_str().unwrap_or(&model).to_owned();
             request = serde_json::from_value(patched.take())?;
         }
-        if request.effort.as_deref() == Some("default") {
-            request.effort = None;
-        }
         let (provider_name, name) = model
             .split_once('/')
             .ok_or_else(|| PluginError::new(format!("{model} is not written as provider/model")))?;

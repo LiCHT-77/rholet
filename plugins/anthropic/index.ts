@@ -157,28 +157,37 @@ export default definePlugin((rholet) => {
     id: PROVIDER,
     api: "anthropic-messages",
     async *stream(request: ProviderRequest, { signal }) {
+      const body: Record<string, any> = {
+        model: request.model,
+        max_tokens: request.max_tokens ?? max_tokens,
+        stream: true,
+        ...(request.system && {
+          system: [{ type: "text", text: request.system, cache_control: { type: "ephemeral" } }],
+        }),
+        messages: toMessages(request.messages),
+        ...(request.tools.length > 0 && {
+          tools: request.tools.map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            input_schema: tool.parameters,
+          })),
+        }),
+        ...extra_body,
+      };
+      if (request.effort === "default") {
+        if (body.output_config && typeof body.output_config === "object") {
+          const { effort: _effort, ...outputConfig } = body.output_config;
+          if (Object.keys(outputConfig).length > 0) body.output_config = outputConfig;
+          else delete body.output_config;
+        }
+      } else if (request.effort) {
+        body.output_config = { ...(body.output_config ?? {}), effort: request.effort };
+      }
       const response = await rholet.http.fetch(`${base_url}/v1/messages`, {
         method: "POST",
         headers: await headers(),
         signal,
-        body: JSON.stringify({
-          model: request.model,
-          max_tokens: request.max_tokens ?? max_tokens,
-          stream: true,
-          ...(request.effort && { output_config: { effort: request.effort } }),
-          ...(request.system && {
-            system: [{ type: "text", text: request.system, cache_control: { type: "ephemeral" } }],
-          }),
-          messages: toMessages(request.messages),
-          ...(request.tools.length > 0 && {
-            tools: request.tools.map((tool) => ({
-              name: tool.name,
-              description: tool.description,
-              input_schema: tool.parameters,
-            })),
-          }),
-          ...extra_body,
-        }),
+        body: JSON.stringify(body),
       });
       if (!response.ok) throw await apiError(response);
       yield* readStream(response);
