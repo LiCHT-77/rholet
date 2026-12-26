@@ -466,3 +466,161 @@ async fn acp_loads_history_after_the_cwd_is_moved() {
 
     assert!(acp.update_texts("user_message_chunk").contains("remember me"));
 }
+
+#[tokio::test]
+async fn acp_changes_the_model_within_a_session() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let cwd = home.project();
+
+    let created = acp
+        .call("session/new", json!({"cwd": cwd, "mcpServers": []}))
+        .await;
+    let session = created["sessionId"].as_str().unwrap().to_owned();
+    let options = created["configOptions"].as_array().unwrap();
+    let model_option = options
+        .iter()
+        .find(|opt| opt["id"] == "model")
+        .expect("new_session exposes the model config option");
+    assert_eq!(model_option["category"], "model");
+    assert_eq!(model_option["currentValue"], "anthropic/test");
+
+    let updated = acp
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId": session,
+                "configId": "model",
+                "value": "anthropic/next",
+            }),
+        )
+        .await;
+    let updated_option = updated["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|opt| opt["id"] == "model")
+        .unwrap();
+    assert_eq!(updated_option["currentValue"], "anthropic/next");
+
+    assert_eq!(
+        acp.prompt(&session, "use the new model").await["stopReason"],
+        "end_turn"
+    );
+    let last_request = home.model.requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last_request["model"], "next");
+
+    acp.call("session/close", json!({"sessionId": session})).await;
+    let resumed = acp
+        .call(
+            "session/resume",
+            json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    let resumed_option = resumed["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|opt| opt["id"] == "model")
+        .unwrap();
+    assert_eq!(resumed_option["currentValue"], "anthropic/next");
+
+    // External model update notifies ACP clients via config_option_update.
+    acp.updates.clear();
+    let id: rholet_protocol::SessionId = session.as_str().into();
+    let client = home.attach(&id).await;
+    client
+        .session
+        .rpc
+        .call::<Value>(
+            rholet_protocol::method::session::UPDATE,
+            json!({"model": "anthropic/external"}),
+        )
+        .await
+        .unwrap();
+    loop {
+        let message = acp.read_message().await;
+        if message["method"] == "session/update"
+            && message["params"]["update"]["sessionUpdate"] == "config_option_update"
+        {
+            let current = message["params"]["update"]["configOptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|opt| opt["id"] == "model")
+                .unwrap()["currentValue"]
+                .clone();
+            if current == "anthropic/external" {
+                break;
+            }
+        }
+    }
+
+    // Reject unknown config options.
+    let bad_id = acp
+        .send_request(
+            "session/set_config_option",
+            json!({
+                "sessionId": session,
+                "configId": "unknown",
+                "value": "x",
+            }),
+        )
+        .await;
+    assert!(acp.wait_response(bad_id).await.is_err());
+
+    // Initial configOptions can set the model on session/new.
+    let with_initial = acp
+        .call(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "mcpServers": [],
+                "configOptions": [{"configId": "model", "value": "anthropic/initial"}],
+            }),
+        )
+        .await;
+    let initial_option = with_initial["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|opt| opt["id"] == "model")
+        .unwrap();
+    assert_eq!(initial_option["currentValue"], "anthropic/initial");
+
+    // Empty "Unset" value is accepted when no model is configured.
+    let mut cfg: Value =
+        serde_json::from_str(&fs::read_to_string(home.paths().config_file()).unwrap()).unwrap();
+    cfg.as_object_mut().unwrap().remove("model");
+    fs::write(home.paths().config_file(), serde_json::to_string(&cfg).unwrap()).unwrap();
+    let unset_session = acp
+        .call(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "mcpServers": [],
+                "configOptions": [{"configId": "model", "value": ""}],
+            }),
+        )
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unset_reply = acp
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId": unset_session,
+                "configId": "model",
+                "value": "",
+            }),
+        )
+        .await;
+    let unset_option = unset_reply["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|opt| opt["id"] == "model")
+        .unwrap();
+    assert_eq!(unset_option["currentValue"], "");
+}
