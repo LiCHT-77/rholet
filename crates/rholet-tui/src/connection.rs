@@ -135,7 +135,7 @@ impl Connection {
         });
     }
 
-    pub fn create_session(&self, cwd: String, model: Option<String>) {
+    pub fn create_session(&self, cwd: String, model: Option<String>, effort: Option<String>) {
         let (endpoint, messages) = (self.endpoint.clone(), self.messages.clone());
         tokio::spawn(async move {
             let sessions = async {
@@ -144,6 +144,7 @@ impl Connection {
                     .create(CreateParams {
                         cwd: Some(cwd),
                         model,
+                        effort,
                         ..Default::default()
                     })
                     .await?;

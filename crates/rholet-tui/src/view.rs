@@ -27,7 +27,7 @@ const MAX_DETAIL_ROWS: usize = 16;
 const PREVIEW_ROWS: usize = 6;
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
-const KEYS: [(&str, &str); 15] = [
+const KEYS: [(&str, &str); 16] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
@@ -40,6 +40,7 @@ const KEYS: [(&str, &str); 15] = [
     ("/model", "choose or set the model"),
     ("/new", "start another session here"),
     ("Tab", "complete a command"),
+    ("Shift+Tab", "cycle effort"),
     ("Ctrl+C", "clear the input, or leave when it is empty"),
     ("Ctrl+D, /quit", "leave; the session goes on"),
     ("/stop", "stop the session and leave"),
@@ -461,6 +462,13 @@ fn status_line(app: &App) -> Line<'static> {
         let input = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
         for part in [
             state.meta.model.clone().unwrap_or_else(|| "no model".into()),
+            state
+                .meta
+                .effort
+                .clone()
+                .filter(|effort| effort != "default")
+                .map(|effort| format!("effort {effort}"))
+                .unwrap_or_default(),
             format!("↑{} ↓{}", tokens(input), tokens(usage.output_tokens)),
             state.meta.cwd.clone(),
             state.title().unwrap_or_default().to_owned(),
@@ -724,6 +732,7 @@ mod tests {
                 created_at: 0,
                 title: None,
                 model: Some("p/m".into()),
+                effort: None,
                 parent: None,
                 depth: 0,
             });
@@ -1124,6 +1133,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shift_tab_cycles_effort() {
+        let mut f = Fixture::new(50, 14).await;
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.update"));
+        assert_eq!(request["params"]["effort"], json!("none"));
+
+        f.event(json!({"type": "session.updated", "effort": "none"}));
+        assert!(f.screen().contains("effort none"));
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let request = f.request().await;
+        assert_eq!(request["params"]["effort"], json!("minimal"));
+    }
+
+    #[tokio::test]
+    async fn shift_tab_uses_the_provider_effort_rotation() {
+        let mut f = Fixture::new(50, 14).await;
+        f.app.live.as_mut().unwrap().0.state.meta.model = Some("anthropic/test".into());
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let request = f.request().await;
+        assert_eq!(request["params"]["effort"], json!("low"));
+    }
+
+    #[tokio::test]
     async fn stop_shuts_down_the_session_and_leaves_after_the_reply() {
         let mut f = Fixture::new(50, 14).await;
         f.type_text("/stop");
@@ -1200,6 +1233,7 @@ mod tests {
         let mut f = Fixture::new(60, 16).await;
         f.app.overlay = Some(Overlay::Help { scroll: 0 });
         assert!(!f.screen().contains("/stop"));
+        f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);

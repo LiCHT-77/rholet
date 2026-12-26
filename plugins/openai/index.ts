@@ -164,27 +164,30 @@ const register = (rholet: Rholet, id: string, endpoint: Endpoint) => {
     id,
     api: "openai-completions",
     async *stream(request: ProviderRequest, { signal }) {
+      const body: Record<string, any> = {
+        model: request.model,
+        stream: true,
+        stream_options: { include_usage: true },
+        ...(request.max_tokens && { max_completion_tokens: request.max_tokens }),
+        messages: [
+          ...(request.system ? [{ role: "system", content: request.system }] : []),
+          ...request.messages.flatMap(toMessages),
+        ],
+        ...(request.tools.length > 0 && {
+          tools: request.tools.map(({ name, description, parameters }) => ({
+            type: "function",
+            function: { name, description, parameters },
+          })),
+        }),
+        ...endpoint.extra_body,
+      };
+      if (request.effort === "default") delete body.reasoning_effort;
+      else if (request.effort) body.reasoning_effort = request.effort;
       const response = await rholet.http.fetch(`${endpoint.base_url}/chat/completions`, {
         method: "POST",
         headers: await headers(),
         signal,
-        body: JSON.stringify({
-          model: request.model,
-          stream: true,
-          stream_options: { include_usage: true },
-          ...(request.max_tokens && { max_completion_tokens: request.max_tokens }),
-          messages: [
-            ...(request.system ? [{ role: "system", content: request.system }] : []),
-            ...request.messages.flatMap(toMessages),
-          ],
-          ...(request.tools.length > 0 && {
-            tools: request.tools.map(({ name, description, parameters }) => ({
-              type: "function",
-              function: { name, description, parameters },
-            })),
-          }),
-          ...endpoint.extra_body,
-        }),
+        body: JSON.stringify(body),
       });
       if (!response.ok) throw await apiError(id, response);
       yield* readStream(response);

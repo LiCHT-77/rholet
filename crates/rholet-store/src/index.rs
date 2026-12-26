@@ -4,8 +4,9 @@ use rholet_protocol::{SessionId, SessionMeta, SessionStatus, SessionSummary};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, config::DbConfig, params};
 use std::{fs, path::Path, time::Duration};
 
-const SCHEMA_VERSION: i64 = 1;
-const COLUMNS: &str = "id, cwd, created_at, title, model, parent, depth, updated_at, message_count, status";
+const SCHEMA_VERSION: i64 = 2;
+const COLUMNS: &str =
+    "id, cwd, created_at, title, model, effort, parent, depth, updated_at, message_count, status";
 
 pub struct Index {
     db: Connection,
@@ -22,20 +23,26 @@ impl Index {
         let version = |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
         if version(&db)? < SCHEMA_VERSION {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if version(&tx)? < SCHEMA_VERSION {
-                tx.execute_batch(
-                    "CREATE TABLE sessions (
-                        id TEXT PRIMARY KEY, cwd TEXT NOT NULL, created_at INTEGER NOT NULL, title TEXT,
-                        model TEXT, parent TEXT, depth INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-                        message_count INTEGER NOT NULL, status TEXT NOT NULL
-                    ) STRICT;
-                    CREATE INDEX sessions_updated ON sessions (updated_at DESC);
-                    CREATE TABLE trusted_dirs (path TEXT PRIMARY KEY) STRICT;",
-                )?;
-                for entry in fs::read_dir(paths.sessions_dir()).into_iter().flatten().flatten() {
-                    if let Ok(Some(summary)) = journal::summarize(&entry.path().join("journal.jsonl")) {
-                        upsert(&tx, &summary)?;
+            let current = version(&tx)?;
+            if current < SCHEMA_VERSION {
+                if current < 1 {
+                    tx.execute_batch(
+                        "CREATE TABLE sessions (
+                            id TEXT PRIMARY KEY, cwd TEXT NOT NULL, created_at INTEGER NOT NULL, title TEXT,
+                            model TEXT, effort TEXT, parent TEXT, depth INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                            message_count INTEGER NOT NULL, status TEXT NOT NULL
+                        ) STRICT;
+                        CREATE INDEX sessions_updated ON sessions (updated_at DESC);
+                        CREATE TABLE trusted_dirs (path TEXT PRIMARY KEY) STRICT;",
+                    )?;
+                    for entry in fs::read_dir(paths.sessions_dir()).into_iter().flatten().flatten() {
+                        if let Ok(Some(summary)) = journal::summarize(&entry.path().join("journal.jsonl")) {
+                            upsert(&tx, &summary)?;
+                        }
                     }
+                }
+                if current == 1 {
+                    tx.execute_batch("ALTER TABLE sessions ADD COLUMN effort TEXT")?;
                 }
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
@@ -111,7 +118,7 @@ impl Index {
 fn upsert(db: &Connection, s: &SessionSummary) -> Result<()> {
     db.execute(
         &format!(
-            "INSERT OR REPLACE INTO sessions ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+            "INSERT OR REPLACE INTO sessions ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
         ),
         params![
             s.meta.id.as_str(),
@@ -119,6 +126,7 @@ fn upsert(db: &Connection, s: &SessionSummary) -> Result<()> {
             s.meta.created_at as i64,
             s.meta.title,
             s.meta.model,
+            s.meta.effort,
             s.meta.parent.as_ref().map(SessionId::as_str),
             s.meta.depth,
             s.updated_at as i64,
@@ -137,12 +145,13 @@ fn summary(row: &Row) -> rusqlite::Result<SessionSummary> {
             created_at: row.get::<_, i64>(2)? as u64,
             title: row.get(3)?,
             model: row.get(4)?,
-            parent: row.get::<_, Option<String>>(5)?.map(SessionId),
-            depth: row.get(6)?,
+            effort: row.get(5)?,
+            parent: row.get::<_, Option<String>>(6)?.map(SessionId),
+            depth: row.get(7)?,
         },
-        status: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or(SessionStatus::Stopped),
-        updated_at: row.get::<_, i64>(7)? as u64,
-        message_count: row.get::<_, i64>(8)? as u64,
+        status: serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or(SessionStatus::Stopped),
+        updated_at: row.get::<_, i64>(8)? as u64,
+        message_count: row.get::<_, i64>(9)? as u64,
         persistence_error: None,
     })
 }
@@ -168,6 +177,7 @@ mod tests {
             created_at: 1,
             title: Some("t".into()),
             model: None,
+            effort: None,
             parent: None,
             depth: 0,
         }
@@ -194,6 +204,35 @@ mod tests {
         assert!(index.resolve("ab").is_err());
         assert!(index.resolve("").is_err());
         assert!(index.resolve("%").is_err());
+    }
+
+    #[test]
+    fn effort_is_indexed_and_version_one_indexes_are_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        {
+            let db = Connection::open(paths.index_file()).unwrap();
+            db.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, cwd TEXT NOT NULL, created_at INTEGER NOT NULL, title TEXT,
+                    model TEXT, parent TEXT, depth INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                    message_count INTEGER NOT NULL, status TEXT NOT NULL
+                ) STRICT;
+                CREATE INDEX sessions_updated ON sessions (updated_at DESC);
+                CREATE TABLE trusted_dirs (path TEXT PRIMARY KEY) STRICT;
+                INSERT INTO sessions VALUES ('abc1', '/w', 1, 't', NULL, NULL, 0, 1, 0, '\"stopped\"');
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let index = Index::open(&paths).unwrap();
+        assert_eq!(index.list().unwrap(), [row("abc1", 1)]);
+        let mut effort = row("abc1", 2);
+        effort.meta.effort = Some("high".into());
+        index.upsert(&effort).unwrap();
+        assert_eq!(index.get(&SessionId::from("abc1")).unwrap(), Some(effort));
     }
 
     #[test]

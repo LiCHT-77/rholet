@@ -572,14 +572,14 @@ async fn exhausting_the_loop_step_limit_is_incomplete_instead_of_successful() {
 }
 
 #[tokio::test]
-async fn model_before_max_tokens_reaches_the_provider() {
+async fn model_before_max_tokens_and_effort_reach_the_provider() {
     let home =
         Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"patch":{"path":"patch.ts"}}}"#)
             .await;
     fs::write(
         home.path("config/rholet/patch.ts"),
         r#"export default (rholet) => {
-          rholet.hooks.on("model.before", () => ({ system: "patched system", max_tokens: 77 }));
+          rholet.hooks.on("model.before", () => ({ system: "patched system", max_tokens: 77, effort: "xhigh" }));
         }"#,
     )
     .unwrap();
@@ -587,6 +587,7 @@ async fn model_before_max_tokens_reaches_the_provider() {
     assert_eq!(client.ask("hi").await, "echo: hi");
     let request = home.model.request(0);
     assert_eq!(request["max_tokens"], 77);
+    assert_eq!(request["output_config"]["effort"], "xhigh");
     assert_eq!(request["system"][0]["text"], "patched system");
 }
 

@@ -108,6 +108,87 @@ async fn run_continues_sessions_answers_approvals_and_reports_failure() {
 }
 
 #[tokio::test]
+async fn effort_is_configured_changed_and_sent_to_providers() {
+    let home = Home::new(r#"{"effort":"low"}"#).await;
+    let configured = home.ok(&["new"]).await;
+    let configured_state = home.json(&["call", &configured, "session.get"]).await["state"].clone();
+    assert_eq!(configured_state["effort"], "low");
+    let id = home.ok(&["new", "--effort", "medium"]).await;
+    let state = home.json(&["call", &id, "session.get"]).await["state"].clone();
+    assert_eq!(state["effort"], "medium");
+
+    assert_eq!(
+        home.ok(&["send", &id, "/effort high"]).await,
+        "effort set to high"
+    );
+    assert_eq!(home.ok(&["run", "-s", &id, "hi"]).await, "echo: hi");
+    assert_eq!(home.model.request(0)["output_config"]["effort"], "high");
+
+    assert_eq!(
+        home.ok(&["send", &id, "/effort default"]).await,
+        "effort set to default"
+    );
+    assert_eq!(home.ok(&["run", "-s", &id, "again"]).await, "echo: again");
+    assert!(home.model.request(1)["output_config"].is_null());
+
+    home.ok(&["send", &id, "/model openai/test"]).await;
+    home.ok(&["send", &id, "/effort max"]).await;
+    assert_eq!(home.ok(&["run", "-s", &id, "openai"]).await, "echo: openai");
+    assert_eq!(home.model.request(2)["reasoning_effort"], "max");
+
+    assert_eq!(
+        home.ok(&["run", "-s", &id, "--effort", "low", "override"]).await,
+        "echo: override"
+    );
+    assert_eq!(home.model.request(3)["reasoning_effort"], "low");
+
+    let empty = home.rh(&["run", "-s", &id, "--effort", "high"]).await;
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("the prompt is empty"));
+    let state = home.json(&["call", &id, "session.get"]).await["state"].clone();
+    assert_eq!(state["effort"], "low");
+}
+
+#[tokio::test]
+async fn effort_overrides_extra_body_and_default_removes_it() {
+    let home = Home::new(
+        r#"{"plugins":{
+            "anthropic":{"config":{"extra_body":{"output_config":{"effort":"minimal","static_option":true}}}},
+            "openai":{"config":{"extra_body":{"reasoning_effort":"minimal"}}}
+        }}"#,
+    )
+    .await;
+    let id = home.ok(&["new"]).await;
+
+    assert_eq!(home.ok(&["run", "-s", &id, "static"]).await, "echo: static");
+    assert_eq!(home.model.request(0)["output_config"]["effort"], "minimal");
+
+    home.ok(&["send", &id, "/effort high"]).await;
+    assert_eq!(home.ok(&["run", "-s", &id, "dynamic"]).await, "echo: dynamic");
+    assert_eq!(home.model.request(1)["output_config"]["effort"], "high");
+    assert_eq!(home.model.request(1)["output_config"]["static_option"], true);
+
+    home.ok(&["send", &id, "/effort default"]).await;
+    assert_eq!(home.ok(&["run", "-s", &id, "reset"]).await, "echo: reset");
+    assert!(home.model.request(2)["output_config"]["effort"].is_null());
+    assert_eq!(home.model.request(2)["output_config"]["static_option"], true);
+
+    home.ok(&["send", &id, "/model openai/test"]).await;
+    assert_eq!(
+        home.ok(&["run", "-s", &id, "openai reset"]).await,
+        "echo: openai reset"
+    );
+    assert!(home.model.request(3)["reasoning_effort"].is_null());
+
+    home.ok(&["send", &id, "/effort max"]).await;
+    assert_eq!(
+        home.ok(&["run", "-s", &id, "openai dynamic"]).await,
+        "echo: openai dynamic"
+    );
+    assert_eq!(home.model.request(4)["reasoning_effort"], "max");
+}
+
+#[tokio::test]
 async fn approvals_can_be_found_and_answered_from_scripts() {
     let home = Home::new("").await;
     let id = home

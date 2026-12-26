@@ -246,6 +246,7 @@ impl Bridge {
             .create(method::CreateParams {
                 cwd: Some(cwd),
                 model: initial_model,
+                effort: None,
                 title: None,
                 parent: None,
             })
@@ -807,7 +808,7 @@ fn forward_event(
             );
             Ok(())
         }
-        Event::SessionUpdated { title, model } => {
+        Event::SessionUpdated { title, model, .. } => {
             if let Some(title) = title {
                 notify(
                     connection,

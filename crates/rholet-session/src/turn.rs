@@ -22,6 +22,7 @@ pub struct GenerateRequest {
     #[serde(default)]
     tools: Vec<Value>,
     max_tokens: Option<u64>,
+    effort: Option<String>,
 }
 
 struct OpenStream<'a> {
@@ -198,6 +199,9 @@ impl Session {
             .ok_or_else(|| {
                 PluginError::new("no model is set; use /model provider/name or set `model` in config.json")
             })?;
+        if request.effort.is_none() {
+            request.effort = self.hub.read(|s| s.meta.effort.clone());
+        }
         if live {
             if request.messages.is_null() {
                 let context = self.build_context(cancel, turn_id.as_ref()).await?;
@@ -211,7 +215,7 @@ impl Session {
             }
             let payload = json!({
                 "model": model, "system": request.system, "messages": request.messages, "tools": request.tools,
-                "max_tokens": request.max_tokens,
+                "max_tokens": request.max_tokens, "effort": request.effort,
             });
             let mut patched = self
                 .run_hooks("model.before", payload, cancel)
@@ -279,7 +283,7 @@ impl Session {
         );
         let args = json!({"stream_id": stream.id, "request": {
             "model": name, "system": request.system, "messages": request.messages, "tools": request.tools,
-            "max_tokens": request.max_tokens,
+            "max_tokens": request.max_tokens, "effort": request.effort,
         }});
         let result = self.invoke(&provider, "stream", args, cancel).await;
         let stream = stream.take().ok_or_else(PluginError::aborted)?;

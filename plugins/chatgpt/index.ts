@@ -226,44 +226,54 @@ export default definePlugin((rholet) => {
     id: PROVIDER,
     api: "openai-responses",
     auth,
-    async *stream({ model, system, messages, tools }: ProviderRequest, { signal }) {
+    async *stream({ model, system, messages, tools, effort }: ProviderRequest, { signal }) {
       const { account, legacy_account, headers } = await connect(signal);
       const origin = { model, account, legacy_account };
+      const body: Record<string, any> = {
+        model,
+        store: false,
+        stream: true,
+        include: ["reasoning.encrypted_content"],
+        reasoning: { summary: "auto" },
+        prompt_cache_key: rholet.session.id,
+        input: [
+          // With a ChatGPT plan the API refuses functions in the top-level `tools`.
+          ...(tools.length > 0
+            ? [
+                {
+                  type: "additional_tools",
+                  role: "developer",
+                  tools: tools.map(({ name, description, parameters }) => ({
+                    type: "function",
+                    name,
+                    description,
+                    parameters,
+                    strict: false,
+                  })),
+                },
+              ]
+            : []),
+          ...(system
+            ? [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }]
+            : []),
+          ...messages.flatMap((message) => toInput(message, origin)),
+        ],
+        ...extra_body,
+      };
+      if (effort === "default") {
+        if (body.reasoning && typeof body.reasoning === "object") {
+          const { effort: _effort, ...reasoning } = body.reasoning;
+          if (Object.keys(reasoning).length > 0) body.reasoning = reasoning;
+          else delete body.reasoning;
+        }
+      } else if (effort) {
+        body.reasoning = { ...(body.reasoning ?? {}), effort };
+      }
       const response = await rholet.http.fetch(`${base_url}/responses`, {
         method: "POST",
         headers,
         signal,
-        body: JSON.stringify({
-          model,
-          store: false,
-          stream: true,
-          include: ["reasoning.encrypted_content"],
-          reasoning: { summary: "auto" },
-          prompt_cache_key: rholet.session.id,
-          input: [
-            // With a ChatGPT plan the API refuses functions in the top-level `tools`.
-            ...(tools.length > 0
-              ? [
-                  {
-                    type: "additional_tools",
-                    role: "developer",
-                    tools: tools.map(({ name, description, parameters }) => ({
-                      type: "function",
-                      name,
-                      description,
-                      parameters,
-                      strict: false,
-                    })),
-                  },
-                ]
-              : []),
-            ...(system
-              ? [{ type: "message", role: "developer", content: [{ type: "input_text", text: system }] }]
-              : []),
-            ...messages.flatMap((message) => toInput(message, origin)),
-          ],
-          ...extra_body,
-        }),
+        body: JSON.stringify(body),
       });
       if (!response.ok) throw await httpFailure(response);
       yield* readStream(response, origin);

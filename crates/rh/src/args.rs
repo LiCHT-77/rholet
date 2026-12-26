@@ -33,6 +33,9 @@ pub struct SessionOptions {
     /// Model as provider/name. Defaults to `model` in config.json
     #[arg(short, long)]
     pub model: Option<String>,
+    /// Reasoning effort passed to the model, such as low, medium, high, xhigh, max, or default
+    #[arg(long)]
+    pub effort: Option<String>,
     /// Title shown in the session list
     #[arg(long)]
     pub title: Option<String>,

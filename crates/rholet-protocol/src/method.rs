@@ -116,6 +116,8 @@ pub struct CancelParams {
 pub struct UpdateParams {
     pub title: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,6 +285,8 @@ pub struct CreateParams {
     /// Defaults to the working directory of the process serving the request.
     pub cwd: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub title: Option<String>,
     pub parent: Option<SessionId>,
 }
@@ -308,4 +312,19 @@ pub struct SessionSummary {
     pub message_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistence_error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_effort_is_not_sent_to_older_peers() {
+        for params in [
+            serde_json::to_value(CreateParams::default()).unwrap(),
+            serde_json::to_value(UpdateParams::default()).unwrap(),
+        ] {
+            assert!(!params.as_object().unwrap().contains_key("effort"));
+        }
+    }
 }
