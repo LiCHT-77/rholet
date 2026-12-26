@@ -189,3 +189,27 @@ async fn the_tui_approves_cancels_and_comes_back_after_a_crash() {
     tui.tmux(&["send-keys", "r"]);
     tui.shows("idle").await;
 }
+
+#[tokio::test]
+async fn run_with_session_and_model_updates_the_session_model() {
+    let home = Home::new("").await;
+    let client = home.session().await;
+    let id = client.session.id.clone();
+
+    let out = home
+        .ok(&[
+            "run",
+            "--session",
+            id.as_str(),
+            "--model",
+            "anthropic/next",
+            "hello",
+        ])
+        .await;
+    assert_eq!(out.trim(), "echo: hello");
+    let last_request = home.model.requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last_request["model"], "next");
+
+    let refreshed = home.attach(&id).await;
+    assert_eq!(refreshed.state().meta.model.as_deref(), Some("anthropic/next"));
+}

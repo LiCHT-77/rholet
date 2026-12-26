@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Link, Overlay},
+    app::{App, Link, Overlay, filtered_models},
     markdown::markdown_mapped,
     text::{CopyText, MappedLine, plain, wrap_mapped},
 };
@@ -27,7 +27,7 @@ const MAX_DETAIL_ROWS: usize = 16;
 const PREVIEW_ROWS: usize = 6;
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
-const KEYS: [(&str, &str); 14] = [
+const KEYS: [(&str, &str); 15] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
@@ -37,6 +37,7 @@ const KEYS: [(&str, &str); 14] = [
     ("Drag", "copy transcript text"),
     ("Ctrl+O", "show or hide full tool output"),
     ("Ctrl+S, /sessions", "open another session"),
+    ("/model", "choose or set the model"),
     ("/new", "start another session here"),
     ("Tab", "complete a command"),
     ("Ctrl+C", "clear the input, or leave when it is empty"),
@@ -575,22 +576,27 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(hint_lines.collect::<Vec<_>>()), hints);
     frame.render_widget(Paragraph::new(status_line(app)), status);
 
+    let current_model = app
+        .live
+        .as_ref()
+        .and_then(|l| l.0.state.meta.model.as_deref())
+        .map(str::to_owned);
     match &mut app.overlay {
         None => frame.set_cursor_position(Position::new(
             input.x + cursor_column as u16,
             input.y + 1 + (cursor_row - first_row) as u16,
         )),
-        Some(overlay) => draw_overlay(overlay, frame, area),
+        Some(overlay) => draw_overlay(overlay, current_model.as_deref(), frame, area),
     }
 }
 
-fn draw_overlay(overlay: &mut Overlay, frame: &mut Frame, area: Rect) {
-    let (title, lines, selected) = match &*overlay {
+fn draw_overlay(overlay: &mut Overlay, current_model: Option<&str>, frame: &mut Frame, area: Rect) {
+    let (title, header, lines, selected) = match &*overlay {
         Overlay::Help { .. } => {
             let keys = KEYS
                 .iter()
                 .map(|(key, what)| Line::from(vec![format!("{key:<20}").bold(), (*what).into()]));
-            (" Keys ", keys.collect::<Vec<_>>(), 0)
+            (" Keys ", None, keys.collect::<Vec<_>>(), 0)
         }
         Overlay::Sessions { list, selected } => {
             let lines = list.iter().enumerate().map(|(i, s)| {
@@ -611,29 +617,80 @@ fn draw_overlay(overlay: &mut Overlay, frame: &mut Frame, area: Rect) {
                 ]);
                 if i == *selected { line.reversed() } else { line }
             });
-            (" Sessions ", lines.collect(), *selected)
+            (" Sessions ", None, lines.collect(), *selected)
+        }
+        Overlay::Models {
+            list,
+            query,
+            selected,
+            loading,
+        } => {
+            let filter = if query.is_empty() {
+                Line::from(vec![
+                    Span::styled("filter: ", DIM),
+                    Span::styled("type to filter, Enter to select, Esc to cancel", DIM),
+                ])
+            } else {
+                Line::from(vec![Span::styled("filter: ", DIM), Span::raw(plain(query))])
+            };
+            let visible = filtered_models(list, query);
+            let mut lines: Vec<_> = visible
+                .iter()
+                .enumerate()
+                .map(|(i, model)| {
+                    let mut spans = vec![Span::raw(plain(model))];
+                    if current_model == Some(*model) {
+                        spans.push(Span::styled("  (current)", DIM));
+                    }
+                    let line = Line::from(spans);
+                    if i == *selected { line.reversed() } else { line }
+                })
+                .collect();
+            if *loading {
+                lines.push(Line::styled("loading models…", DIM));
+            } else if lines.is_empty() {
+                let empty = if query.is_empty() {
+                    "no models available"
+                } else {
+                    "no matching models"
+                };
+                lines.push(Line::styled(empty, DIM));
+            }
+            (" Models ", Some(filter), lines, *selected)
         }
     };
+    let header_rows = usize::from(header.is_some());
     let width = area.width.saturating_sub(4).min(100);
-    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2)).max(3);
+    let height = ((lines.len() + header_rows) as u16 + 2)
+        .min(area.height.saturating_sub(2))
+        .max(3);
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
         width,
         height,
     };
-    let visible = height as usize - 2;
+    let visible = (height as usize - 2).saturating_sub(header_rows);
     let max_skip = lines.len().saturating_sub(visible);
     let skip = match overlay {
         Overlay::Help { scroll } => {
             *scroll = (*scroll).min(max_skip);
             *scroll
         }
-        Overlay::Sessions { .. } => (selected + 1).saturating_sub(visible),
+        Overlay::Sessions { .. } | Overlay::Models { .. } => {
+            (selected + 1).saturating_sub(visible).min(max_skip)
+        }
     };
     frame.render_widget(Clear, popup);
-    let text = Text::from(lines.into_iter().skip(skip).collect::<Vec<_>>());
-    frame.render_widget(Paragraph::new(text).block(Border::bordered().title(title)), popup);
+    let mut rendered = Vec::with_capacity(header_rows + visible);
+    if let Some(header) = header {
+        rendered.push(header);
+    }
+    rendered.extend(lines.into_iter().skip(skip));
+    frame.render_widget(
+        Paragraph::new(Text::from(rendered)).block(Border::bordered().title(title)),
+        popup,
+    );
 }
 
 #[cfg(test)]
@@ -1145,9 +1202,76 @@ mod tests {
         assert!(!f.screen().contains("/stop"));
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
         assert!(f.screen().contains("/stop"));
         f.key(KeyCode::Up, KeyModifiers::NONE);
         assert!(!f.screen().contains("/stop"));
+    }
+
+    #[tokio::test]
+    async fn model_command_opens_picker_filters_and_updates_the_session() {
+        let mut f = Fixture::new(60, 14).await;
+        f.type_text("/model");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("model.list"));
+        let screen = f.screen();
+        assert!(screen.contains("Models"), "{screen}");
+        assert!(screen.contains("p/m  (current)"), "{screen}");
+        assert!(screen.contains("loading models"), "{screen}");
+
+        f.server
+            .tx
+            .send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": ["anthropic/small", "openai/gpt-5", "p/m"]
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        f.app.on_message(message);
+        let screen = f.screen();
+        assert!(screen.contains("anthropic/small"), "{screen}");
+        assert!(screen.contains("openai/gpt-5"), "{screen}");
+        assert!(!screen.contains("loading models"), "{screen}");
+
+        f.type_text("gpt");
+        let screen = f.screen();
+        assert!(screen.contains("filter: gpt"), "{screen}");
+        assert!(screen.contains("openai/gpt-5"), "{screen}");
+        assert!(!screen.contains("anthropic/small"), "{screen}");
+
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.app.overlay.is_none());
+        let update = f.request().await;
+        assert_eq!(update["method"], json!("session.update"));
+        assert_eq!(update["params"], json!({"model": "openai/gpt-5"}));
+        f.server
+            .tx
+            .send(json!({"jsonrpc": "2.0", "id": update["id"], "result": null}).to_string())
+            .await
+            .unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        f.app.on_message(message);
+        f.event(json!({"type": "session.updated", "model": "openai/gpt-5"}));
+        let screen = f.screen();
+        assert!(screen.contains("model set to openai/gpt-5"), "{screen}");
+        assert!(screen.contains("idle  openai/gpt-5"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn model_command_with_argument_still_submits_directly() {
+        let mut f = Fixture::new(60, 14).await;
+        f.type_text("/model anthropic/large");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.app.overlay.is_none());
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.prompt"));
+        assert_eq!(request["params"]["text"], json!("/model anthropic/large"));
     }
 
     #[tokio::test]
@@ -1165,6 +1289,13 @@ mod tests {
             f.app.editor.insert("日本");
             f.screen();
             f.app.overlay = Some(Overlay::Help { scroll: 0 });
+            f.screen();
+            f.app.overlay = Some(Overlay::Models {
+                list: vec!["p/m".into(), "anthropic/small".into()],
+                query: "p".into(),
+                selected: 0,
+                loading: false,
+            });
             f.screen();
         }
     }

@@ -113,6 +113,39 @@ pub enum Overlay {
         list: Vec<SessionSummary>,
         selected: usize,
     },
+    Models {
+        list: Vec<String>,
+        query: String,
+        selected: usize,
+        loading: bool,
+    },
+}
+
+pub(crate) fn filtered_models<'a>(list: &'a [String], query: &str) -> Vec<&'a str> {
+    if query.is_empty() {
+        return list.iter().map(String::as_str).collect();
+    }
+    let needle = query.to_lowercase();
+    list.iter()
+        .map(String::as_str)
+        .filter(|model| model.to_lowercase().contains(&needle))
+        .collect()
+}
+
+fn merge_models(current: Option<&str>, fetched: Vec<String>) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for model in fetched {
+        if seen.insert(model.clone()) {
+            models.push(model);
+        }
+    }
+    if let Some(current) = current
+        && seen.insert(current.to_owned())
+    {
+        models.insert(0, current.to_owned());
+    }
+    models
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +318,28 @@ impl App {
             Message::Shutdown => self.quit = true,
             Message::Sessions(list) => self.overlay = Some(Overlay::Sessions { list, selected: 0 }),
             Message::Commands(commands) => self.commands = commands,
+            Message::Models(models) => {
+                let current = self.live.as_ref().and_then(|l| l.0.state.meta.model.clone());
+                if let Some(Overlay::Models {
+                    list,
+                    query,
+                    selected,
+                    loading,
+                }) = &mut self.overlay
+                {
+                    *list = merge_models(current.as_deref(), models);
+                    *loading = false;
+                    let visible = filtered_models(list, query);
+                    if query.is_empty() {
+                        *selected = current
+                            .as_deref()
+                            .and_then(|cur| visible.iter().position(|m| *m == cur))
+                            .unwrap_or(0);
+                    } else {
+                        *selected = (*selected).min(visible.len().saturating_sub(1));
+                    }
+                }
+            }
             Message::Output(text) => self.say(NoticeLevel::Info, text),
             Message::Error(text) => self.say(NoticeLevel::Error, text),
         }
@@ -298,8 +353,13 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
             Event::Paste(text) => {
-                self.editor.insert(&text);
-                self.sync_suggestion_selection();
+                if let Some(Overlay::Models { query, selected, .. }) = &mut self.overlay {
+                    query.push_str(text.trim_matches(['\r', '\n']));
+                    *selected = 0;
+                } else {
+                    self.editor.insert(&text);
+                    self.sync_suggestion_selection();
+                }
             }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll_up(WHEEL),
@@ -469,6 +529,7 @@ impl App {
             },
             "/keys" => self.overlay = Some(Overlay::Help { scroll: 0 }),
             "/sessions" => self.connection.list_sessions(),
+            "/model" => self.open_models(),
             "/new" => {
                 if let Some(live) = &self.live {
                     let meta = &live.0.state.meta;
@@ -477,6 +538,27 @@ impl App {
                 }
             }
             _ => self.call(methods::PROMPT, json!({"text": text})),
+        }
+    }
+
+    fn open_models(&mut self) {
+        let Link::Up(rpc) = &self.link else {
+            return self.say(NoticeLevel::Error, "not connected to the session".into());
+        };
+        let current = self.live.as_ref().and_then(|l| l.0.state.meta.model.clone());
+        self.overlay = Some(Overlay::Models {
+            list: current.into_iter().collect(),
+            query: String::new(),
+            selected: 0,
+            loading: true,
+        });
+        self.connection.list_models(rpc);
+    }
+
+    fn set_model(&mut self, model: String) {
+        match &self.link {
+            Link::Up(rpc) => self.connection.set_model(rpc, model),
+            _ => self.say(NoticeLevel::Error, "not connected to the session".into()),
         }
     }
 
@@ -495,6 +577,47 @@ impl App {
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down => *scroll = scroll.saturating_add(1),
                 _ => self.overlay = None,
+            }
+            return;
+        }
+        if let Some(Overlay::Models {
+            list,
+            query,
+            selected,
+            ..
+        }) = &mut self.overlay
+        {
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => {
+                    let len = filtered_models(list, query).len();
+                    *selected = (*selected + 1).min(len.saturating_sub(1));
+                }
+                KeyCode::Enter => {
+                    let chosen = filtered_models(list, query)
+                        .get(*selected)
+                        .map(|model| (*model).to_owned());
+                    self.overlay = None;
+                    if let Some(model) = chosen {
+                        self.set_model(model);
+                    }
+                }
+                KeyCode::Esc => self.overlay = None,
+                KeyCode::Char('c') if control => self.overlay = None,
+                KeyCode::Char('u') if control => {
+                    query.clear();
+                    *selected = 0;
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    *selected = 0;
+                }
+                KeyCode::Char(c) if !control => {
+                    query.push(c);
+                    *selected = 0;
+                }
+                _ => {}
             }
             return;
         }

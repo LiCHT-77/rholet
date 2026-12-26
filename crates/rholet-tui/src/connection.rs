@@ -24,6 +24,7 @@ pub enum Message {
     Shutdown,
     Sessions(Vec<SessionSummary>),
     Commands(Vec<CommandInfo>),
+    Models(Vec<String>),
     Output(String),
     Error(String),
 }
@@ -184,6 +185,35 @@ impl Connection {
             if let Ok(commands) = rpc.call(methods::COMMAND_LIST, Empty {}).await {
                 let _ = messages.send(Message::Commands(commands));
             }
+        });
+    }
+
+    pub fn list_models(&self, rpc: &RpcClient) {
+        let (rpc, messages) = (rpc.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            match rpc.call::<Vec<String>>(methods::MODEL_LIST, Empty {}).await {
+                Ok(models) => {
+                    let _ = messages.send(Message::Models(models));
+                }
+                Err(e) => {
+                    let _ = messages.send(Message::Models(Vec::new()));
+                    let _ = messages.send(Message::Error(e.message));
+                }
+            }
+        });
+    }
+
+    pub fn set_model(&self, rpc: &RpcClient, model: String) {
+        let (rpc, messages) = (rpc.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            let message = match rpc
+                .call::<Value>(methods::UPDATE, serde_json::json!({"model": model}))
+                .await
+            {
+                Ok(_) => Message::Output(format!("model set to {model}")),
+                Err(e) => Message::Error(e.message),
+            };
+            let _ = messages.send(message);
         });
     }
 

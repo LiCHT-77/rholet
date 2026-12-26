@@ -115,6 +115,18 @@ pub async fn run(endpoint: Endpoint) -> Result<()> {
         .on_receive_request(
             {
                 let bridge = bridge.clone();
+                async move |request: acp::SetSessionConfigOptionRequest, responder, connection| {
+                    respond(
+                        responder,
+                        bridge.set_session_config_option(request, connection).await,
+                    )
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let bridge = bridge.clone();
                 async move |request: acp::PromptRequest, responder, connection| {
                     let bridge = bridge.clone();
                     let prompt_connection = connection.clone();
@@ -207,11 +219,11 @@ impl Bridge {
         request: acp::NewSessionRequest,
         connection: v1::ConnectionTo<Client>,
     ) -> BridgeResult<acp::NewSessionResponse> {
-        validate_setup(
+        let initial_model = validate_setup(
             &request.mcp_servers,
             &request.additional_directories,
             request.system_prompt.is_some(),
-            !request.config_options.is_empty(),
+            &request.config_options,
         )?;
         let cwd_path = self.normalize_new_cwd(&request.cwd)?;
         let cwd = cwd_path
@@ -222,17 +234,22 @@ impl Bridge {
         let session_id = broker
             .create(method::CreateParams {
                 cwd: Some(cwd),
-                model: None,
+                model: initial_model,
                 title: None,
                 parent: None,
             })
             .await
             .map_err(|error| rpc_error(error, None))?;
-        let (handle, _snapshot) = self
+        let (handle, snapshot) = self
             .attach(session_id.as_str(), connection.clone(), false)
             .await?;
         send_commands(&handle, connection).await;
-        Ok(acp::NewSessionResponse::new(handle.id.clone()))
+        let config_options = model_config_options(&handle.rpc, snapshot.state.meta.model.as_deref()).await;
+        let mut response = acp::NewSessionResponse::new(handle.id.clone());
+        if !config_options.is_empty() {
+            response = response.config_options(config_options);
+        }
+        Ok(response)
     }
 
     async fn load_session(
@@ -240,19 +257,28 @@ impl Bridge {
         request: acp::LoadSessionRequest,
         connection: v1::ConnectionTo<Client>,
     ) -> BridgeResult<acp::LoadSessionResponse> {
-        validate_setup(
+        let initial_model = validate_setup(
             &request.mcp_servers,
             &request.additional_directories,
             request.system_prompt.is_some(),
-            !request.config_options.is_empty(),
+            &request.config_options,
         )?;
-        self.validate_existing_session(request.session_id.0.as_ref(), &request.cwd)
-            .await?;
-        let (handle, _snapshot) = self
-            .attach(request.session_id.0.as_ref(), connection.clone(), true)
-            .await?;
+        let id = request.session_id.0.as_ref();
+        self.validate_existing_session(id, &request.cwd).await?;
+        let (handle, snapshot) = self.attach(id, connection.clone(), true).await?;
+        let current_model = if let Some(model) = initial_model {
+            rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"model": model}), id).await?;
+            Some(model)
+        } else {
+            snapshot.state.meta.model
+        };
         send_commands(&handle, connection).await;
-        Ok(acp::LoadSessionResponse::new())
+        let config_options = model_config_options(&handle.rpc, current_model.as_deref()).await;
+        let mut response = acp::LoadSessionResponse::new();
+        if !config_options.is_empty() {
+            response = response.config_options(config_options);
+        }
+        Ok(response)
     }
 
     async fn resume_session(
@@ -260,19 +286,28 @@ impl Bridge {
         request: acp::ResumeSessionRequest,
         connection: v1::ConnectionTo<Client>,
     ) -> BridgeResult<acp::ResumeSessionResponse> {
-        validate_setup(
+        let initial_model = validate_setup(
             &request.mcp_servers,
             &request.additional_directories,
             request.system_prompt.is_some(),
-            !request.config_options.is_empty(),
+            &request.config_options,
         )?;
-        self.validate_existing_session(request.session_id.0.as_ref(), &request.cwd)
-            .await?;
-        let (handle, _snapshot) = self
-            .attach(request.session_id.0.as_ref(), connection.clone(), false)
-            .await?;
+        let id = request.session_id.0.as_ref();
+        self.validate_existing_session(id, &request.cwd).await?;
+        let (handle, snapshot) = self.attach(id, connection.clone(), false).await?;
+        let current_model = if let Some(model) = initial_model {
+            rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"model": model}), id).await?;
+            Some(model)
+        } else {
+            snapshot.state.meta.model
+        };
         send_commands(&handle, connection).await;
-        Ok(acp::ResumeSessionResponse::new())
+        let config_options = model_config_options(&handle.rpc, current_model.as_deref()).await;
+        let mut response = acp::ResumeSessionResponse::new();
+        if !config_options.is_empty() {
+            response = response.config_options(config_options);
+        }
+        Ok(response)
     }
 
     async fn list_sessions(
@@ -365,6 +400,30 @@ impl Bridge {
         let (handle, _snapshot) = self.attach(id, connection, false).await?;
         rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"title": title}), id).await?;
         Ok(acp::SetSessionTitleResponse::new(title))
+    }
+
+    async fn set_session_config_option(
+        &self,
+        request: acp::SetSessionConfigOptionRequest,
+        connection: v1::ConnectionTo<Client>,
+    ) -> BridgeResult<acp::SetSessionConfigOptionResponse> {
+        if request.config_id.0.as_ref() != "model" {
+            return Err(invalid(format!(
+                "unsupported session config option: {}",
+                request.config_id
+            )));
+        }
+        let model = request
+            .value
+            .as_value_id()
+            .ok_or_else(|| invalid("the model config option must be a string"))?
+            .0
+            .to_string();
+        let id = request.session_id.0.as_ref();
+        let (handle, _snapshot) = self.attach(id, connection, false).await?;
+        rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"model": model}), id).await?;
+        let config_options = model_config_options(&handle.rpc, Some(&model)).await;
+        Ok(acp::SetSessionConfigOptionResponse::new(config_options))
     }
 
     async fn prompt(
@@ -706,16 +765,31 @@ fn forward_event(
             spawn_permission(connection.clone(), id.to_owned(), approval.clone(), rpc.clone());
             Ok(())
         }
-        Event::SessionUpdated { title, .. } => {
+        Event::SessionUpdated { title, model } => {
             if let Some(title) = title {
                 notify(
                     connection,
                     id,
                     acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().title(title.clone())),
-                )
-            } else {
-                Ok(())
+                )?;
             }
+            if let Some(model) = model {
+                let connection = connection.clone();
+                let id = id.to_owned();
+                let rpc = rpc.clone();
+                let model = model.clone();
+                tokio::spawn(async move {
+                    let options = model_config_options(&rpc, Some(&model)).await;
+                    if !options.is_empty() {
+                        let _ = notify(
+                            &connection,
+                            &id,
+                            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
+                        );
+                    }
+                });
+            }
+            Ok(())
         }
         Event::Notice { notice } => {
             let notices = client_supports_notices(client_capabilities);
@@ -958,12 +1032,46 @@ fn notify_tool_update(
     )
 }
 
+async fn model_config_options(rpc: &RpcClient, current: Option<&str>) -> Vec<acp::SessionConfigOption> {
+    let fetched: Vec<String> = rpc.call(session::MODEL_LIST, json!({})).await.unwrap_or_default();
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    for model in fetched {
+        if seen.insert(model.clone()) {
+            models.push(model);
+        }
+    }
+    if let Some(current) = current
+        && seen.insert(current.to_owned())
+    {
+        models.insert(0, current.to_owned());
+    }
+    if models.is_empty() {
+        return Vec::new();
+    }
+    let mut options = Vec::new();
+    let current_value = match current {
+        Some(model) => model.to_owned(),
+        None => {
+            options.push(acp::SessionConfigSelectOption::new("", "Unset"));
+            String::new()
+        }
+    };
+    for model in models {
+        options.push(acp::SessionConfigSelectOption::new(model.clone(), model));
+    }
+    vec![
+        acp::SessionConfigOption::select("model", "Model", current_value, options)
+            .category(acp::SessionConfigOptionCategory::Model),
+    ]
+}
+
 fn validate_setup(
     mcp_servers: &[acp::McpServer],
     additional_directories: &[std::path::PathBuf],
     has_system_prompt: bool,
-    has_config_options: bool,
-) -> BridgeResult<()> {
+    config_options: &[acp::InitialSessionConfigOption],
+) -> BridgeResult<Option<String>> {
     if !mcp_servers.is_empty() {
         return Err(invalid("per-session MCP servers are not supported yet"));
     }
@@ -973,10 +1081,29 @@ fn validate_setup(
     if has_system_prompt {
         return Err(invalid("per-session system prompts are not supported"));
     }
-    if has_config_options {
-        return Err(invalid("session config options are not supported"));
+    let mut initial_model = None;
+    for option in config_options {
+        if option.config_id.0.as_ref() != "model" {
+            return Err(invalid(format!(
+                "unsupported session config option: {}",
+                option.config_id
+            )));
+        }
+        let model = option
+            .value
+            .as_value_id()
+            .ok_or_else(|| invalid("the model config option must be a string"))?
+            .0
+            .to_string();
+        if !model
+            .split_once('/')
+            .is_some_and(|(provider, name)| !provider.is_empty() && !name.is_empty())
+        {
+            return Err(invalid("a model is written as provider/model"));
+        }
+        initial_model = Some(model);
     }
-    Ok(())
+    Ok(initial_model)
 }
 
 fn prompt_input(prompt: Vec<acp::ContentBlock>) -> BridgeResult<(String, Vec<method::ImageInput>)> {

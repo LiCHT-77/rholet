@@ -19,11 +19,17 @@ pub async fn run(
 ) -> Result<ExitCode> {
     let prompt = read_text(&args.prompt)?;
     let broker = endpoint.connect().await?;
-    let (id, created) = match args.session {
-        Some(session) => (session, false),
-        None => (broker.create(create(args.new)?).await?.0, true),
+    let (id, created, update_model) = match args.session {
+        Some(session) => (session, false, args.new.model),
+        None => (broker.create(create(args.new)?).await?.0, true, None),
     };
     let mut session = broker.attach(&id).await?;
+    if let Some(model) = update_model {
+        session
+            .rpc
+            .call::<Value>(methods::UPDATE, json!({"model": model}))
+            .await?;
+    }
     let mut live = Live::subscribe(&session.rpc).await?;
     let mut target_turn = None;
 
