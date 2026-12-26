@@ -342,6 +342,10 @@ impl App {
     }
 
     fn finish_selection(&mut self) {
+        self.finish_selection_with(copy_to_clipboard);
+    }
+
+    fn finish_selection_with(&mut self, copy: impl FnOnce(&str) -> CopyOutcome) {
         let Some(selection) = self.selection else { return };
         if selection.anchor == selection.head {
             self.selection = None;
@@ -353,13 +357,14 @@ impl App {
             return;
         }
         let characters = text.chars().count();
-        self.copy_status = Some(match copy_to_clipboard(&text) {
+        self.copy_status = Some(match copy(&text) {
             CopyOutcome::Clipboard => format!("copied {characters} characters"),
             CopyOutcome::TerminalUnconfirmed => {
                 format!("sent {characters} characters; terminal clipboard support is unknown")
             }
             CopyOutcome::Unavailable => "clipboard is unavailable".into(),
         });
+        self.selection = None;
     }
 
     pub fn selected_text(&self) -> String {
@@ -630,5 +635,32 @@ impl App {
         if let Some(command) = self.suggestions().get(selected) {
             self.editor.set(format!("/{} ", command.name));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn copying_clears_the_selection() {
+        let (connection, _inbox) = Connection::detached();
+        let mut app = App::new(connection);
+        app.copy_rows = vec![Some(CopyText {
+            prefix_width: 0,
+            copied_prefix_width: 0,
+            continuation: false,
+            leading: String::new(),
+            text: "copy me".into(),
+        })];
+        app.selection = Some(Selection {
+            anchor: (0, 0),
+            head: (0, 6),
+        });
+        app.finish_selection_with(|text| {
+            assert_eq!(text, "copy me");
+            CopyOutcome::Clipboard
+        });
+        assert_eq!(app.selection, None);
     }
 }

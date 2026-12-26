@@ -404,14 +404,16 @@ fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Row> {
     lines
 }
 
-fn highlight_line(line: Line<'static>, start_column: usize, end_column: usize) -> Line<'static> {
+fn highlight_row(row: Row, start_column: usize, end_column: usize) -> Line<'static> {
+    let Some(copy) = row.copy else { return row.line };
     let mut spans = Vec::new();
     let mut column = 0;
-    for span in line.spans {
+    for span in row.line.spans {
         for grapheme in span.content.graphemes(true) {
             let width = grapheme.width();
             let next = column + width;
-            let selected = next > start_column && column < end_column;
+            let copyable = column < copy.copied_prefix_width || column >= copy.prefix_width;
+            let selected = copyable && next > start_column && column < end_column;
             let style = if selected {
                 span.style.add_modifier(Modifier::REVERSED)
             } else {
@@ -523,7 +525,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             } else {
                 usize::MAX
             };
-            highlight_line(row.line, start, end)
+            highlight_row(row, start, end)
         })
         .collect();
     frame.render_widget(Paragraph::new(visible_lines), body);
@@ -750,6 +752,27 @@ mod tests {
              ────────────────────────────────────────────\n\
              idle  p/m  ↑0 ↓0  /work"
         );
+    }
+
+    #[test]
+    fn highlight_marks_only_copyable_cells() {
+        let row = Row {
+            line: Line::from("    abc"),
+            copy: Some(CopyText {
+                prefix_width: 4,
+                copied_prefix_width: 0,
+                continuation: false,
+                leading: String::new(),
+                text: "abc".into(),
+            }),
+        };
+        let line = highlight_row(row, 0, usize::MAX);
+        let reversed: Vec<_> = line
+            .spans
+            .iter()
+            .map(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+            .collect();
+        assert_eq!(reversed, [false, false, false, false, true, true, true]);
     }
 
     #[tokio::test]
