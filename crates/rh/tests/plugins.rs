@@ -28,10 +28,67 @@ async fn plugins_load_when_they_are_first_needed() {
             "anthropic",
             "context",
             "permissions",
+            "skills",
             "subagent",
             "tools"
         ]
     );
+}
+
+#[tokio::test]
+async fn agent_skills_are_listed_and_activated_on_demand() {
+    let home = Home::new(AUTO).await;
+    home.write(
+        ".agents/skills/project-skill/SKILL.md",
+        "---\nname: project-skill\ndescription: Handles project work. Use when the task concerns the project.\n---\n\nFollow the project skill.\n",
+    );
+    home.write(".agents/skills/project-skill/references/details.md", "details\n");
+    let user = home.path("home/.agents/skills/user-skill");
+    fs::create_dir_all(&user).unwrap();
+    fs::write(
+        user.join("SKILL.md"),
+        "---\nname: user-skill\ndescription: Helps everywhere. Use when no project skill fits.\n---\n\nFollow the user skill.\n",
+    )
+    .unwrap();
+    let shadowed = home.path("home/.agents/skills/project-skill");
+    fs::create_dir_all(&shadowed).unwrap();
+    fs::write(
+        shadowed.join("SKILL.md"),
+        "---\nname: project-skill\ndescription: The shadowed user version.\n---\n\nShadowed.\n",
+    )
+    .unwrap();
+
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let first = home.model.request(0);
+    let system = first["system"][0]["text"].as_str().unwrap();
+    assert!(system.contains("<name>project-skill</name>"), "{system}");
+    assert!(system.contains("<name>user-skill</name>"), "{system}");
+    assert!(
+        system.contains("Use when the task concerns the project"),
+        "{system}"
+    );
+    assert!(!system.contains("Follow the project skill"), "{system}");
+    assert!(!system.contains("The shadowed user version"), "{system}");
+    let tool = home.model.request(0)["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "activate_skill")
+        .cloned()
+        .expect("the activation tool is offered");
+    assert_eq!(
+        tool["input_schema"]["properties"]["name"]["enum"],
+        json!(["project-skill", "user-skill"])
+    );
+
+    let answer = client
+        .ask(r#"call activate_skill {"name": "project-skill"}"#)
+        .await;
+    assert!(answer.contains("Follow the project skill"), "{answer}");
+    assert!(answer.contains("Skill directory: "), "{answer}");
+    assert!(answer.contains("<file>references/details.md</file>"), "{answer}");
+    assert!(!answer.contains("name: project-skill"), "{answer}");
 }
 
 #[tokio::test]

@@ -70,6 +70,7 @@ const BUILTINS: &[(&str, &str)] = builtins![
     "mcp",
     "openai",
     "permissions",
+    "skills",
     "subagent",
     "tools",
 ];
