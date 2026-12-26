@@ -1,6 +1,7 @@
 use crate::{
     app::{App, Link, Overlay},
-    text::{CopyText, MappedLine, markdown_mapped, plain, wrap_mapped},
+    markdown::markdown_mapped,
+    text::{CopyText, MappedLine, plain, wrap_mapped},
 };
 use ratatui::{
     Frame,
@@ -184,14 +185,17 @@ fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, exp
             (Block::Text { text }, Role::User) => {
                 lines.extend(styled(text, Style::new().bold(), width, "› ", "  "))
             }
-            (Block::Text { text }, Role::Assistant) => {
-                lines.extend(markdown_mapped(text.trim(), width).into_iter().map(Row::from))
-            }
+            (Block::Text { text }, Role::Assistant) => lines.extend(
+                markdown_mapped(text.trim(), width, Style::new())
+                    .into_iter()
+                    .map(Row::from),
+            ),
             (Block::Thinking { text, .. }, _) if !text.is_empty() => {
-                let shown = styled(text.trim(), DIM.italic(), width, "", "");
+                let shown = markdown_mapped(text.trim(), width, DIM.italic());
                 let count = shown.len();
                 let mut shown: Vec<_> = shown
                     .into_iter()
+                    .map(Row::from)
                     .skip(if expanded { 0 } else { count.saturating_sub(3) })
                     .collect();
                 if !expanded {
