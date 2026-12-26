@@ -131,7 +131,7 @@ export default definePlugin(async (rholet) => {
   const discover = async () => {
     const found = new Map<string, Skill>();
 
-    const add = async (location: string, directoryName: string) => {
+    const add = async (location: string, directoryName: string, directory: string) => {
       let text: string;
       try {
         text = await rholet.fs.readText(location);
@@ -147,7 +147,6 @@ export default definePlugin(async (rholet) => {
         return;
       }
       if (name !== directoryName) warn(`${location}: skill name ${name} does not match directory ${directoryName}`);
-      const directory = location.slice(0, -"/SKILL.md".length);
       const existing = found.get(name);
       if (existing) warn(`skill ${name} at ${location} shadows ${existing.location}`);
       found.set(name, { name, description, location, directory });
@@ -157,11 +156,12 @@ export default definePlugin(async (rholet) => {
       try {
         if ((await rholet.fs.stat(path))?.type !== "file") return false;
         const location = await rholet.fs.resolve(path);
-        if (boundary && !isWithin(location, boundary)) {
+        const directory = await rholet.fs.resolve(path.slice(0, -"/SKILL.md".length));
+        if (boundary && (!isWithin(location, boundary) || !isWithin(directory, boundary))) {
           warn(`skipping ${path}: it resolves outside ${boundary}`);
           return true;
         }
-        await add(location, directoryName);
+        await add(location, directoryName, directory);
         return true;
       } catch (error: any) {
         warn(`cannot inspect skill ${path}: ${error.message}`);

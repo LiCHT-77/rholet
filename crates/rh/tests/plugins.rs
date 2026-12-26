@@ -177,6 +177,29 @@ async fn a_denied_skill_file_cannot_be_activated_through_its_directory() {
 }
 
 #[tokio::test]
+async fn a_linked_skill_file_uses_the_package_directory_for_resources() {
+    let home = Home::new(AUTO).await;
+    home.write(
+        "shared/instructions.md",
+        "---\nname: linked-skill\ndescription: Handles linked work. Use when the task is linked.\n---\n\nLinked instructions.\n",
+    );
+    home.write(".agents/skills/linked-skill/references/details.md", "details\n");
+    std::os::unix::fs::symlink(
+        "../../../shared/instructions.md",
+        home.project().join(".agents/skills/linked-skill/SKILL.md"),
+    )
+    .unwrap();
+
+    let mut client = home.session().await;
+    let answer = client
+        .ask(r#"call activate_skill {"name": "linked-skill"}"#)
+        .await;
+    assert!(answer.contains("Linked instructions"), "{answer}");
+    assert!(answer.contains(".agents/skills/linked-skill"), "{answer}");
+    assert!(answer.contains("<file>references/details.md</file>"), "{answer}");
+}
+
+#[tokio::test]
 async fn project_skill_links_cannot_escape_but_user_links_can() {
     let home = Home::new(AUTO).await;
     let outside_skill = home.path("outside/escape-skill");
