@@ -520,7 +520,7 @@ fn approval_lines(
         rows: lines,
         detail_hidden: hidden > 0,
         context_hidden: title_rows < title_total || reason_rows < reason_total,
-        critical_visible: title_rows == title_total && options_rows == options_total,
+        critical_visible: options_rows == options_total,
     }
 }
 
@@ -1234,6 +1234,24 @@ mod tests {
         let screen = f.screen();
         assert!(
             screen.contains("write x") && screen.contains("1. Once") && screen.contains("3. Deny"),
+            "{screen}"
+        );
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+    }
+
+    #[tokio::test]
+    async fn a_long_title_can_be_answered_when_all_choices_are_visible() {
+        let mut f = Fixture::new(30, 8).await;
+        let title = "write a file with a very long explanatory title";
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": title, "detail": "+new", "created_at": 1}}));
+        let screen = f.screen();
+        assert!(f.app.approval_context_hidden, "{screen}");
+        assert!(
+            screen.contains("1. Once") && screen.contains("3. Deny"),
             "{screen}"
         );
         f.app.approval_seen.as_mut().unwrap().1 = 0;
