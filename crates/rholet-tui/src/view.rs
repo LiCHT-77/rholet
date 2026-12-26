@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Link, Overlay, filtered_models},
+    app::{APPROVAL_OPTIONS, App, Link, Overlay, filtered_models},
     markdown::markdown_mapped,
     text::{CopyText, MappedLine, plain, wrap_mapped},
 };
@@ -31,7 +31,7 @@ const KEYS: [(&str, &str); 16] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
-    ("y / a / n", "allow, always allow, deny"),
+    ("↑/↓ + Enter", "choose an approval"),
     ("Up / Down", "history or command selection"),
     ("PageUp / PageDown", "scroll"),
     ("Drag", "copy transcript text"),
@@ -303,8 +303,21 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
         )));
     }
     if let Some(approval) = state.approvals.first() {
+        if app.approval_context_hidden {
+            let mut context = styled(&approval.title, Style::new().bold(), width, "", "  ");
+            if !approval.reason.is_empty() {
+                context.extend(styled(
+                    &approval.reason,
+                    Style::new().fg(Color::Yellow),
+                    width,
+                    "",
+                    "",
+                ));
+            }
+            pieces.push(Piece::Owned(context));
+        }
         let detail = detail_lines(approval, width);
-        if detail.len() > MAX_DETAIL_ROWS {
+        if detail.len() > MAX_DETAIL_ROWS || app.approval_detail_hidden {
             pieces.push(Piece::Owned(detail));
         }
     }
@@ -372,21 +385,129 @@ fn detail_lines(approval: &Approval, width: usize) -> Vec<Row> {
     lines.collect()
 }
 
-fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Row> {
-    let mut lines = styled(&approval.title, Style::new().bold(), width, "", "  ");
-    if !approval.reason.is_empty() {
-        lines.extend(styled(
-            &approval.reason,
-            Style::new().fg(Color::Yellow),
-            width,
-            "",
-            "",
-        ));
+fn approval_option_spans(index: usize, label: &'static str, chosen: bool) -> Vec<Span<'static>> {
+    let marker = if chosen { "❯" } else { " " };
+    let number = format!("{}. ", index + 1);
+    vec![
+        if chosen {
+            Span::styled(format!("{marker} "), Color::Magenta).bold()
+        } else {
+            Span::styled(format!("{marker} "), DIM)
+        },
+        if chosen { number.bold() } else { number.dim() },
+        if chosen { label.bold() } else { label.into() },
+    ]
+}
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| span.content.width()).sum()
+}
+
+fn options_width(options: &[Vec<Span<'static>>]) -> usize {
+    options.iter().map(|spans| spans_width(spans)).sum::<usize>() + 3 * options.len().saturating_sub(1)
+}
+
+fn horizontal_options(options: Vec<Vec<Span<'static>>>) -> Line<'static> {
+    let mut keys = Vec::new();
+    for (index, spans) in options.into_iter().enumerate() {
+        if index > 0 {
+            keys.push("   ".into());
+        }
+        keys.extend(spans);
     }
+    Line::from(keys)
+}
+
+fn approval_option_rows(width: usize, selected: usize) -> Vec<Row> {
+    let options: Vec<_> = APPROVAL_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, (label, _))| approval_option_spans(index, label, index == selected))
+        .collect();
+    if options_width(&options) <= width {
+        return vec![horizontal_options(options).into()];
+    }
+
+    const COMPACT_LABELS: [&str; 3] = ["Once", "Always", "Deny"];
+    let compact: Vec<_> = COMPACT_LABELS
+        .iter()
+        .enumerate()
+        .map(|(index, label)| approval_option_spans(index, label, index == selected))
+        .collect();
+    if options_width(&compact) <= width {
+        return vec![horizontal_options(compact).into()];
+    }
+    compact
+        .into_iter()
+        .map(|spans| Line::from(spans).into())
+        .collect()
+}
+
+struct ApprovalLines {
+    rows: Vec<Row>,
+    detail_hidden: bool,
+    context_hidden: bool,
+    critical_visible: bool,
+}
+
+fn approval_core_rows(approval: &Approval, more: usize, width: usize, selected: usize) -> usize {
+    styled(&approval.title, Style::new().bold(), width, "", "  ").len()
+        + approval_option_rows(width, selected).len()
+        + usize::from(more > 0)
+}
+
+fn approval_lines(
+    approval: &Approval,
+    more: usize,
+    width: usize,
+    selected: usize,
+    max_rows: usize,
+) -> ApprovalLines {
+    if max_rows == 0 {
+        return ApprovalLines {
+            rows: Vec::new(),
+            detail_hidden: !approval.detail.is_empty(),
+            context_hidden: !approval.title.is_empty() || !approval.reason.is_empty(),
+            critical_visible: false,
+        };
+    }
+
+    let title = styled(&approval.title, Style::new().bold(), width, "", "  ");
+    let reason = if approval.reason.is_empty() {
+        Vec::new()
+    } else {
+        styled(&approval.reason, Style::new().fg(Color::Yellow), width, "", "")
+    };
+    let options = approval_option_rows(width, selected);
+    let extra_rows = usize::from(more > 0);
+    let title_total = title.len();
+    let options_total = options.len();
+    let reason_total = reason.len();
+
+    let mut lines = Vec::new();
+    let title_rows = title
+        .len()
+        .min(max_rows.saturating_sub(options.len() + extra_rows));
+    lines.extend(title.into_iter().take(title_rows));
+    let options_rows = options.len().min(max_rows.saturating_sub(lines.len()));
+    lines.extend(options.into_iter().take(options_rows));
+    if more > 0 && lines.len() < max_rows {
+        lines.push(Line::styled(format!("  {more} more waiting"), DIM).into());
+    }
+    let reason_rows = reason.len().min(max_rows.saturating_sub(lines.len()));
+    lines.extend(reason.into_iter().take(reason_rows));
+
     let detail = detail_lines(approval, width);
-    let hidden = detail.len().saturating_sub(MAX_DETAIL_ROWS);
-    lines.extend(detail.into_iter().take(MAX_DETAIL_ROWS));
-    if hidden > 0 {
+    let available = max_rows.saturating_sub(lines.len());
+    let preview_rows = MAX_DETAIL_ROWS.min(available);
+    let shown = if detail.len() <= preview_rows {
+        detail.len()
+    } else {
+        MAX_DETAIL_ROWS.min(available.saturating_sub(1))
+    };
+    let hidden = detail.len().saturating_sub(shown);
+    lines.extend(detail.into_iter().take(shown));
+    if hidden > 0 && lines.len() < max_rows {
         lines.push(
             Line::styled(
                 format!("  … {hidden} more lines; all of it is above"),
@@ -395,19 +516,12 @@ fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Row> {
             .into(),
         );
     }
-    let mut keys = vec![
-        "y".bold(),
-        " allow  ".into(),
-        "a".bold(),
-        " always  ".into(),
-        "n".bold(),
-        " deny".into(),
-    ];
-    if more > 0 {
-        keys.push(Span::styled(format!("   {more} more waiting"), DIM));
+    ApprovalLines {
+        rows: lines,
+        detail_hidden: hidden > 0,
+        context_hidden: title_rows < title_total || reason_rows < reason_total,
+        critical_visible: options_rows == options_total,
     }
-    lines.push(Line::from(keys).into());
-    lines
 }
 
 fn highlight_row(row: Row, start_column: usize, end_column: usize) -> Line<'static> {
@@ -496,21 +610,48 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let first_row = (cursor_row + 1).saturating_sub(input_rows);
 
     let approvals = app.live.as_ref().map_or(0, |l| l.0.state.approvals.len());
-    let approval = app
-        .approval()
-        .map(|a| approval_lines(a, approvals - 1, width - 4))
-        .unwrap_or_default();
+    let has_approval = app.approval().is_some();
     let suggestions = app.suggestions();
-    let suggestion_rows = suggestions.len().min(8);
-    let approval_rows = if approval.is_empty() {
-        0
-    } else {
-        approval.len() + 2
+    let suggestion_rows = if has_approval { 0 } else { suggestions.len().min(8) };
+    let mut input_height = input_rows + 2;
+    let core_rows = match app.approval() {
+        Some(approval) => approval_core_rows(approval, approvals - 1, width - 4, app.approval_choice),
+        None => 0,
     };
+    let normal_chrome_rows = input_height + suggestion_rows + 1 + 1;
+    if has_approval && (area.height as usize).saturating_sub(normal_chrome_rows) < core_rows + 2 {
+        input_height = 0;
+    }
+    let chrome_rows = input_height + suggestion_rows + 1 + 1;
+    let max_approval_rows = (area.height as usize).saturating_sub(chrome_rows);
+    let max_approval_content_rows = max_approval_rows.saturating_sub(2);
+    let approval_layout = match app.approval() {
+        Some(approval) => approval_lines(
+            approval,
+            approvals - 1,
+            width - 4,
+            app.approval_choice,
+            max_approval_content_rows,
+        ),
+        None => ApprovalLines {
+            rows: Vec::new(),
+            detail_hidden: false,
+            context_hidden: false,
+            critical_visible: false,
+        },
+    };
+    app.approval_detail_hidden = approval_layout.detail_hidden;
+    app.approval_context_hidden = approval_layout.context_hidden;
+    let approval_rows = if has_approval && max_approval_content_rows > 0 {
+        approval_layout.rows.len() + 2
+    } else {
+        0
+    };
+    app.approval_interactive = has_approval && approval_rows > 0 && approval_layout.critical_visible;
     let [body, approval_area, input, hints, status] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(approval_rows as u16),
-        Constraint::Length(input_rows as u16 + 2),
+        Constraint::Length(input_height as u16),
         Constraint::Length(suggestion_rows as u16),
         Constraint::Length(1),
     ])
@@ -545,9 +686,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
 
     if approval_rows > 0 {
         let border = Border::bordered()
-            .title(" Allow this? ")
+            .title(" Allow this? (↑/↓, Enter) ")
             .border_style(Color::Magenta);
-        let approval_lines: Vec<_> = approval.into_iter().map(|row| row.line).collect();
+        let approval_lines: Vec<_> = approval_layout.rows.into_iter().map(|row| row.line).collect();
         frame.render_widget(Paragraph::new(approval_lines).block(border), approval_area);
     }
 
@@ -590,10 +731,11 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         .and_then(|l| l.0.state.meta.model.as_deref())
         .map(str::to_owned);
     match &mut app.overlay {
-        None => frame.set_cursor_position(Position::new(
+        None if !has_approval => frame.set_cursor_position(Position::new(
             input.x + cursor_column as u16,
             input.y + 1 + (cursor_row - first_row) as u16,
         )),
+        None => {}
         Some(overlay) => draw_overlay(overlay, current_model.as_deref(), frame, area),
     }
 }
@@ -964,7 +1106,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_approval_is_answered_with_one_key_but_not_while_typing() {
+    async fn approval_shortcuts_move_the_selection_without_submitting() {
         let mut f = Fixture::new(60, 20).await;
         f.event(json!({"type": "approval.requested", "approval": {
             "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
@@ -973,18 +1115,182 @@ mod tests {
             screen.contains("Allow this?") && screen.contains("write x") && screen.contains("+new"),
             "{screen}"
         );
-        f.type_text("y");
+        f.key(KeyCode::Char('2'), KeyModifiers::NONE);
+        assert!(f.screen().contains("❯ 2. Always allow"));
+        assert!(f.server.rx.try_recv().is_err());
         f.app.approval_seen.as_mut().unwrap().1 = 0;
-        f.type_text("y");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+        assert_eq!(
+            request["params"],
+            json!({"approval_id": "a1", "decision": "allow_always"})
+        );
+    }
+
+    #[tokio::test]
+    async fn modified_enter_does_not_answer_an_approval() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::ALT);
+        assert!(f.server.rx.try_recv().is_err());
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
         let request = f.request().await;
         assert_eq!(request["method"], "approval.respond");
         assert_eq!(
             request["params"],
             json!({"approval_id": "a1", "decision": "allow"})
         );
-        f.app.editor.insert("wh");
-        f.type_text("y");
-        assert_eq!(f.app.editor.text(), "why");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_hides_a_stale_approval_and_can_restart() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        assert!(f.screen().contains("Allow this?"));
+        f.app.on_message(Message::Stopped);
+        assert!(matches!(f.app.link, Link::Stopped));
+        assert!(!f.screen().contains("Allow this?"));
+        f.key(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(matches!(f.app.link, Link::Down(_)));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_does_not_lose_a_draft_on_enter() {
+        let mut f = Fixture::new(60, 20).await;
+        f.type_text("keep this draft");
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.app.on_message(Message::Stopped);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(f.app.editor.text(), "keep this draft");
+        assert!(f.server.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_draft_is_kept_but_not_sent_while_an_approval_is_open() {
+        let mut f = Fixture::new(60, 20).await;
+        f.type_text("2 please handle this");
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.screen();
+        f.type_text("x");
+        assert_eq!(f.app.editor.text(), "2 please handle this");
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+        assert_eq!(f.app.editor.text(), "2 please handle this");
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_chosen_with_arrows_and_enter() {
+        let mut f = Fixture::new(60, 24).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        let screen = f.screen();
+        assert!(
+            screen.contains("Allow this? (↑/↓, Enter)")
+                && screen.contains("❯ 1. Allow once")
+                && screen.contains("2. Always allow")
+                && screen.contains("3. Deny"),
+            "{screen}"
+        );
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(f.screen().contains("❯ 2. Always allow"));
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(f.screen().contains("❯ 3. Deny"));
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+        assert_eq!(
+            request["params"],
+            json!({"approval_id": "a1", "decision": "deny"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_approval_cannot_be_confirmed() {
+        let mut f = Fixture::new(40, 3).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        let screen = f.screen();
+        assert!(!screen.contains("1. Once"), "{screen}");
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_short_terminal_can_answer_a_visible_approval() {
+        let mut f = Fixture::new(40, 6).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        let screen = f.screen();
+        assert!(
+            screen.contains("write x") && screen.contains("1. Once") && screen.contains("3. Deny"),
+            "{screen}"
+        );
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+    }
+
+    #[tokio::test]
+    async fn a_long_title_can_be_answered_when_all_choices_are_visible() {
+        let mut f = Fixture::new(30, 8).await;
+        let title = "write a file with a very long explanatory title";
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": title, "detail": "+new", "created_at": 1}}));
+        let screen = f.screen();
+        assert!(f.app.approval_context_hidden, "{screen}");
+        assert!(
+            screen.contains("1. Once") && screen.contains("3. Deny"),
+            "{screen}"
+        );
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "approval.respond");
+    }
+
+    #[tokio::test]
+    async fn a_hidden_approval_reason_can_be_scrolled_in_the_transcript() {
+        let mut f = Fixture::new(30, 8).await;
+        let reason = (1..=4).map(|i| format!("why {i}")).collect::<Vec<_>>().join("\n");
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "reason": reason, "detail": "+new", "created_at": 1}}));
+        let mut seen = f.screen();
+        assert!(f.app.approval_context_hidden);
+        for _ in 0..6 {
+            f.key(KeyCode::PageUp, KeyModifiers::NONE);
+            seen.push_str(&f.screen());
+        }
+        for i in 1..=4 {
+            assert!(seen.contains(&format!("why {i}")), "{seen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_choices_stay_visible_in_a_short_terminal() {
+        let mut f = Fixture::new(40, 8).await;
+        let detail = (0..30)
+            .map(|i| format!("+line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": detail, "created_at": 1}}));
+        let screen = f.screen();
+        assert!(
+            screen.contains("1. Once") && screen.contains("2. Always") && screen.contains("3. Deny"),
+            "{screen}"
+        );
     }
 
     #[tokio::test]
@@ -997,7 +1303,12 @@ mod tests {
         let approval = json!({"id": "a1", "title": "write x", "detail": detail, "created_at": 1});
         f.event(json!({"type": "approval.requested", "approval": approval}));
         let mut seen = f.screen();
-        assert!(seen.contains("44 more lines; all of it is above") && seen.contains("y allow"));
+        assert!(
+            seen.contains("44 more lines; all of it is above")
+                && seen.contains("1. Once")
+                && seen.contains("3. Deny"),
+            "{seen}"
+        );
         for _ in 0..20 {
             f.key(KeyCode::PageUp, KeyModifiers::NONE);
             seen.push_str(&f.screen());

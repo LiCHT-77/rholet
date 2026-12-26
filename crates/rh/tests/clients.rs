@@ -100,6 +100,7 @@ async fn two_terminals_share_a_session_and_survive_each_other() {
     kill(pid.trim().parse().unwrap(), "KILL");
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     second.tmux(&["send-keys", "y"]);
+    second.tmux(&["send-keys", "Enter"]);
     second.shows("done: wrote n.txt").await;
     assert_eq!(home.read("n.txt").unwrap(), "from the second");
 
@@ -154,6 +155,7 @@ async fn the_tui_approves_cancels_and_comes_back_after_a_crash() {
     tui.shows("Allow this?").await;
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     tui.tmux(&["send-keys", "y"]);
+    tui.tmux(&["send-keys", "Enter"]);
     tui.shows("done: ok").await;
 
     tui.type_line("slow");

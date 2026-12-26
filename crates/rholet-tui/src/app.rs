@@ -37,6 +37,12 @@ fn next_effort(model: Option<&str>, current: Option<&str>) -> &'static str {
     rotation[index.map_or(0, |index| (index + 1) % rotation.len())]
 }
 
+pub const APPROVAL_OPTIONS: [(&str, Decision); 3] = [
+    ("Allow once", Decision::Allow),
+    ("Always allow", Decision::AllowAlways),
+    ("Deny", Decision::Deny),
+];
+
 fn copy_column(copy: &CopyText, visual_column: usize) -> usize {
     let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
     if visual_column < copy.copied_prefix_width {
@@ -216,6 +222,10 @@ pub struct App {
     selecting: bool,
     pub copy_status: Option<String>,
     pub approval_seen: Option<(rholet_protocol::ApprovalId, u64)>,
+    pub approval_choice: usize,
+    pub approval_detail_hidden: bool,
+    pub approval_context_hidden: bool,
+    pub approval_interactive: bool,
 }
 
 impl App {
@@ -248,6 +258,10 @@ impl App {
             selecting: false,
             copy_status: None,
             approval_seen: None,
+            approval_choice: 0,
+            approval_detail_hidden: false,
+            approval_context_hidden: false,
+            approval_interactive: false,
         }
     }
 
@@ -262,6 +276,9 @@ impl App {
     }
 
     pub fn approval(&self) -> Option<&Approval> {
+        if !matches!(&self.link, Link::Up(_)) {
+            return None;
+        }
         self.live.as_ref()?.0.state.approvals.first()
     }
 
@@ -363,6 +380,7 @@ impl App {
         let shown = self.approval().map(|a| a.id.clone());
         if self.approval_seen.as_ref().map(|(id, _)| id) != shown.as_ref() {
             self.approval_seen = shown.map(|id| (id, now_ms()));
+            self.approval_choice = 0;
         }
     }
 
@@ -373,7 +391,7 @@ impl App {
                 if let Some(Overlay::Models { query, selected, .. }) = &mut self.overlay {
                     query.push_str(text.trim_matches(['\r', '\n']));
                     *selected = 0;
-                } else {
+                } else if self.approval().is_none() {
                     self.editor.insert(&text);
                     self.sync_suggestion_selection();
                 }
@@ -526,35 +544,84 @@ impl App {
         }
     }
 
-    fn submit(&mut self) {
-        if self.editor.text().trim().is_empty() {
-            return;
+    fn selected_decision(&self) -> Decision {
+        APPROVAL_OPTIONS
+            .get(self.approval_choice)
+            .map_or(Decision::Allow, |(_, decision)| *decision)
+    }
+
+    fn move_approval_choice(&mut self, direction: isize) {
+        self.approval_choice =
+            (self.approval_choice as isize + direction).rem_euclid(APPROVAL_OPTIONS.len() as isize) as usize;
+    }
+
+    fn approval_key_choice(c: char) -> Option<usize> {
+        if let Some(index) = c.to_digit(10).and_then(|n| n.checked_sub(1))
+            && (index as usize) < APPROVAL_OPTIONS.len()
+        {
+            return Some(index as usize);
         }
-        if let Link::Down(_) = self.link {
-            return self.say(NoticeLevel::Error, "not connected to the session".into());
+        match c.to_ascii_lowercase() {
+            'y' => Some(0),
+            'a' => Some(1),
+            'n' => Some(2),
+            _ => None,
         }
+    }
+
+    fn take_input(&mut self) -> String {
         let text = self.editor.take();
         self.scroll = 0;
         self.wants_history = false;
         self.history_scroll_extra = 0;
-        match text.trim() {
-            "/quit" => self.quit = true,
-            "/stop" => match &self.link {
-                Link::Up(rpc) => self.connection.shutdown(rpc),
-                Link::Stopped => self.quit = true,
-                Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
-            },
-            "/keys" => self.overlay = Some(Overlay::Help { scroll: 0 }),
-            "/sessions" => self.connection.list_sessions(),
-            "/model" => self.open_models(),
+        text
+    }
+
+    fn submit(&mut self) {
+        if self.editor.text().trim().is_empty() {
+            return;
+        }
+        let command = self.editor.text().trim().to_owned();
+        match command.as_str() {
+            "/quit" => {
+                self.take_input();
+                self.quit = true;
+            }
+            "/stop" => {
+                self.take_input();
+                match &self.link {
+                    Link::Up(rpc) => self.connection.shutdown(rpc),
+                    Link::Stopped => self.quit = true,
+                    Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
+                }
+            }
+            "/keys" => {
+                self.take_input();
+                self.overlay = Some(Overlay::Help { scroll: 0 });
+            }
+            "/sessions" => {
+                self.take_input();
+                self.connection.list_sessions();
+            }
+            "/model" => {
+                self.take_input();
+                self.open_models();
+            }
             "/new" => {
+                self.take_input();
                 if let Some(live) = &self.live {
                     let meta = &live.0.state.meta;
                     self.connection
                         .create_session(meta.cwd.clone(), meta.model.clone(), meta.effort.clone());
                 }
             }
-            _ => self.call(methods::PROMPT, json!({"text": text})),
+            _ => {
+                if !matches!(&self.link, Link::Up(_)) {
+                    return self.say(NoticeLevel::Error, "not connected to the session".into());
+                }
+                let text = self.take_input();
+                self.call(methods::PROMPT, json!({"text": text}));
+            }
         }
     }
 
@@ -664,12 +731,33 @@ impl App {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
-        let deciding = self.editor.is_empty() && self.approval().is_some();
+        if self.approval().is_some() {
+            match key.code {
+                KeyCode::Char(c) if !control && Self::approval_key_choice(c).is_some() => {
+                    self.approval_choice = Self::approval_key_choice(c).expect("checked by the guard");
+                }
+                KeyCode::Up | KeyCode::Left => self.move_approval_choice(-1),
+                KeyCode::Down | KeyCode::Right => self.move_approval_choice(1),
+                KeyCode::Enter if key.modifiers.is_empty() && self.approval_interactive => {
+                    let decision = self.selected_decision();
+                    self.respond(decision);
+                }
+                KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
+                    self.call(methods::CANCEL, json!({}));
+                }
+                KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
+                KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
+                KeyCode::Char('o') if control => self.expanded = !self.expanded,
+                KeyCode::PageUp => self.scroll_up(self.height),
+                KeyCode::PageDown => self.scroll_down(self.height),
+                KeyCode::F(1) => self.overlay = Some(Overlay::Help { scroll: 0 }),
+                _ => {}
+            }
+            self.sync_suggestion_selection();
+            return;
+        }
         let suggesting = !self.suggestions().is_empty();
         match key.code {
-            KeyCode::Char('y') if deciding && !control => self.respond(Decision::Allow),
-            KeyCode::Char('a') if deciding && !control => self.respond(Decision::AllowAlways),
-            KeyCode::Char('n') if deciding && !control => self.respond(Decision::Deny),
             KeyCode::Char('r') if matches!(self.link, Link::Stopped) && self.editor.is_empty() => {
                 self.switch(self.connection.session.clone());
             }
