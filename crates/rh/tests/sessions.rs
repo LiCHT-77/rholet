@@ -275,6 +275,24 @@ async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
     let mut client = home.attach(&id).await;
     assert_eq!(client.state().last_outcome, Some(TurnOutcome::Interrupted));
     assert_eq!(client.state().tools[0].status, ToolStatus::Interrupted);
+    let lines: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&id))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let interrupted = lines
+        .iter()
+        .find(|line| line["name"] == "rholet.turn" && line["attributes"]["outcome"] == "interrupted")
+        .expect("the recovered turn is recorded");
+    assert_eq!(interrupted["attributes"]["recovered"], true);
+    let request = lines
+        .iter()
+        .find(|line| line["name"] == "rholet.ai.request")
+        .expect("the interrupted turn's model request");
+    assert_eq!(interrupted["id"], request["parentId"]);
+    assert_eq!(interrupted["traceId"], request["traceId"]);
+    assert!(interrupted["startedMs"].as_f64().unwrap() <= request["startedMs"].as_f64().unwrap());
+    assert!(interrupted["endedMs"].as_f64().unwrap() > interrupted["startedMs"].as_f64().unwrap());
     assert_eq!(client.ask("hello").await, "echo: hello");
     assert_eq!(home.read("count.txt").unwrap(), "x\n");
 }

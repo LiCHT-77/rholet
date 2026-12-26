@@ -125,6 +125,37 @@ impl Telemetry {
         span
     }
 
+    pub fn record_interrupted_turn(&self, turn_id: &TurnId, fallback_started_ms: Option<f64>) {
+        let unfinished = unfinished_turn(&self.inner);
+        let ended_ms = now_ms_precise();
+        let started_ms = [
+            fallback_started_ms,
+            unfinished.as_ref().map(|turn| turn.started_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min)
+        .unwrap_or(ended_ms);
+        let context = unfinished.map(|turn| turn.context);
+        let record = json!({
+            "type": "span",
+            "id": context.as_ref().map_or_else(new_span_id, |context| context.span_id.clone()),
+            "traceId": context.as_ref().map_or_else(new_trace_id, |context| context.trace_id.clone()),
+            "name": "rholet.turn",
+            "startedMs": microseconds(started_ms),
+            "endedMs": microseconds(ended_ms),
+            "attributes": {
+                "turn.id": turn_id.as_str(),
+                "outcome": "interrupted",
+                "recovered": true,
+            },
+            "events": [],
+            "links": [],
+            "status": {"status": "ok"},
+        });
+        write_record(&self.inner, record);
+    }
+
     pub fn end_turn(&self, turn_id: &TurnId) {
         self.inner.turns.lock().unwrap().remove(turn_id.as_str());
     }
@@ -258,6 +289,52 @@ fn finish_span(inner: &Arc<Inner>, mut data: SpanData, end_attributes: Attribute
         record["parentId"] = parent_id.into();
     }
     write_record(inner, record);
+}
+
+struct UnfinishedTurn {
+    context: SpanContext,
+    started_ms: f64,
+}
+
+fn unfinished_turn(inner: &Inner) -> Option<UnfinishedTurn> {
+    let raw = fs::read_to_string(&inner.path).ok()?;
+    let mut unfinished = None;
+    for line in raw.lines() {
+        let Ok(span) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if span["type"] != "span" {
+            continue;
+        }
+        if span["name"] == "rholet.turn" {
+            unfinished = None;
+            continue;
+        }
+        if !matches!(span["name"].as_str(), Some("rholet.ai.request" | "rholet.tool")) {
+            continue;
+        }
+        let (Some(trace_id), Some(span_id), Some(started_ms)) = (
+            span["traceId"].as_str(),
+            span["parentId"].as_str(),
+            span["startedMs"].as_f64(),
+        ) else {
+            continue;
+        };
+        let candidate = UnfinishedTurn {
+            context: SpanContext {
+                trace_id: trace_id.into(),
+                span_id: span_id.into(),
+            },
+            started_ms,
+        };
+        if unfinished
+            .as_ref()
+            .is_none_or(|current: &UnfinishedTurn| started_ms < current.started_ms)
+        {
+            unfinished = Some(candidate);
+        }
+    }
+    unfinished
 }
 
 fn open_writer(path: &Path) -> std::io::Result<Writer> {
@@ -408,6 +485,10 @@ fn telemetry_schema() -> Value {
                     },
                     "reason": string("Machine-readable incomplete reason.", false),
                     "error": string("Bounded failure message.", false),
+                    "recovered": {
+                        "type": "boolean",
+                        "description": "True when a restart reconstructed the interruption; timing is approximate.",
+                    },
                 },
                 "status": {"default": "ok", "errorWhen": "The turn or its journal write fails."},
             },
