@@ -340,6 +340,11 @@ impl App {
         let Some(last_row) = self.copy_rows.len().checked_sub(1) else {
             return String::new();
         };
+        let end_column = if end_row > last_row {
+            usize::MAX
+        } else {
+            end_column
+        };
         let end_row = end_row.min(last_row);
         if start_row > end_row {
             return String::new();
