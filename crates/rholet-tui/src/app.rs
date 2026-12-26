@@ -20,12 +20,21 @@ const WHEEL: usize = 3;
 const MIN_APPROVAL_AGE_MS: u64 = 300;
 const MAX_LOCAL_NOTICES: usize = 200;
 const EFFORT_ROTATION: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const ANTHROPIC_EFFORT_ROTATION: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-fn next_effort(current: Option<&str>) -> &'static str {
+fn effort_rotation(model: Option<&str>) -> &'static [&'static str] {
+    match model.and_then(|model| model.split_once('/').map(|(provider, _)| provider)) {
+        Some("anthropic") => &ANTHROPIC_EFFORT_ROTATION,
+        _ => &EFFORT_ROTATION,
+    }
+}
+
+fn next_effort(model: Option<&str>, current: Option<&str>) -> &'static str {
+    let rotation = effort_rotation(model);
     let index = current
         .filter(|effort| *effort != "default")
-        .and_then(|effort| EFFORT_ROTATION.iter().position(|candidate| *candidate == effort));
-    EFFORT_ROTATION[index.map_or(0, |index| (index + 1) % EFFORT_ROTATION.len())]
+        .and_then(|effort| rotation.iter().position(|candidate| *candidate == effort));
+    rotation[index.map_or(0, |index| (index + 1) % rotation.len())]
 }
 
 fn copy_column(copy: &CopyText, visual_column: usize) -> usize {
@@ -770,11 +779,17 @@ impl App {
     }
 
     fn cycle_effort(&mut self) {
-        let current = self
+        let (model, current) = self
             .live
             .as_ref()
-            .and_then(|live| live.0.state.meta.effort.as_deref());
-        self.call(methods::UPDATE, json!({"effort": next_effort(current)}));
+            .map(|live| {
+                (
+                    live.0.state.meta.model.as_deref(),
+                    live.0.state.meta.effort.as_deref(),
+                )
+            })
+            .unwrap_or((None, None));
+        self.call(methods::UPDATE, json!({"effort": next_effort(model, current)}));
     }
 }
 
@@ -784,15 +799,23 @@ mod tests {
 
     #[test]
     fn effort_rotation_covers_every_level_and_restarts_after_max_or_default() {
-        assert_eq!(next_effort(None), "none");
-        assert_eq!(next_effort(Some("none")), "minimal");
-        assert_eq!(next_effort(Some("minimal")), "low");
-        assert_eq!(next_effort(Some("low")), "medium");
-        assert_eq!(next_effort(Some("medium")), "high");
-        assert_eq!(next_effort(Some("high")), "xhigh");
-        assert_eq!(next_effort(Some("xhigh")), "max");
-        assert_eq!(next_effort(Some("max")), "none");
-        assert_eq!(next_effort(Some("default")), "none");
+        assert_eq!(next_effort(None, None), "none");
+        assert_eq!(next_effort(None, Some("none")), "minimal");
+        assert_eq!(next_effort(None, Some("minimal")), "low");
+        assert_eq!(next_effort(None, Some("low")), "medium");
+        assert_eq!(next_effort(None, Some("medium")), "high");
+        assert_eq!(next_effort(None, Some("high")), "xhigh");
+        assert_eq!(next_effort(None, Some("xhigh")), "max");
+        assert_eq!(next_effort(None, Some("max")), "none");
+        assert_eq!(next_effort(None, Some("default")), "none");
+    }
+
+    #[test]
+    fn anthropic_effort_rotation_excludes_values_the_api_rejects() {
+        assert_eq!(next_effort(Some("anthropic/claude"), None), "low");
+        assert_eq!(next_effort(Some("anthropic/claude"), Some("low")), "medium");
+        assert_eq!(next_effort(Some("anthropic/claude"), Some("max")), "low");
+        assert_eq!(next_effort(Some("anthropic/claude"), Some("none")), "low");
     }
 
     #[tokio::test]

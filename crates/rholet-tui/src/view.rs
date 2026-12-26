@@ -27,7 +27,7 @@ const MAX_DETAIL_ROWS: usize = 16;
 const PREVIEW_ROWS: usize = 6;
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
-const KEYS: [(&str, &str); 15] = [
+const KEYS: [(&str, &str); 16] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
@@ -1148,6 +1148,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shift_tab_uses_the_provider_effort_rotation() {
+        let mut f = Fixture::new(50, 14).await;
+        f.app.live.as_mut().unwrap().0.state.meta.model = Some("anthropic/test".into());
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let request = f.request().await;
+        assert_eq!(request["params"]["effort"], json!("low"));
+    }
+
+    #[tokio::test]
     async fn stop_shuts_down_the_session_and_leaves_after_the_reply() {
         let mut f = Fixture::new(50, 14).await;
         f.type_text("/stop");
@@ -1224,6 +1233,7 @@ mod tests {
         let mut f = Fixture::new(60, 16).await;
         f.app.overlay = Some(Overlay::Help { scroll: 0 });
         assert!(!f.screen().contains("/stop"));
+        f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);

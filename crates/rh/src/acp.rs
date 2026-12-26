@@ -808,7 +808,7 @@ fn forward_event(
             );
             Ok(())
         }
-        Event::SessionUpdated { title, model } => {
+        Event::SessionUpdated { title, model, .. } => {
             if let Some(title) = title {
                 notify(
                     connection,
