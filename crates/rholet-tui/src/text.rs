@@ -208,7 +208,7 @@ pub fn markdown_mapped(text: &str, width: usize) -> Vec<MappedLine> {
             ));
             continue;
         }
-        let indent = " ".repeat(raw.len() - trimmed.len());
+        let indent = &raw[..raw.len() - trimmed.len()];
         let level = trimmed.bytes().take_while(|b| *b == b'#').count();
         if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
             lines.extend(wrap_mapped(
@@ -223,15 +223,15 @@ pub fn markdown_mapped(text: &str, width: usize) -> Vec<MappedLine> {
                 width,
                 &format!("{indent}• "),
                 &format!("{indent}  "),
-                &indent,
+                indent,
             ));
         } else {
             lines.extend(wrap_mapped_with_copy_prefix(
                 inline(trimmed, Style::new()),
                 width,
-                &indent,
-                &indent,
-                &indent,
+                indent,
+                indent,
+                indent,
             ));
         }
     }
