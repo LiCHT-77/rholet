@@ -1125,11 +1125,10 @@ async fn openai_model_listing_excludes_non_chat_models() {
         "{models:?}"
     );
     assert!(
-        !models.iter().any(|m| m.starts_with("openai/")
-            && (m.contains("embedding")
-                || m.contains("whisper")
-                || m.contains("tts")
-                || m.contains("dall-e"))),
+        !models.iter().any(|m| m.contains("embedding")
+            || m.contains("whisper")
+            || m.contains("tts")
+            || m.contains("dall-e")),
         "{models:?}"
     );
 }
