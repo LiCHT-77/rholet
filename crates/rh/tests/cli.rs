@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use serde_json::{Value, json};
-use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
 
 struct Server(std::process::Child);
 
@@ -52,6 +52,7 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn missing_ca_certificates_are_explained_and_do_not_hang() {
     let home = Home::new("").await;
@@ -63,7 +64,7 @@ async fn missing_ca_certificates_are_explained_and_do_not_hang() {
         command
     };
     let run = async |args: &[&str]| {
-        tokio::time::timeout(Duration::from_secs(10), home.output(command(args)))
+        tokio::time::timeout(std::time::Duration::from_secs(10), home.output(command(args)))
             .await
             .expect("rh finishes instead of hanging")
     };
