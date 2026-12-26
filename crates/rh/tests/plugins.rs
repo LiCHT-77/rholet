@@ -164,9 +164,7 @@ async fn a_denied_skill_file_cannot_be_activated_through_its_directory() {
     client
         .prompt(r#"call activate_skill {"name": "project-skill"}"#)
         .await;
-    let event = client
-        .until(|e| matches!(e, Event::ToolFinished { .. }))
-        .await;
+    let event = client.until(|e| matches!(e, Event::ToolFinished { .. })).await;
     assert!(matches!(
         event,
         Event::ToolFinished {
