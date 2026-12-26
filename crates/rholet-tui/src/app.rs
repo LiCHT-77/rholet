@@ -56,13 +56,19 @@ fn copy_command(program: &str, args: &[&str], text: &str) -> bool {
     written && child.wait().is_ok_and(|status| status.success())
 }
 
-fn copy_to_clipboard(text: &str) {
+enum CopyOutcome {
+    Clipboard,
+    TerminalUnconfirmed,
+    Unavailable,
+}
+
+fn copy_to_clipboard(text: &str) -> CopyOutcome {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    let mut stdout = std::io::stdout().lock();
-    let _ = write!(stdout, "\x1b]52;c;{}\x07", encoded);
-    let _ = stdout.flush();
-    drop(stdout);
+    let osc_sent = {
+        let mut stdout = std::io::stdout().lock();
+        write!(stdout, "\x1b]52;c;{}\x07", encoded).is_ok() && stdout.flush().is_ok()
+    };
 
     #[cfg(target_os = "macos")]
     let copied = copy_command("pbcopy", &[], text);
@@ -72,7 +78,14 @@ fn copy_to_clipboard(text: &str) {
         || copy_command("xsel", &["--clipboard", "--input"], text);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let copied = false;
-    let _ = copied;
+
+    if copied {
+        CopyOutcome::Clipboard
+    } else if osc_sent {
+        CopyOutcome::TerminalUnconfirmed
+    } else {
+        CopyOutcome::Unavailable
+    }
 }
 
 pub enum Link {
@@ -328,8 +341,14 @@ impl App {
             self.selection = None;
             return;
         }
-        copy_to_clipboard(&text);
-        self.copy_status = Some(format!("copied {} characters", text.chars().count()));
+        let characters = text.chars().count();
+        self.copy_status = Some(match copy_to_clipboard(&text) {
+            CopyOutcome::Clipboard => format!("copied {characters} characters"),
+            CopyOutcome::TerminalUnconfirmed => {
+                format!("sent {characters} characters; terminal clipboard support is unknown")
+            }
+            CopyOutcome::Unavailable => "clipboard is unavailable".into(),
+        });
     }
 
     pub fn selected_text(&self) -> String {
