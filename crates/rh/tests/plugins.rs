@@ -1084,7 +1084,7 @@ async fn openai_model_listing_excludes_non_chat_models() {
             };
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf).await;
-            let body = r#"{"data":[{"id":"gpt-5"},{"id":"text-embedding-3-small"},{"id":"whisper-1"},{"id":"tts-1"},{"id":"dall-e-3"},{"id":"o4-mini"},{"id":"llama-moderation-chat"},{"id":"tts-assistant"}]}"#;
+            let body = r#"{"data":[{"id":"gpt-5"},{"id":"text-embedding-3-small"},{"id":"whisper-1"},{"id":"whisper-large-v3-turbo"},{"id":"tts-1"},{"id":"dall-e-3"},{"id":"o4-mini"},{"id":"llama-moderation-chat"},{"id":"tts-assistant"}]}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -1127,7 +1127,7 @@ async fn openai_model_listing_excludes_non_chat_models() {
     assert!(models.contains(&"local/tts-assistant".to_owned()), "{models:?}");
     assert!(
         !models.iter().any(|m| m.contains("embedding")
-            || m.contains("whisper-1")
+            || m.contains("whisper-")
             || m.contains("tts-1")
             || m.contains("dall-e")),
         "{models:?}"

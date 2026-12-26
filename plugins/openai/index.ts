@@ -138,7 +138,7 @@ async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
 }
 
 const NON_CHAT_MODEL =
-  /(?:^|\/)(?:text-embedding-(?:\d|ada-)|whisper-\d|tts-\d|dall-e-\d|(?:gpt|chatgpt)-image-(?:\d|latest)|(?:omni|text)-moderation-(?:\d|latest|stable)|(?:babbage|davinci)-\d|sora-\d|gpt-realtime(?:-|$)|gpt-4o-(?:mini-)?(?:realtime|transcribe|tts)(?:-|$))/i;
+  /(?:^|\/)(?:text-embedding-(?:\d|ada-)|whisper-(?:\d|large)|tts-\d|dall-e-\d|(?:gpt|chatgpt)-image-(?:\d|latest)|(?:omni|text)-moderation-(?:\d|latest|stable)|(?:babbage|davinci)-\d|sora-\d|gpt-realtime(?:-|$)|gpt-4o-(?:mini-)?(?:realtime|transcribe|tts)(?:-|$))/i;
 
 const register = (rholet: Rholet, id: string, endpoint: Endpoint) => {
   const apiKey = async () => {
