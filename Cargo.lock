@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "rh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "rholet-auth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "rholet-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "rholet-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "rholet-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "rholet-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "rholet-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "rholet-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rholet-protocol",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "rholet-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
