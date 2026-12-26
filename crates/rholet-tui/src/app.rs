@@ -223,6 +223,7 @@ pub struct App {
     pub copy_status: Option<String>,
     pub approval_seen: Option<(rholet_protocol::ApprovalId, u64)>,
     pub approval_choice: usize,
+    pub approval_detail_hidden: bool,
 }
 
 impl App {
@@ -256,6 +257,7 @@ impl App {
             copy_status: None,
             approval_seen: None,
             approval_choice: 0,
+            approval_detail_hidden: false,
         }
     }
 

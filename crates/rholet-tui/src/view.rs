@@ -304,7 +304,7 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     }
     if let Some(approval) = state.approvals.first() {
         let detail = detail_lines(approval, width);
-        if detail.len() > MAX_DETAIL_ROWS {
+        if detail.len() > MAX_DETAIL_ROWS || app.approval_detail_hidden {
             pieces.push(Piece::Owned(detail));
         }
     }
@@ -386,46 +386,94 @@ fn approval_option_spans(index: usize, label: &'static str, chosen: bool) -> Vec
     ]
 }
 
-fn approval_lines(approval: &Approval, more: usize, width: usize, selected: usize) -> Vec<Row> {
-    let mut lines = styled(&approval.title, Style::new().bold(), width, "", "  ");
-    if !approval.reason.is_empty() {
-        lines.extend(styled(
-            &approval.reason,
-            Style::new().fg(Color::Yellow),
-            width,
-            "",
-            "",
-        ));
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|span| span.content.width()).sum()
+}
+
+fn options_width(options: &[Vec<Span<'static>>]) -> usize {
+    options.iter().map(|spans| spans_width(spans)).sum::<usize>() + 3 * options.len().saturating_sub(1)
+}
+
+fn horizontal_options(options: Vec<Vec<Span<'static>>>) -> Line<'static> {
+    let mut keys = Vec::new();
+    for (index, spans) in options.into_iter().enumerate() {
+        if index > 0 {
+            keys.push("   ".into());
+        }
+        keys.extend(spans);
     }
+    Line::from(keys)
+}
+
+fn approval_option_rows(width: usize, selected: usize) -> Vec<Row> {
     let options: Vec<_> = APPROVAL_OPTIONS
         .iter()
         .enumerate()
         .map(|(index, (label, _))| approval_option_spans(index, label, index == selected))
         .collect();
-    let options_width = options
-        .iter()
-        .map(|spans| spans.iter().map(|span| span.content.width()).sum::<usize>())
-        .sum::<usize>()
-        + 3 * options.len().saturating_sub(1);
-    if options_width <= width {
-        let mut keys = Vec::new();
-        for (index, spans) in options.into_iter().enumerate() {
-            if index > 0 {
-                keys.push("   ".into());
-            }
-            keys.extend(spans);
-        }
-        lines.push(Line::from(keys).into());
-    } else {
-        lines.extend(options.into_iter().map(|spans| Line::from(spans).into()));
+    if options_width(&options) <= width {
+        return vec![horizontal_options(options).into()];
     }
-    if more > 0 {
+
+    const COMPACT_LABELS: [&str; 3] = ["Once", "Always", "Deny"];
+    let compact: Vec<_> = COMPACT_LABELS
+        .iter()
+        .enumerate()
+        .map(|(index, label)| approval_option_spans(index, label, index == selected))
+        .collect();
+    if options_width(&compact) <= width {
+        return vec![horizontal_options(compact).into()];
+    }
+    compact
+        .into_iter()
+        .map(|spans| Line::from(spans).into())
+        .collect()
+}
+
+fn approval_lines(
+    approval: &Approval,
+    more: usize,
+    width: usize,
+    selected: usize,
+    max_rows: usize,
+) -> (Vec<Row>, bool) {
+    if max_rows == 0 {
+        return (Vec::new(), !approval.detail.is_empty());
+    }
+
+    let title = styled(&approval.title, Style::new().bold(), width, "", "  ");
+    let reason = if approval.reason.is_empty() {
+        Vec::new()
+    } else {
+        styled(&approval.reason, Style::new().fg(Color::Yellow), width, "", "")
+    };
+    let options = approval_option_rows(width, selected);
+    let extra_rows = usize::from(more > 0);
+
+    let mut lines = Vec::new();
+    let title_rows = title
+        .len()
+        .min(max_rows.saturating_sub(options.len() + extra_rows));
+    lines.extend(title.into_iter().take(title_rows));
+    lines.extend(options.into_iter().take(max_rows.saturating_sub(lines.len())));
+    if more > 0 && lines.len() < max_rows {
         lines.push(Line::styled(format!("  {more} more waiting"), DIM).into());
     }
+    if lines.len() < max_rows {
+        lines.extend(reason.into_iter().take(max_rows - lines.len()));
+    }
+
     let detail = detail_lines(approval, width);
-    let hidden = detail.len().saturating_sub(MAX_DETAIL_ROWS);
-    lines.extend(detail.into_iter().take(MAX_DETAIL_ROWS));
-    if hidden > 0 {
+    let available = max_rows.saturating_sub(lines.len());
+    let preview_rows = MAX_DETAIL_ROWS.min(available);
+    let shown = if detail.len() <= preview_rows {
+        detail.len()
+    } else {
+        MAX_DETAIL_ROWS.min(available.saturating_sub(1))
+    };
+    let hidden = detail.len().saturating_sub(shown);
+    lines.extend(detail.into_iter().take(shown));
+    if hidden > 0 && lines.len() < max_rows {
         lines.push(
             Line::styled(
                 format!("  … {hidden} more lines; all of it is above"),
@@ -434,7 +482,7 @@ fn approval_lines(approval: &Approval, more: usize, width: usize, selected: usiz
             .into(),
         );
     }
-    lines
+    (lines, hidden > 0)
 }
 
 fn highlight_row(row: Row, start_column: usize, end_column: usize) -> Line<'static> {
@@ -523,16 +571,27 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let first_row = (cursor_row + 1).saturating_sub(input_rows);
 
     let approvals = app.live.as_ref().map_or(0, |l| l.0.state.approvals.len());
-    let approval = app
-        .approval()
-        .map(|a| approval_lines(a, approvals - 1, width - 4, app.approval_choice))
-        .unwrap_or_default();
     let suggestions = app.suggestions();
     let suggestion_rows = suggestions.len().min(8);
-    let approval_rows = if approval.is_empty() {
-        0
-    } else {
+    let chrome_rows = input_rows + 2 + suggestion_rows + 1 + 1;
+    let max_approval_rows = (area.height as usize).saturating_sub(chrome_rows);
+    let max_approval_content_rows = max_approval_rows.saturating_sub(2);
+    let has_approval = app.approval().is_some();
+    let (approval, detail_hidden) = match app.approval() {
+        Some(approval) => approval_lines(
+            approval,
+            approvals - 1,
+            width - 4,
+            app.approval_choice,
+            max_approval_content_rows,
+        ),
+        None => (Vec::new(), false),
+    };
+    app.approval_detail_hidden = detail_hidden;
+    let approval_rows = if has_approval && max_approval_content_rows > 0 {
         approval.len() + 2
+    } else {
+        0
     };
     let [body, approval_area, input, hints, status] = Layout::vertical([
         Constraint::Min(1),
@@ -1099,7 +1158,7 @@ mod tests {
 
     #[tokio::test]
     async fn approval_choices_stay_visible_in_a_short_terminal() {
-        let mut f = Fixture::new(40, 12).await;
+        let mut f = Fixture::new(40, 8).await;
         let detail = (0..30)
             .map(|i| format!("+line{i}"))
             .collect::<Vec<_>>()
@@ -1108,9 +1167,7 @@ mod tests {
             "id": "a1", "title": "write x", "detail": detail, "created_at": 1}}));
         let screen = f.screen();
         assert!(
-            screen.contains("1. Allow once")
-                && screen.contains("2. Always allow")
-                && screen.contains("3. Deny"),
+            screen.contains("1. Once") && screen.contains("2. Always") && screen.contains("3. Deny"),
             "{screen}"
         );
     }
@@ -1127,7 +1184,7 @@ mod tests {
         let mut seen = f.screen();
         assert!(
             seen.contains("44 more lines; all of it is above")
-                && seen.contains("1. Allow once")
+                && seen.contains("1. Once")
                 && seen.contains("3. Deny"),
             "{seen}"
         );
