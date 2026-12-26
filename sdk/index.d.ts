@@ -34,6 +34,7 @@ export interface Rholet {
     readonly depth: number;
     readonly created_at: number;
     readonly model?: string;
+    readonly effort?: string;
     readonly title?: string;
   };
   readonly tools: {
@@ -111,7 +112,7 @@ export interface Rholet {
   readonly log: Record<"debug" | "info" | "warn" | "error", (...args: unknown[]) => void>;
   /** The conversation so far. */
   messages(): ModelMessage[];
-  updateSession(patch: { title?: string; model?: string }): void;
+  updateSession(patch: { title?: string; model?: string; effort?: string }): void;
   env(name: string): string | undefined;
   sleep(ms: number, options?: CallOptions): Promise<void>;
 }
@@ -256,6 +257,8 @@ export interface CompletionRequest {
   messages?: ModelMessage[];
   tools?: ToolDefinition[];
   max_tokens?: number;
+  /** Provider-specific reasoning effort. Defaults to the session's effort; `default` omits it. */
+  effort?: string;
 }
 
 export interface ProviderRequest {
@@ -265,6 +268,7 @@ export interface ProviderRequest {
   messages: ModelMessage[];
   tools: ToolDefinition[];
   max_tokens?: number;
+  effort?: string;
 }
 
 export type StreamEvent =
@@ -338,7 +342,7 @@ export interface Hooks {
   "turn.before": { payload: { turn_id: string }; patch: {} };
   "turn.after": { payload: { turn_id: string; outcome: TurnOutcome }; patch: {} };
   "model.before": {
-    payload: Required<Omit<CompletionRequest, "max_tokens">> & { max_tokens?: number };
+    payload: Required<Omit<CompletionRequest, "max_tokens" | "effort">> & { max_tokens?: number; effort?: string };
     patch: Partial<CompletionRequest>;
   };
   "tool.before": {
@@ -368,6 +372,7 @@ export interface SessionSummary {
   cwd: string;
   title: string | null;
   model: string | null;
+  effort: string | null;
   parent: string | null;
   depth: number;
   created_at: number;
@@ -379,7 +384,7 @@ export interface SessionSummary {
 export interface Sessions {
   list(): Promise<SessionSummary[]>;
   /** A session with a `parent` stops, and is deleted, together with it. */
-  create(params?: { cwd?: string; model?: string; title?: string; parent?: string }): Promise<{ session_id: string }>;
+  create(params?: { cwd?: string; model?: string; effort?: string; title?: string; parent?: string }): Promise<{ session_id: string }>;
   stop(id: string): Promise<void>;
   delete(id: string): Promise<void>;
   /** Connects to another session as an ordinary client of the public API. */

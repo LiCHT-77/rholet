@@ -279,7 +279,7 @@ impl Session {
         Ok(turn.is_some() || submitting)
     }
 
-    pub fn update(&self, UpdateParams { title, model }: UpdateParams) -> RpcResult<()> {
+    pub fn update(&self, UpdateParams { title, model, effort }: UpdateParams) -> RpcResult<()> {
         if model.as_deref().is_some_and(|m| {
             !m.split_once('/')
                 .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
@@ -288,11 +288,22 @@ impl Session {
                 "a model is written as provider/model",
             ));
         }
+        if effort
+            .as_deref()
+            .is_some_and(|e| e.is_empty() || e.chars().any(char::is_whitespace))
+        {
+            return Err(ErrorObject::invalid_params("an effort is one word"));
+        }
         self.hub
             .commit_if(|state| {
                 let title = title.filter(|t| state.meta.title.as_ref() != Some(t));
                 let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
-                (title.is_some() || model.is_some()).then_some(Event::SessionUpdated { title, model })
+                let effort = effort.filter(|e| state.meta.effort.as_ref() != Some(e));
+                (title.is_some() || model.is_some() || effort.is_some()).then_some(Event::SessionUpdated {
+                    title,
+                    model,
+                    effort,
+                })
             })
             .map_err(ErrorObject::internal)?;
         Ok(())

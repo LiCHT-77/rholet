@@ -114,6 +114,7 @@ impl LocalBroker {
             created_at: now_ms(),
             title: params.title,
             model: params.model,
+            effort: params.effort,
             parent: params.parent,
             depth,
         };

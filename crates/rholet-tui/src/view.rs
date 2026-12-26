@@ -461,6 +461,13 @@ fn status_line(app: &App) -> Line<'static> {
         let input = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
         for part in [
             state.meta.model.clone().unwrap_or_else(|| "no model".into()),
+            state
+                .meta
+                .effort
+                .clone()
+                .filter(|effort| effort != "default")
+                .map(|effort| format!("effort {effort}"))
+                .unwrap_or_default(),
             format!("↑{} ↓{}", tokens(input), tokens(usage.output_tokens)),
             state.meta.cwd.clone(),
             state.title().unwrap_or_default().to_owned(),
@@ -724,6 +731,7 @@ mod tests {
                 created_at: 0,
                 title: None,
                 model: Some("p/m".into()),
+                effort: None,
                 parent: None,
                 depth: 0,
             });

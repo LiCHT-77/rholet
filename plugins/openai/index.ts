@@ -173,6 +173,7 @@ const register = (rholet: Rholet, id: string, endpoint: Endpoint) => {
           stream: true,
           stream_options: { include_usage: true },
           ...(request.max_tokens && { max_completion_tokens: request.max_tokens }),
+          ...(request.effort && { reasoning_effort: request.effort }),
           messages: [
             ...(request.system ? [{ role: "system", content: request.system }] : []),
             ...request.messages.flatMap(toMessages),

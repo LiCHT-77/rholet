@@ -18,6 +18,8 @@ const LEGACY_PROJECT_CONFIG: &str = ".rholet/config.toml";
 pub struct Config {
     /// `provider/model`.
     pub model: Option<String>,
+    /// Provider-specific reasoning effort, such as `low`, `medium`, or `high`. `default` omits it.
+    pub effort: Option<String>,
     pub slots: Slots,
     pub limits: Limits,
     pub plugins: BTreeMap<String, PluginConfig>,

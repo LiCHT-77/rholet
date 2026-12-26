@@ -13,6 +13,8 @@ pub struct SessionMeta {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub parent: Option<SessionId>,
     #[serde(default)]
     pub depth: u32,

@@ -165,6 +165,7 @@ export default definePlugin((rholet) => {
           model: request.model,
           max_tokens: request.max_tokens ?? max_tokens,
           stream: true,
+          ...(request.effort && { output_config: { effort: request.effort } }),
           ...(request.system && {
             system: [{ type: "text", text: request.system, cache_control: { type: "ephemeral" } }],
           }),

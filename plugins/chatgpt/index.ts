@@ -226,7 +226,7 @@ export default definePlugin((rholet) => {
     id: PROVIDER,
     api: "openai-responses",
     auth,
-    async *stream({ model, system, messages, tools }: ProviderRequest, { signal }) {
+    async *stream({ model, system, messages, tools, effort }: ProviderRequest, { signal }) {
       const { account, legacy_account, headers } = await connect(signal);
       const origin = { model, account, legacy_account };
       const response = await rholet.http.fetch(`${base_url}/responses`, {
@@ -238,7 +238,7 @@ export default definePlugin((rholet) => {
           store: false,
           stream: true,
           include: ["reasoning.encrypted_content"],
-          reasoning: { summary: "auto" },
+          reasoning: { summary: "auto", ...(effort && { effort }) },
           prompt_cache_key: rholet.session.id,
           input: [
             // With a ChatGPT plan the API refuses functions in the top-level `tools`.

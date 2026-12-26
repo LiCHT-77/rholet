@@ -534,7 +534,7 @@ impl App {
                 if let Some(live) = &self.live {
                     let meta = &live.0.state.meta;
                     self.connection
-                        .create_session(meta.cwd.clone(), meta.model.clone());
+                        .create_session(meta.cwd.clone(), meta.model.clone(), meta.effort.clone());
                 }
             }
             _ => self.call(methods::PROMPT, json!({"text": text})),

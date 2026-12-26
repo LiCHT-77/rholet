@@ -403,9 +403,13 @@ async fn a_conversation_runs_on_the_plan() {
 
     openai.reply(&[message("ok")]);
     client
-        .call("session.update", json!({"model": "chatgpt/gpt-b"}))
+        .call(
+            "session.update",
+            json!({"model": "chatgpt/gpt-b", "effort": "high"}),
+        )
         .await;
     client.ask("again").await;
+    assert_eq!(openai.requests()[2]["reasoning"]["effort"], "high");
     assert!(!openai.requests()[2].to_string().contains("sealed"));
 }
 

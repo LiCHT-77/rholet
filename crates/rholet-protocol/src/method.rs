@@ -116,6 +116,7 @@ pub struct CancelParams {
 pub struct UpdateParams {
     pub title: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,6 +284,7 @@ pub struct CreateParams {
     /// Defaults to the working directory of the process serving the request.
     pub cwd: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub title: Option<String>,
     pub parent: Option<SessionId>,
 }

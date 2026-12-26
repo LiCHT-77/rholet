@@ -20,6 +20,8 @@ pub enum Event {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     #[serde(rename = "turn.started")]
     TurnStarted { turn_id: TurnId },
@@ -221,12 +223,15 @@ impl SessionState {
     pub fn apply(&mut self, event: &Event) {
         match event {
             Event::SessionCreated { meta } => self.meta = meta.clone(),
-            Event::SessionUpdated { title, model } => {
+            Event::SessionUpdated { title, model, effort } => {
                 if title.is_some() {
                     self.meta.title.clone_from(title);
                 }
                 if model.is_some() {
                     self.meta.model.clone_from(model);
+                }
+                if effort.is_some() {
+                    self.meta.effort.clone_from(effort);
                 }
             }
             Event::TurnStarted { turn_id } => self.turn = Some(turn_id.clone()),
@@ -394,6 +399,7 @@ mod tests {
             created_at: 0,
             title: None,
             model: None,
+            effort: None,
             parent: None,
             depth: 0,
         })

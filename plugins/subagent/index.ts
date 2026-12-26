@@ -1,7 +1,7 @@
 import { type SessionConnection, definePlugin } from "@rholet/sdk";
 
 export default definePlugin((rholet) => {
-  const { max_depth = 1, model: childModel } = rholet.config;
+  const { max_depth = 1, model: childModel, effort: childEffort } = rholet.config;
   if (rholet.session.depth >= max_depth) return;
 
   /** Shows the child's approvals in this session, where the user is looking. */
@@ -34,6 +34,7 @@ export default definePlugin((rholet) => {
       const { session_id } = await rholet.sessions.create({
         cwd: rholet.session.cwd,
         model: childModel ?? rholet.session.model,
+        effort: childEffort ?? rholet.session.effort,
         title: description,
         parent: rholet.session.id,
       });

@@ -246,6 +246,7 @@ impl Bridge {
             .create(method::CreateParams {
                 cwd: Some(cwd),
                 model: initial_model,
+                effort: None,
                 title: None,
                 parent: None,
             })

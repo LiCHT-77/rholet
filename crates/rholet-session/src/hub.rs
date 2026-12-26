@@ -456,6 +456,7 @@ mod tests {
             created_at: 0,
             title: None,
             model: None,
+            effort: None,
             parent: None,
             depth: 0,
         };
@@ -517,6 +518,7 @@ mod tests {
             hub.commit(Event::SessionUpdated {
                 title: Some(format!("title {i}")),
                 model: None,
+                effort: None,
             })
             .unwrap();
         }

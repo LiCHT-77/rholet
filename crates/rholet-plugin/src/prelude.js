@@ -336,6 +336,9 @@
       get model() {
         return opSync("session.meta").model ?? undefined;
       },
+      get effort() {
+        return opSync("session.meta").effort ?? undefined;
+      },
       get title() {
         return opSync("session.meta").title ?? undefined;
       },

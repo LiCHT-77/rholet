@@ -310,6 +310,7 @@ mod tests {
                     created_at: 5,
                     title: None,
                     model: None,
+                    effort: None,
                     parent: None,
                     depth: 0,
                 },
@@ -333,6 +334,7 @@ mod tests {
             event: Event::SessionUpdated {
                 title: Some("t".into()),
                 model: None,
+                effort: None,
             },
         };
         journal.append(&title).unwrap();
@@ -403,6 +405,7 @@ mod tests {
                     event: Event::SessionUpdated {
                         title: Some(format!("title {i}")),
                         model: None,
+                        effort: None,
                     },
                 })
                 .unwrap();

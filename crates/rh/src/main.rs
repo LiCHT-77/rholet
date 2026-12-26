@@ -119,6 +119,7 @@ async fn dispatch(args: Args) -> Result<ExitCode> {
         Ok(CreateParams {
             cwd: session_cwd(new.cwd, remote)?,
             model: new.model,
+            effort: new.effort,
             title: new.title,
             parent: None,
         })

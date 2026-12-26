@@ -108,6 +108,36 @@ async fn run_continues_sessions_answers_approvals_and_reports_failure() {
 }
 
 #[tokio::test]
+async fn effort_is_configured_changed_and_sent_to_providers() {
+    let home = Home::new(r#"{"effort":"low"}"#).await;
+    let configured = home.ok(&["new"]).await;
+    let configured_state = home.json(&["call", &configured, "session.get"]).await["state"].clone();
+    assert_eq!(configured_state["effort"], "low");
+    let id = home.ok(&["new", "--effort", "medium"]).await;
+    let state = home.json(&["call", &id, "session.get"]).await["state"].clone();
+    assert_eq!(state["effort"], "medium");
+
+    assert_eq!(
+        home.ok(&["send", &id, "/effort high"]).await,
+        "effort set to high"
+    );
+    assert_eq!(home.ok(&["run", "-s", &id, "hi"]).await, "echo: hi");
+    assert_eq!(home.model.request(0)["output_config"]["effort"], "high");
+
+    assert_eq!(
+        home.ok(&["send", &id, "/effort default"]).await,
+        "effort set to default"
+    );
+    assert_eq!(home.ok(&["run", "-s", &id, "again"]).await, "echo: again");
+    assert!(home.model.request(1)["output_config"].is_null());
+
+    home.ok(&["send", &id, "/model openai/test"]).await;
+    home.ok(&["send", &id, "/effort max"]).await;
+    assert_eq!(home.ok(&["run", "-s", &id, "openai"]).await, "echo: openai");
+    assert_eq!(home.model.request(2)["reasoning_effort"], "max");
+}
+
+#[tokio::test]
 async fn approvals_can_be_found_and_answered_from_scripts() {
     let home = Home::new("").await;
     let id = home
