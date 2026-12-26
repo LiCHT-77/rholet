@@ -1,11 +1,11 @@
 use crate::{
     app::{App, Link, Overlay},
-    text::{markdown, plain, wrap},
+    text::{CopyText, MappedLine, markdown_mapped, plain, wrap_mapped},
 };
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
-    style::{Color, Style, Stylize},
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span, Text},
     widgets::{Block as Border, Clear, Paragraph},
 };
@@ -17,6 +17,7 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
@@ -25,13 +26,14 @@ const MAX_DETAIL_ROWS: usize = 16;
 const PREVIEW_ROWS: usize = 6;
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
-const KEYS: [(&str, &str); 13] = [
+const KEYS: [(&str, &str); 14] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
     ("y / a / n", "allow, always allow, deny"),
     ("Up / Down", "history or command selection"),
     ("PageUp / PageDown", "scroll"),
+    ("Drag", "copy transcript text"),
     ("Ctrl+O", "show or hide full tool output"),
     ("Ctrl+S, /sessions", "open another session"),
     ("/new", "start another session here"),
@@ -41,9 +43,30 @@ const KEYS: [(&str, &str); 13] = [
     ("/stop", "stop the session and leave"),
 ];
 
+#[derive(Clone)]
+pub struct Row {
+    pub line: Line<'static>,
+    pub copy: Option<CopyText>,
+}
+
+impl From<MappedLine> for Row {
+    fn from(mapped: MappedLine) -> Self {
+        Self {
+            line: mapped.line,
+            copy: Some(mapped.copy),
+        }
+    }
+}
+
+impl From<Line<'static>> for Row {
+    fn from(line: Line<'static>) -> Self {
+        Self { line, copy: None }
+    }
+}
+
 #[derive(Default)]
 pub struct Cache {
-    messages: HashMap<MessageId, (u64, Vec<Line<'static>>)>,
+    messages: HashMap<MessageId, (u64, Vec<Row>)>,
 }
 
 type ToolIndex<'a> = HashMap<&'a str, &'a ToolRun>;
@@ -82,21 +105,32 @@ fn fingerprint(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, expan
     hasher.finish()
 }
 
-fn styled(text: &str, style: Style, width: usize, first: &str, rest: &str) -> Vec<Line<'static>> {
+fn styled(text: &str, style: Style, width: usize, first: &str, rest: &str) -> Vec<Row> {
     let text = plain(text);
     let mut lines = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        lines.extend(wrap(
-            vec![Span::styled(line.to_owned(), style)],
-            width,
-            if i == 0 { first } else { rest },
-            rest,
-        ));
+        lines.extend(
+            wrap_mapped(
+                vec![Span::styled(line.to_owned(), style)],
+                width,
+                if i == 0 { first } else { rest },
+                rest,
+            )
+            .into_iter()
+            .map(Row::from),
+        );
     }
     lines
 }
 
-fn tool_lines(run: &ToolRun, width: usize, expanded: bool) -> Vec<Line<'static>> {
+fn break_truncated_copy(rows: &mut [Row]) {
+    if let Some(copy) = rows.first_mut().and_then(|row| row.copy.as_mut()) {
+        copy.continuation = false;
+        copy.leading.clear();
+    }
+}
+
+fn tool_lines(run: &ToolRun, width: usize, expanded: bool) -> Vec<Row> {
     let (mark, color) = match run.status {
         ToolStatus::Pending | ToolStatus::Running => ("●", Color::Yellow),
         ToolStatus::AwaitingApproval => ("?", Color::Magenta),
@@ -104,13 +138,16 @@ fn tool_lines(run: &ToolRun, width: usize, expanded: bool) -> Vec<Line<'static>>
         ToolStatus::Failed | ToolStatus::Interrupted => ("✗", Color::Red),
         ToolStatus::Denied | ToolStatus::Cancelled => ("−", Color::DarkGray),
     };
-    let mut lines = wrap(
+    let mut lines: Vec<Row> = wrap_mapped(
         vec![plain(&run.title).replace('\n', " ").bold()],
         width,
         "  ",
         "    ",
-    );
-    lines[0].spans[0] = Span::styled(format!("{mark} "), color);
+    )
+    .into_iter()
+    .map(Row::from)
+    .collect();
+    lines[0].line.spans[0] = Span::styled(format!("{mark} "), color);
     let output = if run.status.is_finished() {
         let texts = run.content.iter().map(|block| match block {
             Block::Text { text } => text.as_str(),
@@ -127,9 +164,11 @@ fn tool_lines(run: &ToolRun, width: usize, expanded: bool) -> Vec<Line<'static>>
     } else if run.status.is_finished() {
         let hidden = output.len() - PREVIEW_ROWS;
         lines.extend(output.into_iter().take(PREVIEW_ROWS));
-        lines.push(Line::styled(format!("    … {hidden} more lines (Ctrl+O)"), DIM));
+        lines.push(Line::styled(format!("    … {hidden} more lines (Ctrl+O)"), DIM).into());
     } else {
-        lines.extend(output.into_iter().rev().take(PREVIEW_ROWS).rev());
+        let mut output: Vec<_> = output.into_iter().rev().take(PREVIEW_ROWS).rev().collect();
+        break_truncated_copy(&mut output);
+        lines.extend(output);
     }
     lines
 }
@@ -138,70 +177,70 @@ fn is_cancelled(message: &ChatMessage) -> bool {
     message.stop_reason.as_deref() == Some("cancelled")
 }
 
-fn message_lines(
-    message: &ChatMessage,
-    tools: &ToolIndex<'_>,
-    width: usize,
-    expanded: bool,
-) -> Vec<Line<'static>> {
+fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, expanded: bool) -> Vec<Row> {
     let mut lines = Vec::new();
     for block in &message.blocks {
         match (block, message.role) {
             (Block::Text { text }, Role::User) => {
                 lines.extend(styled(text, Style::new().bold(), width, "› ", "  "))
             }
-            (Block::Text { text }, Role::Assistant) => lines.extend(markdown(text.trim(), width)),
+            (Block::Text { text }, Role::Assistant) => {
+                lines.extend(markdown_mapped(text.trim(), width).into_iter().map(Row::from))
+            }
             (Block::Thinking { text, .. }, _) if !text.is_empty() => {
                 let shown = styled(text.trim(), DIM.italic(), width, "", "");
                 let count = shown.len();
-                lines.extend(
-                    shown
-                        .into_iter()
-                        .skip(if expanded { 0 } else { count.saturating_sub(3) }),
-                );
+                let mut shown: Vec<_> = shown
+                    .into_iter()
+                    .skip(if expanded { 0 } else { count.saturating_sub(3) })
+                    .collect();
+                if !expanded {
+                    break_truncated_copy(&mut shown);
+                }
+                lines.extend(shown);
             }
             (Block::Image { media_type, .. }, _) => {
-                lines.push(Line::styled(format!("  [{media_type}]"), DIM))
+                lines.push(Line::styled(format!("  [{media_type}]"), DIM).into())
             }
             (Block::ToolCall { id, name, .. }, _) => match indexed_tool(tools, id) {
                 Some(run) => lines.extend(tool_lines(run, width, expanded)),
-                None => lines.push(Line::styled(format!("● {name}"), DIM)),
+                None => lines.push(Line::styled(format!("● {name}"), DIM).into()),
             },
             _ => continue,
         }
-        lines.push(Line::default());
+        lines.push(Line::default().into());
     }
     if is_cancelled(message) {
-        lines.push(Line::styled("(cancelled)", DIM));
-        lines.push(Line::default());
+        lines.push(Line::styled("(cancelled)", DIM).into());
+        lines.push(Line::default().into());
     }
     lines
 }
 
-fn notice_lines(notice: &Notice, width: usize) -> Vec<Line<'static>> {
+fn notice_lines(notice: &Notice, width: usize) -> Vec<Row> {
     let color = match notice.level {
         NoticeLevel::Info => Color::Blue,
         NoticeLevel::Warning => Color::Yellow,
         NoticeLevel::Error => Color::Red,
     };
     let mut lines = styled(&notice.text, Style::new().fg(color), width, "│ ", "│ ");
-    lines.push(Line::default());
+    lines.push(Line::default().into());
     lines
 }
 
 enum Piece {
     Message(usize),
-    Owned(Vec<Line<'static>>),
+    Owned(Vec<Row>),
 }
 
-fn piece_lines<'a>(piece: &'a Piece, cache: &'a Cache, state: &'a SessionState) -> &'a [Line<'static>] {
+fn piece_lines<'a>(piece: &'a Piece, cache: &'a Cache, state: &'a SessionState) -> &'a [Row] {
     match piece {
         Piece::Owned(lines) => lines.as_slice(),
         Piece::Message(index) => cache.messages[&state.messages[*index].id].1.as_slice(),
     }
 }
 
-fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'static>> {
+fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     let Some(live) = &app.live else { return Vec::new() };
     let state = &live.0.state;
     let tools = tool_index(state);
@@ -235,13 +274,12 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'st
             )));
         }
         Some(TurnOutcome::Interrupted) => {
-            pieces.push(Piece::Owned(vec![Line::styled(
-                "✗ the session process stopped during this turn",
-                Color::Red,
-            )]));
+            pieces.push(Piece::Owned(vec![
+                Line::styled("✗ the session process stopped during this turn", Color::Red).into(),
+            ]));
         }
         Some(TurnOutcome::Cancelled) if !state.messages.last().is_some_and(is_cancelled) => {
-            pieces.push(Piece::Owned(vec![Line::styled("(cancelled)", DIM)]));
+            pieces.push(Piece::Owned(vec![Line::styled("(cancelled)", DIM).into()]));
         }
         _ => {}
     }
@@ -275,7 +313,7 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'st
     let mut trailing = 0;
     'trailing: for piece in pieces.iter().rev() {
         for line in piece_lines(piece, &app.cache, state).iter().rev() {
-            if line.width() != 0 {
+            if line.line.width() != 0 {
                 break 'trailing;
             }
             trailing += 1;
@@ -313,7 +351,7 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Line<'st
     visible
 }
 
-fn detail_lines(approval: &Approval, width: usize) -> Vec<Line<'static>> {
+fn detail_lines(approval: &Approval, width: usize) -> Vec<Row> {
     let lines = plain(&approval.detail);
     let lines = lines.lines().flat_map(|line| {
         let color = match line.as_bytes().first() {
@@ -321,12 +359,14 @@ fn detail_lines(approval: &Approval, width: usize) -> Vec<Line<'static>> {
             Some(b'-') => Color::Red,
             _ => Color::Reset,
         };
-        wrap(vec![Span::styled(line.to_owned(), color)], width, "  ", "  ")
+        wrap_mapped(vec![Span::styled(line.to_owned(), color)], width, "  ", "  ")
+            .into_iter()
+            .map(Row::from)
     });
     lines.collect()
 }
 
-fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Line<'static>> {
+fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Row> {
     let mut lines = styled(&approval.title, Style::new().bold(), width, "", "  ");
     if !approval.reason.is_empty() {
         lines.extend(styled(
@@ -341,10 +381,13 @@ fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Line<'s
     let hidden = detail.len().saturating_sub(MAX_DETAIL_ROWS);
     lines.extend(detail.into_iter().take(MAX_DETAIL_ROWS));
     if hidden > 0 {
-        lines.push(Line::styled(
-            format!("  … {hidden} more lines; all of it is above"),
-            Color::Yellow,
-        ));
+        lines.push(
+            Line::styled(
+                format!("  … {hidden} more lines; all of it is above"),
+                Color::Yellow,
+            )
+            .into(),
+        );
     }
     let mut keys = vec![
         "y".bold(),
@@ -357,8 +400,30 @@ fn approval_lines(approval: &Approval, more: usize, width: usize) -> Vec<Line<'s
     if more > 0 {
         keys.push(Span::styled(format!("   {more} more waiting"), DIM));
     }
-    lines.push(Line::from(keys));
+    lines.push(Line::from(keys).into());
     lines
+}
+
+fn highlight_row(row: Row, start_column: usize, end_column: usize) -> Line<'static> {
+    let Some(copy) = row.copy else { return row.line };
+    let mut spans = Vec::new();
+    let mut column = 0;
+    for span in row.line.spans {
+        for grapheme in span.content.graphemes(true) {
+            let width = grapheme.width();
+            let next = column + width;
+            let copyable = column < copy.copied_prefix_width || column >= copy.prefix_width;
+            let selected = copyable && next > start_column && column < end_column;
+            let style = if selected {
+                span.style.add_modifier(Modifier::REVERSED)
+            } else {
+                span.style
+            };
+            spans.push(Span::styled(grapheme.to_owned(), style));
+            column = next;
+        }
+    }
+    Line::from(spans)
 }
 
 fn status_line(app: &App) -> Line<'static> {
@@ -400,6 +465,9 @@ fn status_line(app: &App) -> Line<'static> {
             }
         }
     }
+    if let Some(status) = &app.copy_status {
+        spans.push(format!("  {status}").green());
+    }
     if app.scroll > 0 {
         spans.push(format!("  ↓ {} lines below", app.scroll).cyan());
     }
@@ -439,13 +507,35 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     app.height = height;
     app.width = width;
     let visible = transcript_window(app, width, height);
-    frame.render_widget(Paragraph::new(visible), body);
+    app.copy_rows = visible.iter().map(|row| row.copy.clone()).collect();
+    let selection = app.selection.map(|selection| selection.ordered());
+    let visible_lines: Vec<_> = visible
+        .into_iter()
+        .enumerate()
+        .map(|(row_index, row)| {
+            let Some(((start_row, start_column), (end_row, end_column))) = selection else {
+                return row.line;
+            };
+            if !(start_row..=end_row).contains(&row_index) {
+                return row.line;
+            }
+            let start = if row_index == start_row { start_column } else { 0 };
+            let end = if row_index == end_row {
+                end_column.saturating_add(1)
+            } else {
+                usize::MAX
+            };
+            highlight_row(row, start, end)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(visible_lines), body);
 
     if approval_rows > 0 {
         let border = Border::bordered()
             .title(" Allow this? ")
             .border_style(Color::Magenta);
-        frame.render_widget(Paragraph::new(approval).block(border), approval_area);
+        let approval_lines: Vec<_> = approval.into_iter().map(|row| row.line).collect();
+        frame.render_widget(Paragraph::new(approval_lines).block(border), approval_area);
     }
 
     let shown: Vec<_> = rows[first_row..first_row + input_rows]
@@ -662,6 +752,134 @@ mod tests {
              ────────────────────────────────────────────\n\
              idle  p/m  ↑0 ↓0  /work"
         );
+    }
+
+    #[test]
+    fn highlight_marks_only_copyable_cells() {
+        let row = Row {
+            line: Line::from("    abc"),
+            copy: Some(CopyText {
+                prefix_width: 4,
+                copied_prefix_width: 0,
+                continuation: false,
+                leading: String::new(),
+                text: "abc".into(),
+            }),
+        };
+        let line = highlight_row(row, 0, usize::MAX);
+        let reversed: Vec<_> = line
+            .spans
+            .iter()
+            .map(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+            .collect();
+        assert_eq!(reversed, [false, false, false, false, true, true, true]);
+    }
+
+    #[tokio::test]
+    async fn selection_copies_logical_lines_without_display_wrapping() {
+        let mut f = Fixture::new(20, 10).await;
+        let text = "alpha beta gamma delta epsilon";
+        f.event(message("1", "assistant", json!([{"type": "text", "text": text}])));
+        f.screen();
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (0, 0),
+            head: (1, 12),
+        });
+        assert_eq!(f.app.selected_text(), text);
+
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (1, 4),
+            head: (0, 6),
+        });
+        assert_eq!(f.app.selected_text(), "beta gamma delta");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_running_tool_output_starts_a_new_copied_line() {
+        let mut f = Fixture::new(20, 12).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "tool_call", "id": "c", "name": "run", "input": {}}]),
+        ));
+        let run =
+            json!({"call_id": "c", "name": "run", "input": {}, "title": "run tool", "status": "running"});
+        f.event(json!({"type": "tool.started", "run": run}));
+        f.event(json!({"type": "tool.output", "call_id": "c", "text": "x".repeat(110)}));
+        f.screen();
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (0, 0),
+            head: (1, 5),
+        });
+        assert!(
+            f.app.selected_text().starts_with("run tool\n"),
+            "{}",
+            f.app.selected_text()
+        );
+    }
+
+    #[tokio::test]
+    async fn selection_keeps_source_indentation_in_markdown_text() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "hello\n    indented"}]),
+        ));
+        f.screen();
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (1, 0),
+            head: (1, 11),
+        });
+        assert_eq!(f.app.selected_text(), "    indented");
+    }
+
+    #[tokio::test]
+    async fn selection_keeps_wide_source_indentation() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "hello\n　indented"}]),
+        ));
+        f.screen();
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (1, 0),
+            head: (1, 10),
+        });
+        assert_eq!(f.app.selected_text(), "　indented");
+    }
+
+    #[tokio::test]
+    async fn dragging_into_the_blank_below_copies_through_the_last_line() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "last line"}]),
+        ));
+        f.screen();
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (0, 0),
+            head: (5, 1),
+        });
+        assert_eq!(f.app.selected_text(), "last line");
+    }
+
+    #[tokio::test]
+    async fn selection_keeps_real_newlines() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "first\nsecond"}]),
+        ));
+        f.screen();
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (0, 0),
+            head: (1, 5),
+        });
+        assert_eq!(f.app.selected_text(), "first\nsecond");
     }
 
     #[tokio::test]
@@ -910,6 +1128,7 @@ mod tests {
         let mut f = Fixture::new(60, 16).await;
         f.app.overlay = Some(Overlay::Help { scroll: 0 });
         assert!(!f.screen().contains("/stop"));
+        f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         assert!(f.screen().contains("/stop"));
         f.key(KeyCode::Up, KeyModifiers::NONE);
