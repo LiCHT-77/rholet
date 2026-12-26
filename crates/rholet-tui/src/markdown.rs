@@ -343,14 +343,9 @@ impl Renderer<'_> {
                 self.emit(Vec::new(), "");
             }
             for (name, value) in header.iter().zip(row) {
-                let mut spans: Spans = name.iter().flatten().cloned().collect();
+                let mut spans = join_lines(name);
                 spans.push(Span::styled(": ", self.base));
-                for (i, line) in value.into_iter().enumerate() {
-                    if i > 0 {
-                        spans.push(Span::raw(" "));
-                    }
-                    spans.extend(line);
-                }
+                spans.extend(join_lines(&value));
                 self.emit(spans, "");
             }
         }
@@ -427,6 +422,10 @@ impl Renderer<'_> {
             },
         });
     }
+}
+
+fn join_lines(lines: &[Spans]) -> Spans {
+    lines.join(&Span::raw(" "))
 }
 
 fn spans_width(spans: &[Span<'_>]) -> usize {
@@ -609,6 +608,12 @@ mod tests {
                 "second: d"
             ]
         );
+    }
+
+    #[test]
+    fn records_keep_the_words_of_a_broken_heading_apart() {
+        let text = "| First<br>name | b | c |\n|--|--|--|\n| x<br>y | 2 | 3 |";
+        assert_eq!(render(text, 12)[..2], ["First name:", "x y"]);
     }
 
     #[test]
