@@ -1,6 +1,7 @@
 mod common;
 
-use common::Home;
+use base64::Engine as _;
+use common::{Home, eventually};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,6 +15,7 @@ struct Acp {
     updates: Vec<Value>,
     permission_requests: Vec<Value>,
     permission_option: &'static str,
+    auto_permissions: bool,
 }
 
 impl Acp {
@@ -34,6 +36,7 @@ impl Acp {
             updates: Vec::new(),
             permission_requests: Vec::new(),
             permission_option: "allow",
+            auto_permissions: true,
         };
         let initialize = acp
             .call(
@@ -86,13 +89,16 @@ impl Acp {
                 } else {
                     json!({"outcome": "selected", "optionId": self.permission_option})
                 };
-                self.write(json!({
-                    "jsonrpc": "2.0",
-                    "id": message["id"].clone(),
-                    "result": {"outcome": outcome},
-                }))
-                .await;
-                continue;
+                if self.auto_permissions {
+                    self.write(json!({
+                        "jsonrpc": "2.0",
+                        "id": message["id"].clone(),
+                        "result": {"outcome": outcome},
+                    }))
+                    .await;
+                    continue;
+                }
+                return message;
             }
             return message;
         }
@@ -128,11 +134,16 @@ impl Acp {
     }
 
     async fn prompt(&mut self, session: &str, text: &str) -> Value {
+        self.prompt_blocks(session, json!([{"type": "text", "text": text}]))
+            .await
+    }
+
+    async fn prompt_blocks(&mut self, session: &str, prompt: Value) -> Value {
         self.call(
             "session/prompt",
             json!({
                 "sessionId": session,
-                "prompt": [{"type": "text", "text": text}],
+                "prompt": prompt,
             }),
         )
         .await
@@ -268,4 +279,158 @@ async fn acp_lists_loads_resumes_closes_and_deletes_sessions() {
             .iter()
             .any(|entry| entry["sessionId"] == session)
     );
+}
+
+#[tokio::test]
+async fn acp_large_image_prompt_survives_subscription_lag() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let data = base64::engine::general_purpose::STANDARD.encode(vec![0; 9 * 1024 * 1024]);
+
+    let response = acp
+        .prompt_blocks(
+            &session,
+            json!([
+                {"type": "text", "text": "hello"},
+                {"type": "image", "data": data, "mimeType": "image/png"},
+            ]),
+        )
+        .await;
+
+    assert_eq!(response["stopReason"], "end_turn");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_symlinked_cwd_lists_loads_and_resumes() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let link = home.path("project-link");
+    std::os::unix::fs::symlink(home.project(), &link).unwrap();
+    let response = acp
+        .call("session/new", json!({"cwd": link, "mcpServers": []}))
+        .await;
+    let session = response["sessionId"].as_str().unwrap().to_owned();
+
+    let list = acp.call("session/list", json!({"cwd": link})).await;
+    assert!(
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["sessionId"] == session)
+    );
+    acp.call(
+        "session/load",
+        json!({"sessionId": session, "cwd": link, "mcpServers": []}),
+    )
+    .await;
+    acp.call("session/close", json!({"sessionId": session})).await;
+    acp.call(
+        "session/resume",
+        json!({"sessionId": session, "cwd": link, "mcpServers": []}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn acp_cancel_interrupts_the_prompt_submit_hook() {
+    let home = Home::new(
+        r#"{"plugins":{"hooks":{"config":{"hooks":[{"on":"prompt.submit","command":"touch submitting; sleep 30"}]}}}}"#,
+    )
+    .await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let id = acp
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "hello"}],
+            }),
+        )
+        .await;
+    eventually("the submit hook starts", async || {
+        home.read("submitting").is_some()
+    })
+    .await;
+
+    acp.notify("session/cancel", json!({"sessionId": session})).await;
+    let response = acp
+        .wait_response(id)
+        .await
+        .unwrap_or_else(|error| panic!("prompt: {error}"));
+
+    assert_eq!(response["stopReason"], "cancelled");
+    assert_eq!(home.model.count(), 0);
+}
+
+#[tokio::test]
+async fn acp_close_cancels_a_waiting_approval() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    acp.auto_permissions = false;
+    let session = acp.new_session(&home).await;
+    acp.send_request(
+        "session/prompt",
+        json!({
+            "sessionId": session,
+            "prompt": [{"type": "text", "text": r#"call bash {"command": "echo yes > acp.txt"}"#}],
+        }),
+    )
+    .await;
+    while acp.permission_requests.is_empty() {
+        let message = acp.read_message().await;
+        if message["method"] == "session/update" {
+            acp.updates.push(message);
+        }
+    }
+
+    acp.call("session/close", json!({"sessionId": session})).await;
+
+    let id: rholet_protocol::SessionId = session.as_str().into();
+    let client = home.attach(&id).await;
+    assert!(
+        client.state().approvals.is_empty(),
+        "{:?}",
+        client.state().approvals
+    );
+    assert!(
+        matches!(
+            client.state().last_outcome.as_ref(),
+            Some(rholet_protocol::TurnOutcome::Cancelled)
+        ),
+        "{:?}",
+        client.state().last_outcome
+    );
+}
+
+#[tokio::test]
+async fn acp_rejects_an_embedded_binary_it_cannot_deliver() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let id = acp
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{
+                    "type": "resource",
+                    "resource": {"uri": "file:///document.pdf", "mimeType": "application/pdf", "blob": "JVBERi0x"}
+                }],
+            }),
+        )
+        .await;
+
+    let error = acp.wait_response(id).await.unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("embedded binary resources"),
+        "{error}"
+    );
+    assert_eq!(home.model.count(), 0);
 }
