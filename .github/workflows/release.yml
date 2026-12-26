@@ -3,12 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - Cargo.lock
-      - flake.nix
-      - flake.lock
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -55,7 +50,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
