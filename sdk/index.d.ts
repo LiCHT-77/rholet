@@ -373,7 +373,7 @@ export interface SessionSummary {
   cwd: string;
   title: string | null;
   model: string | null;
-  effort: string | null;
+  effort?: string | null;
   parent: string | null;
   depth: number;
   created_at: number;
