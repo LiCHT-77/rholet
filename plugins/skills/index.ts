@@ -321,7 +321,12 @@ ${listing}
       parallel: true,
       permission: ({ name }) => {
         const skill = skills.get(name);
-        return { kind: "read", path: skill?.directory, title: `activate skill ${name}` };
+        return {
+          kind: "read",
+          path: skill?.location,
+          paths: skill ? [skill.directory] : undefined,
+          title: `activate skill ${name}`,
+        };
       },
       run: ({ name }) => activate(name),
     });

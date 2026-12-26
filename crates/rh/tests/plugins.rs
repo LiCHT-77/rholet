@@ -152,6 +152,31 @@ async fn a_broken_or_invalid_skill_does_not_hide_valid_ones() {
 }
 
 #[tokio::test]
+async fn a_denied_skill_file_cannot_be_activated_through_its_directory() {
+    let rules = r#"{"plugins":{"permissions":{"config":{"mode":"auto","deny":["activate_skill(.agents/skills/project-skill/SKILL.md)"]}}}}"#;
+    let home = Home::new(rules).await;
+    home.write(
+        ".agents/skills/project-skill/SKILL.md",
+        "---\nname: project-skill\ndescription: Handles project work. Use when the task concerns the project.\n---\n\nProject instructions.\n",
+    );
+
+    let mut client = home.session().await;
+    client
+        .prompt(r#"call activate_skill {"name": "project-skill"}"#)
+        .await;
+    let event = client
+        .until(|e| matches!(e, Event::ToolFinished { .. }))
+        .await;
+    assert!(matches!(
+        event,
+        Event::ToolFinished {
+            status: ToolStatus::Denied,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
 async fn project_skill_links_cannot_escape_but_user_links_can() {
     let home = Home::new(AUTO).await;
     let outside_skill = home.path("outside/escape-skill");
