@@ -87,16 +87,7 @@ pub enum SpanStatus {
 
 impl Telemetry {
     pub fn open(path: &Path) -> Self {
-        let empty = std::fs::metadata(path).map_or(true, |meta| meta.len() == 0);
-        let writer = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(path)
-            .and_then(|file| {
-                let len = file.metadata()?.len();
-                Ok(Writer { file, len })
-            })
+        let writer = open_writer(path)
             .inspect_err(|e| tracing::error!("cannot open the telemetry log {}: {e:#}", path.display()))
             .ok();
         let telemetry = Self {
@@ -106,7 +97,14 @@ impl Telemetry {
                 path: path.to_owned(),
             }),
         };
-        if empty {
+        if telemetry
+            .inner
+            .writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|writer| writer.len == 0)
+        {
             telemetry.write(telemetry_schema());
         }
         telemetry
@@ -260,6 +258,35 @@ fn finish_span(inner: &Arc<Inner>, mut data: SpanData, end_attributes: Attribute
         record["parentId"] = parent_id.into();
     }
     write_record(inner, record);
+}
+
+fn open_writer(path: &Path) -> std::io::Result<Writer> {
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    let mut len = file.metadata()?.len();
+    if len > 0 {
+        let bytes = fs::read(path)?;
+        let complete = if bytes.ends_with(b"\n") {
+            bytes.len()
+        } else {
+            bytes
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |newline| newline + 1)
+        };
+        if complete != bytes.len() {
+            file.set_len(complete as u64)?;
+            len = complete as u64;
+            tracing::warn!(
+                "dropped a torn final line from the telemetry log {}",
+                path.display()
+            );
+        }
+    }
+    Ok(Writer { file, len })
 }
 
 fn write_record(inner: &Arc<Inner>, record: Value) {
@@ -496,6 +523,25 @@ mod tests {
             .find(|line| line["type"] == "metric")
             .expect("a metric is recorded");
         assert_eq!(metric["context"]["spanId"], context.span_id);
+    }
+
+    #[test]
+    fn a_torn_final_line_is_dropped_when_the_log_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry.jsonl");
+        std::fs::write(&path, "{\"type\":\"schema\"}\n{\"type\":\"span\"").unwrap();
+        let telemetry = Telemetry::open(&path);
+        telemetry
+            .start_root("rholet.test", Attributes::new())
+            .finish(Attributes::new(), SpanStatus::Ok);
+
+        let lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["type"], "span");
     }
 
     #[test]
