@@ -3,8 +3,18 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub fn plain(text: &str) -> String {
+    plain_with_tabs(text, |_| 4)
+}
+
+/// Tabs reach the next multiple of four columns, which is how Markdown measures indentation.
+pub fn plain_with_tab_stops(text: &str) -> String {
+    plain_with_tabs(text, |column| 4 - column % 4)
+}
+
+fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    let mut column = 0;
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
@@ -20,11 +30,24 @@ pub fn plain(text: &str) -> String {
             },
             '\r' if chars.peek() == Some(&'\n') => {}
             // What follows overwrites the line, as progress bars do.
-            '\r' => out.truncate(out.rfind('\n').map_or(0, |i| i + 1)),
-            '\t' => out.push_str("    "),
-            '\n' => out.push('\n'),
+            '\r' => {
+                out.truncate(out.rfind('\n').map_or(0, |i| i + 1));
+                column = 0;
+            }
+            '\t' => {
+                let width = tab_width(column);
+                out.extend(std::iter::repeat_n(' ', width));
+                column += width;
+            }
+            '\n' => {
+                out.push('\n');
+                column = 0;
+            }
             c if c.is_control() => {}
-            c => out.push(c),
+            c => {
+                out.push(c);
+                column += 1;
+            }
         }
     }
     out

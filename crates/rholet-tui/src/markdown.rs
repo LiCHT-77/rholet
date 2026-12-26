@@ -1,4 +1,6 @@
-use crate::text::{CopyText, MappedLine, plain, wrap_mapped, wrap_mapped_with_copy_prefix};
+use crate::text::{
+    CopyText, MappedLine, plain, plain_with_tab_stops, wrap_mapped, wrap_mapped_with_copy_prefix,
+};
 use comrak::{
     Arena, Node, Options,
     nodes::{ListDelimType, ListType, NodeList, NodeTable, NodeValue, TableAlignment},
@@ -19,7 +21,7 @@ const CODE: Color = Color::Cyan;
 type Spans = Vec<Span<'static>>;
 
 pub fn markdown_mapped(text: &str, width: usize, base: Style) -> Vec<MappedLine> {
-    let source = plain(text);
+    let source = plain_with_tab_stops(text);
     let mut options = Options::default();
     options.extension.strikethrough = true;
     options.extension.table = true;
@@ -520,6 +522,14 @@ mod tests {
     #[test]
     fn a_blank_line_before_a_container_shows_once() {
         assert_eq!(render("a\n\n> b\n\n- c", 40), ["a", "", "│ b", "", "• c"]);
+    }
+
+    #[test]
+    fn tabs_after_a_list_marker_are_not_code() {
+        assert_eq!(
+            render("- \t**a**\n1.\tb\n\n\tcode", 40),
+            ["• a", "1. b", "", "   code"]
+        );
     }
 
     #[test]
