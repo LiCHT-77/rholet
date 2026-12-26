@@ -1,5 +1,5 @@
 name = "openai"
-version = "0.1.0"
+version = "0.2.0"
 description = "OpenAI and every endpoint that speaks its Chat Completions API"
 activate = "demand"
 providers = ["openai"]

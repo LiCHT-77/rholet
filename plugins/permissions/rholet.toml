@@ -1,4 +1,4 @@
 name = "permissions"
-version = "0.1.0"
+version = "0.2.0"
 description = "Decides which tool calls run, which ask first, and which are refused"
 activate = "turn"
