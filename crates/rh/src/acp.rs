@@ -28,6 +28,17 @@ struct SessionHandle {
     id: String,
     rpc: RpcClient,
     seq: watch::Sender<u64>,
+    model: Mutex<Option<String>>,
+}
+
+impl SessionHandle {
+    fn current_model(&self) -> Option<String> {
+        self.model.lock().expect("model mutex poisoned").clone()
+    }
+
+    fn set_model(&self, model: Option<String>) {
+        *self.model.lock().expect("model mutex poisoned") = model;
+    }
 }
 
 pub async fn run(endpoint: Endpoint) -> Result<()> {
@@ -243,8 +254,9 @@ impl Bridge {
         let (handle, snapshot) = self
             .attach(session_id.as_str(), connection.clone(), false)
             .await?;
-        send_commands(&handle, connection).await;
-        let config_options = model_config_options(&handle.rpc, snapshot.state.meta.model.as_deref()).await;
+        send_commands(&handle, connection.clone()).await;
+        send_model_options(&handle, connection);
+        let config_options = build_model_config_options(snapshot.state.meta.model.as_deref(), Vec::new());
         let mut response = acp::NewSessionResponse::new(handle.id.clone());
         if !config_options.is_empty() {
             response = response.config_options(config_options);
@@ -268,12 +280,14 @@ impl Bridge {
         let (handle, snapshot) = self.attach(id, connection.clone(), true).await?;
         let current_model = if let Some(model) = initial_model {
             rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"model": model}), id).await?;
+            handle.set_model(Some(model.clone()));
             Some(model)
         } else {
             snapshot.state.meta.model
         };
-        send_commands(&handle, connection).await;
-        let config_options = model_config_options(&handle.rpc, current_model.as_deref()).await;
+        send_commands(&handle, connection.clone()).await;
+        send_model_options(&handle, connection);
+        let config_options = build_model_config_options(current_model.as_deref(), Vec::new());
         let mut response = acp::LoadSessionResponse::new();
         if !config_options.is_empty() {
             response = response.config_options(config_options);
@@ -297,12 +311,14 @@ impl Bridge {
         let (handle, snapshot) = self.attach(id, connection.clone(), false).await?;
         let current_model = if let Some(model) = initial_model {
             rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"model": model}), id).await?;
+            handle.set_model(Some(model.clone()));
             Some(model)
         } else {
             snapshot.state.meta.model
         };
-        send_commands(&handle, connection).await;
-        let config_options = model_config_options(&handle.rpc, current_model.as_deref()).await;
+        send_commands(&handle, connection.clone()).await;
+        send_model_options(&handle, connection);
+        let config_options = build_model_config_options(current_model.as_deref(), Vec::new());
         let mut response = acp::ResumeSessionResponse::new();
         if !config_options.is_empty() {
             response = response.config_options(config_options);
@@ -420,9 +436,11 @@ impl Bridge {
             .0
             .to_string();
         let id = request.session_id.0.as_ref();
-        let (handle, _snapshot) = self.attach(id, connection, false).await?;
+        let (handle, _snapshot) = self.attach(id, connection.clone(), false).await?;
         rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"model": model}), id).await?;
-        let config_options = model_config_options(&handle.rpc, Some(&model)).await;
+        handle.set_model(Some(model.clone()));
+        send_model_options(&handle, connection);
+        let config_options = build_model_config_options(Some(&model), Vec::new());
         Ok(acp::SetSessionConfigOptionResponse::new(config_options))
     }
 
@@ -557,6 +575,7 @@ impl Bridge {
             id: id.to_owned(),
             rpc,
             seq,
+            model: Mutex::new(snapshot.state.meta.model.clone()),
         });
         self.sessions.lock().await.insert(id.to_owned(), handle.clone());
         if replay {
@@ -598,6 +617,7 @@ async fn forward_events(
             match Live::subscribe(&handle.rpc).await {
                 Ok(fresh) => {
                     live = fresh;
+                    handle.set_model(live.0.state.meta.model.clone());
                     handle.seq.send_replace(live.0.seq);
                 }
                 Err(_) => break,
@@ -611,12 +631,13 @@ async fn forward_events(
             continue;
         };
         live.apply(&envelope);
+        handle.set_model(live.0.state.meta.model.clone());
         if let Err(error) = forward_event(
             &connection,
             &id,
             &envelope.event,
             &live.0,
-            &handle.rpc,
+            &handle,
             &client_capabilities,
         ) {
             eprintln!("rh acp: cannot forward an update: {error}");
@@ -728,7 +749,7 @@ fn forward_event(
     id: &str,
     event: &Event,
     snapshot: &Snapshot,
-    rpc: &RpcClient,
+    handle: &Arc<SessionHandle>,
     client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>,
 ) -> BridgeResult<()> {
     match event {
@@ -762,7 +783,12 @@ fn forward_event(
             }
         }
         Event::ApprovalRequested { approval } => {
-            spawn_permission(connection.clone(), id.to_owned(), approval.clone(), rpc.clone());
+            spawn_permission(
+                connection.clone(),
+                id.to_owned(),
+                approval.clone(),
+                handle.rpc.clone(),
+            );
             Ok(())
         }
         Event::SessionUpdated { title, model } => {
@@ -774,20 +800,15 @@ fn forward_event(
                 )?;
             }
             if let Some(model) = model {
-                let connection = connection.clone();
-                let id = id.to_owned();
-                let rpc = rpc.clone();
-                let model = model.clone();
-                tokio::spawn(async move {
-                    let options = model_config_options(&rpc, Some(&model)).await;
-                    if !options.is_empty() {
-                        let _ = notify(
-                            &connection,
-                            &id,
-                            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
-                        );
-                    }
-                });
+                let immediate = build_model_config_options(Some(model), Vec::new());
+                if !immediate.is_empty() {
+                    notify(
+                        connection,
+                        id,
+                        acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(immediate)),
+                    )?;
+                }
+                send_model_options(handle, connection.clone());
             }
             Ok(())
         }
@@ -1032,8 +1053,7 @@ fn notify_tool_update(
     )
 }
 
-async fn model_config_options(rpc: &RpcClient, current: Option<&str>) -> Vec<acp::SessionConfigOption> {
-    let fetched: Vec<String> = rpc.call(session::MODEL_LIST, json!({})).await.unwrap_or_default();
+fn build_model_config_options(current: Option<&str>, fetched: Vec<String>) -> Vec<acp::SessionConfigOption> {
     let mut models = Vec::new();
     let mut seen = HashSet::new();
     for model in fetched {
@@ -1064,6 +1084,26 @@ async fn model_config_options(rpc: &RpcClient, current: Option<&str>) -> Vec<acp
         acp::SessionConfigOption::select("model", "Model", current_value, options)
             .category(acp::SessionConfigOptionCategory::Model),
     ]
+}
+
+fn send_model_options(handle: &Arc<SessionHandle>, connection: v1::ConnectionTo<Client>) {
+    let handle = Arc::clone(handle);
+    tokio::spawn(async move {
+        let fetched: Vec<String> = handle
+            .rpc
+            .call(session::MODEL_LIST, json!({}))
+            .await
+            .unwrap_or_default();
+        let current = handle.current_model();
+        let options = build_model_config_options(current.as_deref(), fetched);
+        if !options.is_empty() {
+            let _ = notify(
+                &connection,
+                &handle.id,
+                acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
+            );
+        }
+    });
 }
 
 fn validate_setup(
