@@ -224,6 +224,8 @@ pub struct App {
     pub approval_seen: Option<(rholet_protocol::ApprovalId, u64)>,
     pub approval_choice: usize,
     pub approval_detail_hidden: bool,
+    pub approval_context_hidden: bool,
+    pub approval_interactive: bool,
 }
 
 impl App {
@@ -258,6 +260,8 @@ impl App {
             approval_seen: None,
             approval_choice: 0,
             approval_detail_hidden: false,
+            approval_context_hidden: false,
+            approval_interactive: false,
         }
     }
 
@@ -734,7 +738,7 @@ impl App {
                 }
                 KeyCode::Up | KeyCode::Left => self.move_approval_choice(-1),
                 KeyCode::Down | KeyCode::Right => self.move_approval_choice(1),
-                KeyCode::Enter if key.modifiers.is_empty() => {
+                KeyCode::Enter if key.modifiers.is_empty() && self.approval_interactive => {
                     let decision = self.selected_decision();
                     self.respond(decision);
                 }
