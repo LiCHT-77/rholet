@@ -137,8 +137,8 @@ async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
   yield { type: "stop", reason: STOP_REASONS[reason] ?? reason };
 }
 
-const NON_CHAT_MODEL =
-  /(?:^|\/)(?:text-embedding|embedding|whisper|tts|dall-e|gpt-image|chatgpt-image|omni-moderation|text-moderation|babbage|davinci|sora|gpt-realtime|gpt-4o-(?:mini-)?(?:realtime|transcribe|tts))|(?:^|[-/])(?:embedding|rerank|whisper|tts|transcribe|realtime|moderation|image-generation)(?:$|[-/])/i;
+const OPENAI_NON_CHAT_MODEL =
+  /^(?:text-embedding-|whisper-|tts-|dall-e-|gpt-image-|chatgpt-image-|omni-moderation-|text-moderation-|babbage-|davinci-|sora-|gpt-realtime|gpt-4o-(?:mini-)?(?:realtime|transcribe|tts))/i;
 
 const register = (rholet: Rholet, id: string, endpoint: Endpoint) => {
   const apiKey = async () => {
@@ -192,9 +192,8 @@ const register = (rholet: Rholet, id: string, endpoint: Endpoint) => {
     async models({ signal }) {
       const response = await rholet.http.fetch(`${endpoint.base_url}/models`, { headers: await headers(), signal });
       if (!response.ok) throw await apiError(id, response);
-      return (await response.json()).data
-        .map((model: { id: string }) => model.id)
-        .filter((model: string) => !NON_CHAT_MODEL.test(model));
+      const models = (await response.json()).data.map((model: { id: string }) => model.id);
+      return id === "openai" ? models.filter((model: string) => !OPENAI_NON_CHAT_MODEL.test(model)) : models;
     },
   });
 };
