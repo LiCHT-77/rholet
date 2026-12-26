@@ -501,6 +501,16 @@ async fn forward_events(
 ) {
     let mut notifications = notifications;
     while let Some(notification) = notifications.recv().await {
+        if notification.method == notification::LAGGED {
+            match Live::subscribe(&handle.rpc).await {
+                Ok(fresh) => {
+                    live = fresh;
+                    handle.seq.send_replace(live.0.seq);
+                }
+                Err(_) => break,
+            }
+            continue;
+        }
         if notification.method != notification::EVENT {
             continue;
         }
