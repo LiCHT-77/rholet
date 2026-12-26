@@ -56,8 +56,7 @@ jobs:
                   name = run["name"]
                   if name not in required:
                       continue
-                  started_at = run.get("started_at") or ""
-                  if name not in latest or started_at > (latest[name].get("started_at") or ""):
+                  if name not in latest or run["id"] > latest[name]["id"]:
                       latest[name] = run
 
               missing = sorted(required - latest.keys())
