@@ -141,6 +141,12 @@ async fn effort_is_configured_changed_and_sent_to_providers() {
         "echo: override"
     );
     assert_eq!(home.model.request(3)["reasoning_effort"], "low");
+
+    let empty = home.rh(&["run", "-s", &id, "--effort", "high"]).await;
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("the prompt is empty"));
+    let state = home.json(&["call", &id, "session.get"]).await["state"].clone();
+    assert_eq!(state["effort"], "low");
 }
 
 #[tokio::test]
