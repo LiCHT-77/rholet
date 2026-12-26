@@ -213,17 +213,8 @@ impl Bridge {
             request.system_prompt.is_some(),
             !request.config_options.is_empty(),
         )?;
-        if !request.cwd.is_absolute() {
-            return Err(invalid("cwd must be an absolute path"));
-        }
-        if matches!(self.endpoint, Endpoint::Local(_)) && !request.cwd.is_dir() {
-            return Err(invalid(format!(
-                "cwd does not name a directory: {}",
-                request.cwd.display()
-            )));
-        }
-        let cwd = request
-            .cwd
+        let cwd_path = self.normalize_cwd(&request.cwd)?;
+        let cwd = cwd_path
             .to_str()
             .ok_or_else(|| invalid("cwd is not valid UTF-8"))?
             .to_owned();
@@ -291,15 +282,18 @@ impl Bridge {
         if request.cursor.is_some() {
             return Err(invalid("unexpected session list cursor"));
         }
+        let cwd = request
+            .cwd
+            .as_deref()
+            .map(|cwd| self.normalize_cwd(cwd))
+            .transpose()?;
         let broker = self.endpoint.connect().await.map_err(internal)?;
         let summaries = broker.list().await.map_err(|error| rpc_error(error, None))?;
         let sessions = summaries
             .into_iter()
             .filter(|summary| {
-                request
-                    .cwd
-                    .as_ref()
-                    .is_none_or(|cwd| cwd.as_os_str().as_encoded_bytes() == summary.meta.cwd.as_bytes())
+                cwd.as_ref()
+                    .is_none_or(|cwd| std::path::Path::new(&summary.meta.cwd) == cwd)
             })
             .map(|summary| {
                 acp::SessionInfo::new(summary.meta.id.to_string(), summary.meta.cwd).title(summary.meta.title)
@@ -433,15 +427,31 @@ impl Bridge {
         Ok(())
     }
 
+    fn normalize_cwd(&self, cwd: &std::path::Path) -> BridgeResult<std::path::PathBuf> {
+        if !cwd.is_absolute() {
+            return Err(invalid("cwd must be an absolute path"));
+        }
+        if !matches!(self.endpoint, Endpoint::Local(_)) {
+            return Ok(cwd.to_path_buf());
+        }
+        let canonical = std::fs::canonicalize(cwd)
+            .map_err(|_| invalid(format!("cwd does not name a directory: {}", cwd.display())))?;
+        if !canonical.is_dir() {
+            return Err(invalid(format!(
+                "cwd does not name a directory: {}",
+                cwd.display()
+            )));
+        }
+        Ok(canonical)
+    }
+
     async fn validate_existing_session(&self, id: &str, cwd: &std::path::Path) -> BridgeResult<()> {
         let broker = self.endpoint.connect().await.map_err(internal)?;
         let summaries = broker.list().await.map_err(|error| rpc_error(error, None))?;
         let Some(summary) = summaries.iter().find(|summary| summary.meta.id.as_str() == id) else {
             return Err(acp::Error::session_not_found(id.to_owned()).into());
         };
-        if !cwd.is_absolute() {
-            return Err(invalid("cwd must be an absolute path"));
-        }
+        let cwd = self.normalize_cwd(cwd)?;
         if std::path::Path::new(&summary.meta.cwd) != cwd {
             return Err(invalid(format!(
                 "session cwd is {}, not {}",
