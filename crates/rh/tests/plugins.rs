@@ -92,6 +92,120 @@ async fn agent_skills_are_listed_and_activated_on_demand() {
 }
 
 #[tokio::test]
+async fn skills_added_during_a_session_join_the_next_turn() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    assert!(
+        !home.model.request(0)["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "activate_skill")
+    );
+
+    home.write(
+        ".agents/skills/late-skill/SKILL.md",
+        "---\nname: late-skill\ndescription: Handles late work. Use when the task is late.\n---\n\nLate instructions.\n",
+    );
+    assert_eq!(client.ask("again").await, "echo: again");
+    let second = home.model.request(1);
+    let system = second["system"][0]["text"].as_str().unwrap();
+    assert!(system.contains("<name>late-skill</name>"), "{system}");
+    let tool = second["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "activate_skill")
+        .expect("the activation tool appears");
+    assert_eq!(
+        tool["input_schema"]["properties"]["name"]["enum"],
+        json!(["late-skill"])
+    );
+}
+
+#[tokio::test]
+async fn a_broken_or_invalid_skill_does_not_hide_valid_ones() {
+    let home = Home::new(AUTO).await;
+    let valid = home.path("home/.agents/skills/valid-skill");
+    fs::create_dir_all(&valid).unwrap();
+    fs::write(
+        valid.join("SKILL.md"),
+        "---\nname: valid-skill\ndescription: Handles valid work. Use when the task is valid.\n---\n\nValid instructions.\n",
+    )
+    .unwrap();
+    let broken = home.project().join(".agents/skills/broken-skill");
+    fs::create_dir_all(&broken).unwrap();
+    std::os::unix::fs::symlink("SKILL.md", broken.join("SKILL.md")).unwrap();
+    home.write(
+        ".agents/skills/empty-skill/SKILL.md",
+        "---\nname: valid-skill\ndescription: # only a comment\n---\n\nInvalid instructions.\n",
+    );
+
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let first = home.model.request(0);
+    let system = first["system"][0]["text"].as_str().unwrap();
+    assert!(system.contains("<name>valid-skill</name>"), "{system}");
+    assert!(system.contains("Handles valid work"), "{system}");
+    assert!(!system.contains("Invalid instructions"), "{system}");
+}
+
+#[tokio::test]
+async fn project_skill_links_cannot_escape_but_user_links_can() {
+    let home = Home::new(AUTO).await;
+    let outside_skill = home.path("outside/escape-skill");
+    fs::create_dir_all(&outside_skill).unwrap();
+    fs::write(
+        outside_skill.join("SKILL.md"),
+        "---\nname: escape-skill\ndescription: Handles escape work. Use when the task is an escape.\n---\n\nEscape instructions.\n",
+    )
+    .unwrap();
+    let project_skills = home.project().join(".agents/skills");
+    fs::create_dir_all(&project_skills).unwrap();
+    std::os::unix::fs::symlink(&outside_skill, project_skills.join("escape-skill")).unwrap();
+
+    let user_skill = home.path("central/user-skill");
+    fs::create_dir_all(&user_skill).unwrap();
+    fs::write(
+        user_skill.join("SKILL.md"),
+        "---\nname: user-skill\ndescription: Handles user work. Use when the task is for the user.\n---\n\nUser instructions.\n",
+    )
+    .unwrap();
+    let user_skills = home.path("home/.agents/skills");
+    fs::create_dir_all(&user_skills).unwrap();
+    std::os::unix::fs::symlink(&user_skill, user_skills.join("user-skill")).unwrap();
+
+    home.write(
+        ".agents/skills/project-skill/SKILL.md",
+        "---\nname: project-skill\ndescription: Handles project work. Use when the task concerns the project.\n---\n\nProject instructions.\n",
+    );
+    home.write(".agents/skills/project-skill/references/details.md", "details\n");
+    let outside_resources = home.path("outside-resources");
+    fs::create_dir_all(&outside_resources).unwrap();
+    fs::write(outside_resources.join("secret.txt"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(
+        &outside_resources,
+        home.project().join(".agents/skills/project-skill/linked"),
+    )
+    .unwrap();
+
+    let mut client = home.session().await;
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let first = home.model.request(0);
+    let system = first["system"][0]["text"].as_str().unwrap();
+    assert!(!system.contains("escape-skill"), "{system}");
+    assert!(system.contains("<name>user-skill</name>"), "{system}");
+
+    let answer = client
+        .ask(r#"call activate_skill {"name": "project-skill"}"#)
+        .await;
+    assert!(answer.contains("<file>references/details.md</file>"), "{answer}");
+    assert!(!answer.contains("linked/"), "{answer}");
+    assert!(!answer.contains("secret.txt"), "{answer}");
+}
+
+#[tokio::test]
 async fn the_anthropic_plugin_sends_a_well_formed_conversation() {
     let home = Home::new(AUTO).await;
     home.write("AGENTS.md", "always use tabs");

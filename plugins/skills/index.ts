@@ -1,4 +1,4 @@
-import { definePlugin } from "@rholet/sdk";
+import { type Disposable, definePlugin } from "@rholet/sdk";
 
 interface Skill {
   name: string;
@@ -10,6 +10,12 @@ interface Skill {
 interface ParsedSkill {
   fields: Record<string, string>;
   body: string;
+}
+
+interface Root {
+  path: string;
+  /** Project skills and their symlinks must resolve inside this directory. */
+  boundary?: string;
 }
 
 const MAX_RESOURCES = 100;
@@ -24,6 +30,26 @@ const unquote = (value: string) => {
     }
   }
   if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
+  return value;
+};
+
+/** YAML comments start at an unquoted # that is at the start or follows whitespace. */
+const stripComment = (value: string) => {
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (quote === '"') {
+      if (char === "\\") i++;
+      else if (char === quote) quote = undefined;
+    } else if (quote === "'") {
+      if (char === quote && value[i + 1] === "'") i++;
+      else if (char === quote) quote = undefined;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === "#" && (i === 0 || /\s/.test(value[i - 1]))) {
+      return value.slice(0, i).trimEnd();
+    }
+  }
   return value;
 };
 
@@ -42,14 +68,15 @@ const parseSkill = (text: string): ParsedSkill | undefined => {
     const field = line.match(/^([A-Za-z0-9_-]+):(?:\s*(.*))?$/);
     if (!field) continue;
     const [, key, raw = ""] = field;
-    if (["|", "|-", ">", ">-"].includes(raw)) {
+    const indicator = raw.split(/\s+/)[0];
+    if (["|", "|-", ">", ">-"].includes(indicator)) {
       const parts: string[] = [];
       while (i + 1 < yaml.length && /^\s+/.test(yaml[i + 1])) {
         parts.push(yaml[++i].trim());
       }
-      fields[key] = raw.startsWith(">") ? parts.join(" ").trim() : parts.join("\n").trim();
+      fields[key] = indicator.startsWith(">") ? parts.join(" ").trim() : parts.join("\n").trim();
     } else {
-      fields[key] = unquote(raw.trim());
+      fields[key] = unquote(stripComment(raw.trim()));
     }
   }
   return { fields, body: lines.slice(end + 1).join("\n").trim() };
@@ -57,6 +84,9 @@ const parseSkill = (text: string): ParsedSkill | undefined => {
 
 const escapeXml = (text: string) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+const isWithin = (path: string, directory: string) =>
+  path === directory || path.startsWith(directory === "/" ? "/" : `${directory}/`);
 
 export default definePlugin(async (rholet) => {
   const configured = rholet.config.directories ?? rholet.config.skills ?? [];
@@ -66,80 +96,122 @@ export default definePlugin(async (rholet) => {
 
   const project = async () => {
     const directories: string[] = [];
+    let boundary = rholet.session.cwd;
     for (let dir = rholet.session.cwd; ; ) {
       directories.unshift(dir);
-      if (await rholet.fs.stat(`${dir}/.git`)) break;
+      if (await rholet.fs.stat(`${dir}/.git`)) {
+        boundary = dir;
+        break;
+      }
       if (dir === "/") {
         directories.splice(0, directories.length, rholet.session.cwd);
         break;
       }
       dir = dir.slice(0, dir.lastIndexOf("/")) || "/";
     }
-    return directories;
+    return { boundary, directories };
   };
 
-  const roots: string[] = ["~/.agents/skills", `${rholet.paths.config}/skills`];
-  for (const directory of await project()) {
-    roots.push(`${directory}/.agents/skills`, `${directory}/.rholet/skills`);
+  const info = await project();
+  const projectBoundary = await rholet.fs.resolve(info.boundary);
+  const roots: Root[] = [
+    { path: "~/.agents/skills" },
+    { path: `${rholet.paths.config}/skills` },
+  ];
+  for (const directory of info.directories) {
+    roots.push(
+      { path: `${directory}/.agents/skills`, boundary: projectBoundary },
+      { path: `${directory}/.rholet/skills`, boundary: projectBoundary },
+    );
   }
-  roots.push(...configured);
+  roots.push(...configured.map((path) => ({ path })));
 
-  const skills = new Map<string, Skill>();
   const warn = (text: string) => rholet.log.warn(text);
 
-  const add = async (location: string, directoryName: string) => {
-    let text: string;
-    try {
-      text = await rholet.fs.readText(location);
-    } catch (error: any) {
-      warn(`cannot read skill ${location}: ${error.message}`);
-      return;
-    }
-    const parsed = parseSkill(text);
-    const name = parsed?.fields.name?.trim();
-    const description = parsed?.fields.description?.trim();
-    if (!parsed || !name || !description) {
-      warn(`skipping ${location}: SKILL.md needs frontmatter with a name and a description`);
-      return;
-    }
-    if (name !== directoryName) warn(`${location}: skill name ${name} does not match directory ${directoryName}`);
-    const directory = location.slice(0, -"/SKILL.md".length);
-    const existing = skills.get(name);
-    if (existing) warn(`skill ${name} at ${location} shadows ${existing.location}`);
-    skills.set(name, { name, description, location, directory });
-  };
+  const discover = async () => {
+    const found = new Map<string, Skill>();
 
-  const scan = async (root: string) => {
-    const resolved = await rholet.fs.resolve(root);
-    const stat = await rholet.fs.stat(resolved);
-    if (stat?.type !== "directory") return;
-    if ((await rholet.fs.stat(`${resolved}/SKILL.md`))?.type === "file") {
+    const add = async (location: string, directoryName: string) => {
+      let text: string;
+      try {
+        text = await rholet.fs.readText(location);
+      } catch (error: any) {
+        warn(`cannot read skill ${location}: ${error.message}`);
+        return;
+      }
+      const parsed = parseSkill(text);
+      const name = parsed?.fields.name?.trim();
+      const description = parsed?.fields.description?.trim();
+      if (!parsed || !name || !description) {
+        warn(`skipping ${location}: SKILL.md needs frontmatter with a name and a description`);
+        return;
+      }
+      if (name !== directoryName) warn(`${location}: skill name ${name} does not match directory ${directoryName}`);
+      const directory = location.slice(0, -"/SKILL.md".length);
+      const existing = found.get(name);
+      if (existing) warn(`skill ${name} at ${location} shadows ${existing.location}`);
+      found.set(name, { name, description, location, directory });
+    };
+
+    const candidate = async (path: string, directoryName: string, boundary?: string) => {
+      try {
+        if ((await rholet.fs.stat(path))?.type !== "file") return false;
+        const location = await rholet.fs.resolve(path);
+        if (boundary && !isWithin(location, boundary)) {
+          warn(`skipping ${path}: it resolves outside ${boundary}`);
+          return true;
+        }
+        await add(location, directoryName);
+        return true;
+      } catch (error: any) {
+        warn(`cannot inspect skill ${path}: ${error.message}`);
+        return false;
+      }
+    };
+
+    const scan = async (root: Root) => {
+      const resolved = root.path;
+      if (root.boundary && !isWithin(resolved, root.boundary)) {
+        warn(`skipping skills in ${root.path}: it resolves outside ${root.boundary}`);
+        return;
+      }
+      let stat;
+      try {
+        stat = await rholet.fs.stat(resolved);
+      } catch (error: any) {
+        warn(`cannot inspect skills in ${resolved}: ${error.message}`);
+        return;
+      }
+      if (stat?.type !== "directory") return;
       const name = resolved.split("/").pop() ?? "";
-      await add(`${resolved}/SKILL.md`, name);
-      return;
+      if (await candidate(`${resolved}/SKILL.md`, name, root.boundary)) return;
+      let entries: { name: string; type: "file" | "directory" }[];
+      try {
+        entries = await rholet.fs.list(resolved);
+      } catch (error: any) {
+        warn(`cannot scan skills in ${resolved}: ${error.message}`);
+        return;
+      }
+      for (const entry of entries.filter((entry) => entry.type === "directory")) {
+        await candidate(`${resolved}/${entry.name}/SKILL.md`, entry.name, root.boundary);
+      }
+    };
+
+    const scanned = new Set<string>();
+    for (const root of roots) {
+      let resolved: string;
+      try {
+        resolved = await rholet.fs.resolve(root.path);
+      } catch (error: any) {
+        warn(`cannot resolve skills in ${root.path}: ${error.message}`);
+        continue;
+      }
+      if (scanned.has(resolved)) continue;
+      scanned.add(resolved);
+      await scan({ ...root, path: resolved });
     }
-    let entries: { name: string; type: "file" | "directory" }[];
-    try {
-      entries = await rholet.fs.list(resolved);
-    } catch (error: any) {
-      warn(`cannot scan skills in ${resolved}: ${error.message}`);
-      return;
-    }
-    for (const entry of entries.filter((entry) => entry.type === "directory")) {
-      const location = `${resolved}/${entry.name}/SKILL.md`;
-      if ((await rholet.fs.stat(location))?.type === "file") await add(location, entry.name);
-    }
+    return found;
   };
-
-  const scanned = new Set<string>();
-  for (const root of roots) {
-    const resolved = await rholet.fs.resolve(root);
-    if (scanned.has(resolved)) continue;
-    scanned.add(resolved);
-    await scan(resolved);
-  }
-
-  if (skills.size === 0) return;
 
   const catalog = () => {
     const entries = [...skills.values()]
@@ -162,7 +234,9 @@ ${entries}
   };
 
   const resources = async (directory: string) => {
+    const base = await rholet.fs.resolve(directory);
     const found: string[] = [];
+    const seen = new Set([base]);
     const walk = async (directory: string, prefix: string, depth: number): Promise<void> => {
       if (depth > MAX_RESOURCE_DEPTH || found.length >= MAX_RESOURCES) return;
       let entries: { name: string; type: "file" | "directory" }[];
@@ -176,11 +250,26 @@ ${entries}
         if (entry.name === ".git" || entry.name === "node_modules") continue;
         const path = `${directory}/${entry.name}`;
         const relative = `${prefix}${entry.name}`;
-        if (entry.type === "directory") await walk(path, `${relative}/`, depth + 1);
-        else if (entry.name !== "SKILL.md") found.push(relative);
+        if (entry.type === "directory") {
+          let resolved: string;
+          try {
+            resolved = await rholet.fs.resolve(path);
+          } catch {
+            continue;
+          }
+          if (!isWithin(resolved, base)) {
+            warn(`skipping resources in ${path}: they resolve outside ${base}`);
+            continue;
+          }
+          if (seen.has(resolved)) continue;
+          seen.add(resolved);
+          await walk(resolved, `${relative}/`, depth + 1);
+        } else if (entry.name !== "SKILL.md") {
+          found.push(relative);
+        }
       }
     };
-    await walk(directory, "", 0);
+    await walk(base, "", 0);
     return found;
   };
 
@@ -202,30 +291,53 @@ ${listing}
 </skill_content>`;
   };
 
-  rholet.hooks.on("model.before", (payload) => ({
-    system: `${payload.system ?? ""}\n\n${catalog()}`,
-  }));
+  let skills = new Map<string, Skill>();
+  let activationTool: Disposable | undefined;
+  let offeredNames = "";
 
-  rholet.tools.register({
-    name: "activate_skill",
-    description: "Load the full instructions of an available Agent Skill. Use it when a task matches the skill catalog.",
-    parameters: {
-      type: "object",
-      properties: {
-        name: {
-          type: "string",
-          enum: [...skills.keys()].sort(),
-          description: "Exact skill name from the catalog",
+  const syncTool = () => {
+    const names = [...skills.keys()].sort();
+    const signature = names.join("\n");
+    if (signature === offeredNames) return;
+    activationTool?.dispose();
+    activationTool = undefined;
+    offeredNames = signature;
+    if (names.length === 0) return;
+    activationTool = rholet.tools.register({
+      name: "activate_skill",
+      description: "Load the full instructions of an available Agent Skill. Use it when a task matches the skill catalog.",
+      parameters: {
+        type: "object",
+        properties: {
+          name: {
+            type: "string",
+            enum: names,
+            description: "Exact skill name from the catalog",
+          },
         },
+        required: ["name"],
+        additionalProperties: false,
       },
-      required: ["name"],
-      additionalProperties: false,
-    },
-    parallel: true,
-    permission: ({ name }) => {
-      const skill = skills.get(name);
-      return { kind: "read", path: skill?.location, title: `activate skill ${name}` };
-    },
-    run: ({ name }) => activate(name),
+      parallel: true,
+      permission: ({ name }) => {
+        const skill = skills.get(name);
+        return { kind: "read", path: skill?.directory, title: `activate skill ${name}` };
+      },
+      run: ({ name }) => activate(name),
+    });
+  };
+
+  rholet.hooks.on("turn.before", async () => {
+    try {
+      skills = await discover();
+    } catch (error: any) {
+      warn(`cannot refresh skills: ${error.message}`);
+    }
+    syncTool();
+  });
+
+  rholet.hooks.on("model.before", (payload) => {
+    if (skills.size === 0) return undefined;
+    return { system: `${payload.system}\n\n${catalog()}` };
   });
 });
