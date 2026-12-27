@@ -723,7 +723,7 @@ async fn acp_forwards_an_elicitation_form_and_returns_its_content() {
             "session/prompt",
             json!({
                 "sessionId": session,
-                "prompt": [{"type": "text", "text": r#"call ask_user {"message":"Need input","questions":[{"key":"choice","question":"Pick one","options":["first","second"],"required":true}]}"#}],
+                "prompt": [{"type": "text", "text": r#"call ask_user {"message":"Need input","questions":[{"key":"choice","question":"Pick one","options":["first","second"],"required":true},{"key":"notes","question":"Notes","type":"text"}]}"#}],
             }),
         )
         .await;
@@ -754,7 +754,7 @@ async fn acp_forwards_an_elicitation_form_and_returns_its_content() {
     acp.write(json!({
         "jsonrpc": "2.0",
         "id": request["id"].clone(),
-        "result": {"action": "accept", "content": {}},
+        "result": {"action": "accept", "content": {"notes": "keep me"}},
     }))
     .await;
     let retry = loop {
@@ -771,6 +771,10 @@ async fn acp_forwards_an_elicitation_form_and_returns_its_content() {
             .as_str()
             .is_some_and(|message| message.contains("choice or choice_custom")),
         "{retry}"
+    );
+    assert_eq!(
+        retry["params"]["requestedSchema"]["properties"]["notes"]["default"],
+        json!("keep me")
     );
     acp.write(json!({
         "jsonrpc": "2.0",

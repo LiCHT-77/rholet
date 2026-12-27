@@ -783,6 +783,48 @@ fn acp_content_value(value: acp::ElicitationContentValue) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
+fn remember_form_content(
+    schema: &mut acp::ElicitationSchema,
+    content: &std::collections::BTreeMap<String, Value>,
+) {
+    for (key, value) in content {
+        match schema.properties.get_mut(key) {
+            Some(acp::ElicitationPropertySchema::String(property)) => {
+                if let Some(text) = value.as_str() {
+                    property.default = Some(text.to_owned());
+                }
+            }
+            Some(acp::ElicitationPropertySchema::Number(property)) => {
+                if let Some(number) = value.as_f64() {
+                    property.default = Some(number);
+                }
+            }
+            Some(acp::ElicitationPropertySchema::Integer(property)) => {
+                if let Some(number) = value.as_i64() {
+                    property.default = Some(number);
+                }
+            }
+            Some(acp::ElicitationPropertySchema::Boolean(property)) => {
+                if let Some(boolean) = value.as_bool() {
+                    property.default = Some(boolean);
+                }
+            }
+            Some(acp::ElicitationPropertySchema::Array(property)) => {
+                if let Some(values) = value.as_array() {
+                    property.default = Some(
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn acp_action(action: acp::ElicitationAction) -> ElicitationAction {
     match action {
         acp::ElicitationAction::Accept(accept) => ElicitationAction::Accept {
@@ -813,7 +855,7 @@ fn spawn_elicitation(
                 serde_json::from_value::<acp::ElicitationSchema>(elicitation.requested_schema.clone()).ok()
             })
             .flatten();
-        let Some(requested_schema) = schema else {
+        let Some(mut requested_schema) = schema else {
             let _ = send_message_chunk(
                 &connection,
                 &session_id,
@@ -853,6 +895,12 @@ fn spawn_elicitation(
                     if error.code == ErrorObject::INVALID_PARAMS
                         && matches!(action, ElicitationAction::Accept { .. }) =>
                 {
+                    if let ElicitationAction::Accept {
+                        content: Some(content),
+                    } = &action
+                    {
+                        remember_form_content(&mut requested_schema, content);
+                    }
                     message = format!("{}\n\n{}", elicitation.message, error.message);
                 }
                 Err(_) => return,
