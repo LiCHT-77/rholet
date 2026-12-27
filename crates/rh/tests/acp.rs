@@ -754,6 +754,27 @@ async fn acp_forwards_an_elicitation_form_and_returns_its_content() {
     acp.write(json!({
         "jsonrpc": "2.0",
         "id": request["id"].clone(),
+        "result": {"action": "accept", "content": {}},
+    }))
+    .await;
+    let retry = loop {
+        let message = acp.read_message().await;
+        if message["method"] == "session/update" {
+            acp.updates.push(message);
+            continue;
+        }
+        break message;
+    };
+    assert_eq!(retry["method"], "elicitation/create");
+    assert!(
+        retry["params"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("choice or choice_custom")),
+        "{retry}"
+    );
+    acp.write(json!({
+        "jsonrpc": "2.0",
+        "id": retry["id"].clone(),
         "result": {
             "action": "accept",
             "content": {"choice": "first", "choice_custom": "custom answer"}
