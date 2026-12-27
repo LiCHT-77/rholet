@@ -204,6 +204,7 @@ pub struct App {
     pub commands: Vec<CommandInfo>,
     selected_suggestion: usize,
     suggestion_filter: Option<String>,
+    command_completion: Option<String>,
     pub scroll: usize,
     pub height: usize,
     pub width: usize,
@@ -241,6 +242,7 @@ impl App {
             commands: Vec::new(),
             selected_suggestion: 0,
             suggestion_filter: None,
+            command_completion: None,
             scroll: 0,
             height: 0,
             width: 0,
@@ -577,6 +579,7 @@ impl App {
 
     fn take_input(&mut self) -> String {
         self.approval_command_input = false;
+        self.command_completion = None;
         let text = self.editor.take();
         self.scroll = 0;
         self.wants_history = false;
@@ -596,29 +599,30 @@ impl App {
         if self.editor.text().trim().is_empty() {
             return;
         }
+        let server_command = self.command_completion.as_deref() == Some(self.editor.text());
         let command = self.editor.text().trim().to_owned();
-        match command.as_str() {
-            "/quit" => {
+        match (server_command, command.as_str()) {
+            (false, "/quit") => {
                 self.take_input();
                 self.shutdown_and_quit();
             }
-            "/suspend" => {
+            (false, "/suspend") => {
                 self.take_input();
                 self.quit = true;
             }
-            "/keys" => {
+            (false, "/keys") => {
                 self.take_input();
                 self.overlay = Some(Overlay::Help { scroll: 0 });
             }
-            "/sessions" => {
+            (false, "/sessions") => {
                 self.take_input();
                 self.connection.list_sessions();
             }
-            "/model" => {
+            (false, "/model") => {
                 self.take_input();
                 self.open_models();
             }
-            "/new" => {
+            (false, "/new") => {
                 self.take_input();
                 if let Some(live) = &self.live {
                     let meta = &live.0.state.meta;
@@ -879,7 +883,11 @@ impl App {
             plugin: "rh".into(),
         });
         let mut all: Vec<_> = self.commands.iter().cloned().chain(own).collect();
-        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| (a.plugin != "rh").cmp(&(b.plugin != "rh")))
+        });
         all.retain(|c| c.name.starts_with(typed));
         all
     }
@@ -887,7 +895,9 @@ impl App {
     fn complete(&mut self) {
         let selected = self.selected_suggestion();
         if let Some(command) = self.suggestions().get(selected) {
-            self.editor.set(format!("/{} ", command.name));
+            let text = format!("/{} ", command.name);
+            self.editor.set(text.clone());
+            self.command_completion = (command.plugin != "rh").then_some(text);
         }
     }
 
