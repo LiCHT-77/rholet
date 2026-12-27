@@ -52,6 +52,31 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
     );
 }
 
+#[tokio::test]
+async fn run_cancels_a_form_it_cannot_display() {
+    let home = Home::new("").await;
+    let prompt =
+        r#"call ask_user {"message":"Need input","questions":[{"key":"answer","question":"Say something"}]}"#;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), home.rh(&["run", prompt]))
+        .await
+        .expect("rh run finishes instead of waiting for input");
+    assert!(
+        output.status.success(),
+        "rh run: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(r#""action":"cancel""#),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot display the input form"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn missing_ca_certificates_are_explained_and_do_not_hang() {

@@ -6,8 +6,11 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use rholet_client::{Endpoint, Live, Update};
 use rholet_protocol::{
-    Approval, Decision, Event, NoticeLevel, SessionStatus, TurnOutcome,
-    method::{ApprovalParams, CreateParams, PromptResult, WaitParams, WaitResult, session as methods},
+    Approval, Decision, Elicitation, ElicitationAction, Event, NoticeLevel, SessionStatus, TurnOutcome,
+    method::{
+        ApprovalParams, CreateParams, ElicitationParams, PromptResult, WaitParams, WaitResult,
+        session as methods,
+    },
 };
 use serde_json::{Value, json};
 use std::process::ExitCode;
@@ -44,6 +47,25 @@ pub async fn run(
     }
     let mut live = Live::subscribe(&session.rpc).await?;
     let mut target_turn = None;
+
+    let cancel_elicitation = async |elicitation: &Elicitation| -> Result<()> {
+        if !args.json {
+            eprintln!(
+                "rh run cannot display the input form; cancelling it: {}",
+                elicitation.message
+            );
+        }
+        let params = ElicitationParams {
+            elicitation_id: elicitation.id.clone(),
+            action: ElicitationAction::Cancel,
+        };
+        // Another client may have been faster.
+        let _ = session
+            .rpc
+            .call::<Value>(methods::ELICITATION_RESPOND, params)
+            .await;
+        Ok(())
+    };
 
     let answer = async |approval: &Approval| -> Result<()> {
         let decision = match args.on_approval {
@@ -141,6 +163,7 @@ pub async fn run(
                 eprintln!("{}: {}", notice.source, notice.text);
             }
             Event::ApprovalRequested { approval } => answer(&approval).await?,
+            Event::ElicitationRequested { elicitation } => cancel_elicitation(&elicitation).await?,
             Event::TurnFinished { turn_id, outcome } if target_turn.as_ref() == Some(&turn_id) => {
                 break Some(outcome);
             }
