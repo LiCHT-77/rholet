@@ -14,11 +14,22 @@ export default definePlugin((rholet) => {
   };
 
   /** Shows the child's input forms in this session, where the user is looking. */
-  const forwardElicitation = async (child: SessionConnection, elicitation: any, signal: AbortSignal) => {
-    const answer = await rholet.elicitations.request(
-      { message: elicitation.message, requested_schema: elicitation.requested_schema },
-      { signal },
-    );
+  const forwardElicitation = async (
+    child: SessionConnection,
+    elicitation: any,
+    label: string,
+    fallbackLabel: string,
+    signal: AbortSignal,
+  ) => {
+    const request = (message: string) =>
+      rholet.elicitations.request({ message, requested_schema: elicitation.requested_schema }, { signal });
+    let answer;
+    try {
+      answer = await request(`[${label}] ${elicitation.message}`);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      answer = await request(`[subagent ${fallbackLabel}] ${elicitation.message}`);
+    }
     await child.call("elicitation.respond", { elicitation_id: elicitation.id, ...answer }).catch(() => {});
   };
 
@@ -67,7 +78,7 @@ export default definePlugin((rholet) => {
             if (openElicitations.has(elicitation.id)) return;
             const answered = new AbortController();
             openElicitations.set(elicitation.id, answered);
-            forwardElicitation(child, elicitation, answered.signal).catch(() => {});
+            forwardElicitation(child, elicitation, description, session_id, answered.signal).catch(() => {});
           };
           try {
             for await (const event of child.events({ signal: settled.signal })) {

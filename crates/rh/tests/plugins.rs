@@ -1017,7 +1017,7 @@ async fn a_subagent_elicitation_is_answered_through_its_parent() {
         .until(|event| matches!(event, Event::ElicitationRequested { .. }))
         .await;
     let elicitation = client.state().elicitations[0].clone();
-    assert_eq!(elicitation.message, "Child input");
+    assert_eq!(elicitation.message, "[token budget] Child input");
     client
         .call(
             "elicitation.respond",
@@ -1031,6 +1031,37 @@ async fn a_subagent_elicitation_is_answered_through_its_parent() {
     client.until_idle().await;
     let answer = client.state().final_text().unwrap_or_default();
     assert!(answer.contains("child answer"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_subagent_elicitation_falls_back_to_an_opaque_label() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    let inner = r#"call ask_user {\"message\": \"Child input\", \"questions\": [{\"key\": \"answer\", \"question\": \"Say something\", \"type\": \"text\", \"required\": true}]}"#;
+    client
+        .prompt(&format!(
+            r#"call task {{"description": "token", "prompt": "{inner}"}}"#
+        ))
+        .await;
+    client
+        .until(|event| matches!(event, Event::ElicitationRequested { .. }))
+        .await;
+    let elicitation = client.state().elicitations[0].clone();
+    assert!(
+        elicitation.message.starts_with("[subagent ") && elicitation.message.ends_with("] Child input"),
+        "{}",
+        elicitation.message
+    );
+    client
+        .call(
+            "elicitation.respond",
+            json!({
+                "elicitation_id": elicitation.id,
+                "action": "cancel"
+            }),
+        )
+        .await;
+    client.until_idle().await;
 }
 
 #[tokio::test]
