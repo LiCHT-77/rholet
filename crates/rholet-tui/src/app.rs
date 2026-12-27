@@ -226,6 +226,7 @@ pub struct App {
     pub approval_detail_hidden: bool,
     pub approval_context_hidden: bool,
     pub approval_interactive: bool,
+    approval_command_input: bool,
 }
 
 impl App {
@@ -262,6 +263,7 @@ impl App {
             approval_detail_hidden: false,
             approval_context_hidden: false,
             approval_interactive: false,
+            approval_command_input: false,
         }
     }
 
@@ -570,6 +572,7 @@ impl App {
     }
 
     fn take_input(&mut self) -> String {
+        self.approval_command_input = false;
         let text = self.editor.take();
         self.scroll = 0;
         self.wants_history = false;
@@ -736,15 +739,21 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         if self.approval().is_some() {
-            let typing_command = self.editor.text().starts_with('/');
+            let typing_command = self.approval_command_input && self.editor.text().starts_with('/');
             match key.code {
-                KeyCode::Char('/') if !control && self.editor.is_empty() => self.editor.insert("/"),
+                KeyCode::Char('/') if !control && self.editor.is_empty() => {
+                    self.editor.insert("/");
+                    self.approval_command_input = true;
+                }
                 KeyCode::Char(c) if typing_command && !control => {
                     self.editor.insert(c.encode_utf8(&mut [0; 4]))
                 }
                 KeyCode::Backspace if typing_command => self.editor.backspace(),
                 KeyCode::Enter if typing_command && key.modifiers.is_empty() => self.submit(),
-                KeyCode::Esc if typing_command => self.editor.clear(),
+                KeyCode::Esc if typing_command => {
+                    self.editor.clear();
+                    self.approval_command_input = false;
+                }
                 KeyCode::Char(c) if !control && Self::approval_key_choice(c).is_some() => {
                     self.approval_choice = Self::approval_key_choice(c).expect("checked by the guard");
                 }

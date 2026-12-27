@@ -1188,6 +1188,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_existing_slash_draft_does_not_capture_approval_keys() {
+        let mut f = Fixture::new(60, 20).await;
+        f.type_text("/suspend");
+        f.event(json!({"type": "turn.started", "turn_id": "t"}));
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.screen();
+        f.key(KeyCode::Esc, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.cancel"));
+        assert_eq!(f.app.editor.text(), "/suspend");
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("approval.respond"));
+        assert_eq!(f.app.editor.text(), "/suspend");
+    }
+
+    #[tokio::test]
     async fn suspend_can_be_typed_while_an_approval_is_open() {
         let mut f = Fixture::new(60, 20).await;
         f.event(json!({"type": "approval.requested", "approval": {
