@@ -746,7 +746,11 @@ async fn acp_forwards_an_elicitation_form_and_returns_its_content() {
         params["requestedSchema"]["properties"]["choice"]["enum"],
         json!(["first", "second"])
     );
-    assert_eq!(params["requestedSchema"]["required"], json!(["choice"]));
+    assert!(params["requestedSchema"].get("required").is_none());
+    assert_eq!(
+        params["requestedSchema"]["properties"]["choice"]["_meta"]["rholet:required-alternative"],
+        json!("choice_custom")
+    );
     acp.write(json!({
         "jsonrpc": "2.0",
         "id": request["id"].clone(),
