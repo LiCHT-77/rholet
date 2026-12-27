@@ -314,8 +314,12 @@ impl App {
                 self.link = Link::Up(rpc);
             }
             Message::Event(event) => {
+                let commands_changed = matches!(event.event, rholet_protocol::Event::CommandsChanged);
                 if let Some(live) = &mut self.live {
                     live.apply(&event);
+                }
+                if commands_changed && let Link::Up(rpc) = &self.link {
+                    self.connection.list_commands(rpc);
                 }
             }
             Message::History { generation, page } => {

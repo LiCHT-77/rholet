@@ -1477,6 +1477,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_commands_are_fetched_again() {
+        let mut f = Fixture::new(50, 14).await;
+        f.event(json!({"type": "commands.changed"}));
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("command.list"));
+    }
+
+    #[tokio::test]
     async fn shift_tab_cycles_effort() {
         let mut f = Fixture::new(50, 14).await;
         f.key(KeyCode::BackTab, KeyModifiers::SHIFT);

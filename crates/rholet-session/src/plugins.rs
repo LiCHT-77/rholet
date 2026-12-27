@@ -1,4 +1,4 @@
-use crate::session::{EventLane, EventLanePush, Session};
+use crate::session::{CommandResult, EventLane, EventLanePush, Session};
 use rholet_plugin::{
     Activate, Limits, PluginError, PluginHost, PluginSpec, catalog,
     host::OpResult,
@@ -175,7 +175,10 @@ impl Session {
     }
 
     fn forget(&self, name: &str) {
-        self.registry.lock().unwrap().remove_plugin(name);
+        let removed = self.registry.lock().unwrap().remove_plugin(name);
+        if removed.iter().any(|entry| entry.offer.kind == Kind::Command) {
+            let _ = self.hub.commit(Event::CommandsChanged);
+        }
         self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
         let prefix = format!("{name}:");
         let mut lanes = self.event_lanes.lock().unwrap();
@@ -333,7 +336,7 @@ impl Session {
         Ok(payload)
     }
 
-    pub async fn run_command(self: &Arc<Self>, name: &str, args: &str) -> RpcResult<String> {
+    pub async fn run_command(self: &Arc<Self>, name: &str, args: &str) -> RpcResult<CommandResult> {
         let find = || self.registry.lock().unwrap().find(Kind::Command, name);
         if find().is_none() {
             self.activate(|spec| spec.manifest.commands.contains_key(name))
@@ -344,7 +347,19 @@ impl Session {
             .invoke(&command, "run", json!({"args": args}), &self.shutdown)
             .await;
         let output = output.map_err(|e| ErrorObject::internal(format!("/{name}: {e}")))?;
-        Ok(output.as_str().unwrap_or_default().to_owned())
+        match output {
+            Value::Null => Ok(CommandResult::Output(String::new())),
+            Value::String(output) => Ok(CommandResult::Output(output)),
+            Value::Object(object) => match object.get("prompt").and_then(Value::as_str) {
+                Some(prompt) => Ok(CommandResult::Prompt(prompt.to_owned())),
+                None => Err(ErrorObject::internal(format!(
+                    "/{name}: a command must return text or an object with a prompt string"
+                ))),
+            },
+            _ => Err(ErrorObject::internal(format!(
+                "/{name}: a command must return text or an object with a prompt string"
+            ))),
+        }
     }
 
     pub async fn provider(self: &Arc<Self>, id: &str) -> OpResult<Entry> {

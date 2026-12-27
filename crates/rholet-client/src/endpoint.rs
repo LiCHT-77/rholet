@@ -247,7 +247,11 @@ mod tests {
         };
         let error = ensure_compatible(&SessionId("s".into()), &peer).unwrap_err();
         assert_eq!(error.code, ErrorObject::CONFLICT);
-        assert!(error.message.contains("protocol 1"));
+        assert!(
+            error
+                .message
+                .contains(&format!("protocol {}", PROTOCOL_VERSION - 1))
+        );
         assert!(error.message.contains("rh stop s"));
     }
 }

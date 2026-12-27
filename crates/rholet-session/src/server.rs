@@ -1,7 +1,7 @@
 use crate::{
     hub::{Hub, Outbox},
     plugins::load_config,
-    session::{Session, write_index},
+    session::{CommandResult, Session, write_index},
     telemetry::Telemetry,
 };
 use anyhow::{Context, Result, bail};
@@ -420,10 +420,24 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
         }
         methods::APPROVAL_LIST => done(session.hub.read(|s| s.approvals.clone())),
         methods::APPROVAL_RESPOND => done(session.respond(parse_params(params)?)?),
-        methods::COMMAND_LIST => done(session.commands()),
+        methods::COMMAND_LIST => {
+            session.activate_startup().await;
+            done(session.commands())
+        }
         methods::COMMAND_RUN => {
             let CommandParams { name, args } = parse_params(params)?;
-            done(json!({"output": session.run_command(&name, &args).await?}))
+            session.activate_startup().await;
+            let _ = session
+                .run_hooks(
+                    "command.before",
+                    json!({"name": name, "args": args}),
+                    &session.shutdown,
+                )
+                .await;
+            match session.run_command(&name, &args).await? {
+                CommandResult::Output(output) => done(json!({"output": output})),
+                CommandResult::Prompt(prompt) => done(json!({"prompt": prompt})),
+            }
         }
         methods::TOOL_LIST => {
             session.activate_for_turn().await;

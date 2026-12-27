@@ -291,9 +291,20 @@ ${listing}
 </skill_content>`;
   };
 
+  const invocation = async (name: string, args: string) => {
+    const input = args.trim();
+    const content = await activate(name);
+    const request = input ? `User input:\n${input}` : "The user did not provide additional input.";
+    return {
+      prompt: `The user invoked the Agent Skill ${JSON.stringify(name)}. Follow these instructions.\n\n${content}\n\n${request}`,
+    };
+  };
+
   let skills = new Map<string, Skill>();
   let activationTool: Disposable | undefined;
+  const skillCommands = new Map<string, { command: Disposable; description: string }>();
   let offeredNames = "";
+  let offeredCommands = "";
 
   const syncTool = () => {
     const names = [...skills.keys()].sort();
@@ -332,14 +343,69 @@ ${listing}
     });
   };
 
-  rholet.hooks.on("turn.before", async () => {
+  const syncCommands = () => {
+    const entries = [...skills.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const reserved = new Set(
+      rholet.commands
+        .list()
+        .filter((command) => command.plugin !== rholet.plugin.name)
+        .map((command) => command.name),
+    );
+    const signature = JSON.stringify({
+      skills: entries.map((skill) => [skill.name, skill.description]),
+      reserved: [...reserved].sort(),
+    });
+    if (signature === offeredCommands) return;
+    offeredCommands = signature;
+
+    const desired = new Map<string, string>();
+    for (const skill of entries) {
+      if (/\s/.test(skill.name)) {
+        warn(`skill ${skill.name} cannot be a slash command because its name contains whitespace`);
+        continue;
+      }
+      if (reserved.has(skill.name)) {
+        warn(`skill ${skill.name} is not a slash command because /${skill.name} already exists`);
+        continue;
+      }
+      desired.set(skill.name, skill.description);
+    }
+
+    for (const [name, registered] of [...skillCommands]) {
+      if (desired.has(name)) continue;
+      registered.command.dispose();
+      skillCommands.delete(name);
+    }
+    for (const [name, description] of desired) {
+      const existing = skillCommands.get(name);
+      if (existing?.description === description) continue;
+      existing?.command.dispose();
+      try {
+        const command = rholet.commands.register({
+          name,
+          description,
+          run: (args) => invocation(name, args),
+        });
+        skillCommands.set(name, { command, description });
+      } catch (error: any) {
+        warn(`cannot register skill /${name}: ${error.message}`);
+      }
+    }
+  };
+
+  const refresh = async () => {
     try {
       skills = await discover();
     } catch (error: any) {
       warn(`cannot refresh skills: ${error.message}`);
     }
     syncTool();
-  });
+    syncCommands();
+  };
+
+  await refresh();
+  rholet.hooks.on("command.before", refresh);
+  rholet.hooks.on("turn.before", refresh);
 
   rholet.hooks.on("model.before", (payload) => {
     if (skills.size === 0) return undefined;
