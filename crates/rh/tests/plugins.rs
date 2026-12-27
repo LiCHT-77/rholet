@@ -1004,6 +1004,36 @@ async fn a_subagent_works_in_its_own_session_and_asks_through_its_parent() {
 }
 
 #[tokio::test]
+async fn a_subagent_elicitation_is_answered_through_its_parent() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    let inner = r#"call ask_user {\"message\": \"Child input\", \"questions\": [{\"key\": \"answer\", \"question\": \"Say something\", \"type\": \"text\", \"required\": true}]}"#;
+    client
+        .prompt(&format!(
+            r#"call task {{"description": "ask child", "prompt": "{inner}"}}"#
+        ))
+        .await;
+    client
+        .until(|event| matches!(event, Event::ElicitationRequested { .. }))
+        .await;
+    let elicitation = client.state().elicitations[0].clone();
+    assert_eq!(elicitation.message, "[ask child] Child input");
+    client
+        .call(
+            "elicitation.respond",
+            json!({
+                "elicitation_id": elicitation.id,
+                "action": "accept",
+                "content": {"answer": "child answer"}
+            }),
+        )
+        .await;
+    client.until_idle().await;
+    let answer = client.state().final_text().unwrap_or_default();
+    assert!(answer.contains("child answer"), "{answer}");
+}
+
+#[tokio::test]
 async fn cancelling_a_turn_stops_its_subagents() {
     let home = Home::new(AUTO).await;
     let mut client = home.session().await;

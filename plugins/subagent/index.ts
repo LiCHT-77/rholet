@@ -13,6 +13,20 @@ export default definePlugin((rholet) => {
     await child.call("approval.respond", { approval_id: approval.id, decision }).catch(() => {});
   };
 
+  /** Shows the child's input forms in this session, where the user is looking. */
+  const forwardElicitation = async (
+    child: SessionConnection,
+    elicitation: any,
+    label: string,
+    signal: AbortSignal,
+  ) => {
+    const answer = await rholet.elicitations.request(
+      { message: `[${label}] ${elicitation.message}`, requested_schema: elicitation.requested_schema },
+      { signal },
+    );
+    await child.call("elicitation.respond", { elicitation_id: elicitation.id, ...answer }).catch(() => {});
+  };
+
   rholet.tools.register({
     name: "task",
     description:
@@ -47,26 +61,39 @@ export default definePlugin((rholet) => {
         await child.call("session.subscribe");
         const watch = async () => {
           const open = new Map<string, AbortController>();
+          const openElicitations = new Map<string, AbortController>();
           const forward = (approval: any) => {
             if (open.has(approval.id)) return;
             const answered = new AbortController();
             open.set(approval.id, answered);
             forwardApproval(child, approval, description, answered.signal).catch(() => {});
           };
+          const forwardForm = (elicitation: any) => {
+            if (openElicitations.has(elicitation.id)) return;
+            const answered = new AbortController();
+            openElicitations.set(elicitation.id, answered);
+            forwardElicitation(child, elicitation, description, answered.signal).catch(() => {});
+          };
           try {
             for await (const event of child.events({ signal: settled.signal })) {
               if (event.type === "tool.started") output(`${event.run.title}\n`);
               if (event.type === "approval.resolved") open.get(event.approval_id)?.abort();
               if (event.type === "approval.requested") forward(event.approval);
+              if (event.type === "elicitation.resolved") openElicitations.get(event.elicitation_id)?.abort();
+              if (event.type === "elicitation.requested") forwardForm(event.elicitation);
               if (event.type === "events.lagged") {
                 const { state } = await child.call("session.subscribe");
                 const waiting = new Set(state.approvals.map((approval: any) => approval.id));
                 for (const [id, answered] of open) if (!waiting.has(id)) answered.abort();
                 state.approvals.forEach(forward);
+                const waitingForms = new Set(state.elicitations.map((elicitation: any) => elicitation.id));
+                for (const [id, answered] of openElicitations) if (!waitingForms.has(id)) answered.abort();
+                state.elicitations.forEach(forwardForm);
               }
             }
           } finally {
             for (const answered of open.values()) answered.abort();
+            for (const answered of openElicitations.values()) answered.abort();
           }
         };
         const watching = watch().catch(() => {});
