@@ -669,6 +669,7 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         if !field.description.is_empty() {
             rows.extend(styled(&field.description, DIM, width, "  ", "  "));
         }
+        let mut control_focus = None;
         match &field.control {
             Control::Text { editor, .. } => rows.extend(text_input_rows(editor, width, focused)),
             Control::Boolean { value } => rows.extend(boolean_rows(*value, focused, width)),
@@ -678,6 +679,7 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
                 selected,
             } => {
                 for (option_index, option) in options.iter().enumerate() {
+                    let option_start = rows.len();
                     rows.extend(
                         wrap_mapped(
                             choice_option_spans(
@@ -696,6 +698,9 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
                         .into_iter()
                         .map(Row::from),
                     );
+                    if focused && *cursor == option_index {
+                        control_focus = Some((option_start, rows.len()));
+                    }
                 }
             }
             Control::MultiSelect {
@@ -704,6 +709,7 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
                 selected,
             } => {
                 for (option_index, option) in options.iter().enumerate() {
+                    let option_start = rows.len();
                     rows.extend(
                         wrap_mapped(
                             choice_option_spans(
@@ -722,13 +728,15 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
                         .into_iter()
                         .map(Row::from),
                     );
+                    if focused && *cursor == option_index {
+                        control_focus = Some((option_start, rows.len()));
+                    }
                 }
             }
         }
         rows.push(Line::default().into());
         if focused {
-            focus_start = start;
-            focus_end = rows.len();
+            (focus_start, focus_end) = control_focus.unwrap_or((start, rows.len()));
         }
     }
     if form.focus == form.fields.len() {
@@ -2095,6 +2103,46 @@ mod tests {
         assert_eq!(request["params"]["action"], "accept");
         assert_eq!(request["params"]["content"]["choice"], "first");
         assert_eq!(request["params"]["content"]["choice_custom"], "custom");
+    }
+
+    #[test]
+    fn a_long_elicitation_choice_list_scrolls_to_its_cursor() {
+        let elicitation: Elicitation = serde_json::from_value(json!({
+            "id": "e",
+            "message": "Need input",
+            "requested_schema": {
+                "type": "object",
+                "properties": {
+                    "choice": {
+                        "type": "string",
+                        "title": "Pick one",
+                        "enum": ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth"]
+                    }
+                }
+            },
+            "created_at": 1
+        }))
+        .unwrap();
+        let mut form = Form::new(&elicitation);
+        let Control::Select { cursor, .. } = &mut form.fields[0].control else {
+            unreachable!()
+        };
+        *cursor = 7;
+        let layout = elicitation_lines(&elicitation, &form, 0, 40, 8);
+        let visible = layout
+            .rows
+            .iter()
+            .map(|row| {
+                row.line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(visible.contains("eighth"), "{visible}");
+        assert!(visible.contains("Submit"), "{visible}");
     }
 
     #[tokio::test]
