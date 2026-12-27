@@ -41,9 +41,9 @@ const KEYS: [(&str, &str); 16] = [
     ("/new", "start another session here"),
     ("Tab", "complete a command"),
     ("Shift+Tab", "cycle effort"),
-    ("Ctrl+C", "clear the input, or stop and leave when it is empty"),
-    ("Ctrl+D, /quit", "stop the session and leave"),
-    ("/suspend", "leave; the session goes on"),
+    ("Ctrl+C", "clear the input, or leave when it is empty"),
+    ("Ctrl+D, /suspend", "leave; the session goes on"),
+    ("/quit", "stop the session and leave"),
 ];
 
 #[derive(Clone)]
@@ -1473,9 +1473,7 @@ mod tests {
         assert_eq!(f.app.editor.text(), "/model ");
         f.app.editor.clear();
         f.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let request = f.request().await;
-        assert_eq!(request["method"], json!("session.shutdown"));
-        assert!(!f.app.quit);
+        assert!(f.app.quit);
     }
 
     #[tokio::test]

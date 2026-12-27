@@ -766,8 +766,8 @@ impl App {
                 KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
                     self.call(methods::CANCEL, json!({}));
                 }
-                KeyCode::Char('c') if control && self.editor.is_empty() => self.shutdown_and_quit(),
-                KeyCode::Char('d') if control && self.editor.is_empty() => self.shutdown_and_quit(),
+                KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
+                KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
                 KeyCode::Char('o') if control => self.expanded = !self.expanded,
                 KeyCode::PageUp => self.scroll_up(self.height),
                 KeyCode::PageDown => self.scroll_down(self.height),
@@ -793,8 +793,8 @@ impl App {
             KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
                 self.call(methods::CANCEL, json!({}));
             }
-            KeyCode::Char('c') if control && self.editor.is_empty() => self.shutdown_and_quit(),
-            KeyCode::Char('d') if control && self.editor.is_empty() => self.shutdown_and_quit(),
+            KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
+            KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
             KeyCode::Char(c) if control => match c {
                 'c' => self.editor.clear(),
                 'j' => self.editor.insert("\n"),
