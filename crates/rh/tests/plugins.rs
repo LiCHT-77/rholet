@@ -1010,14 +1010,14 @@ async fn a_subagent_elicitation_is_answered_through_its_parent() {
     let inner = r#"call ask_user {\"message\": \"Child input\", \"questions\": [{\"key\": \"answer\", \"question\": \"Say something\", \"type\": \"text\", \"required\": true}]}"#;
     client
         .prompt(&format!(
-            r#"call task {{"description": "ask child", "prompt": "{inner}"}}"#
+            r#"call task {{"description": "token budget", "prompt": "{inner}"}}"#
         ))
         .await;
     client
         .until(|event| matches!(event, Event::ElicitationRequested { .. }))
         .await;
     let elicitation = client.state().elicitations[0].clone();
-    assert_eq!(elicitation.message, "[ask child] Child input");
+    assert_eq!(elicitation.message, "Child input");
     client
         .call(
             "elicitation.respond",

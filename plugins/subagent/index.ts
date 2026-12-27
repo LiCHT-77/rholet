@@ -14,14 +14,9 @@ export default definePlugin((rholet) => {
   };
 
   /** Shows the child's input forms in this session, where the user is looking. */
-  const forwardElicitation = async (
-    child: SessionConnection,
-    elicitation: any,
-    label: string,
-    signal: AbortSignal,
-  ) => {
+  const forwardElicitation = async (child: SessionConnection, elicitation: any, signal: AbortSignal) => {
     const answer = await rholet.elicitations.request(
-      { message: `[${label}] ${elicitation.message}`, requested_schema: elicitation.requested_schema },
+      { message: elicitation.message, requested_schema: elicitation.requested_schema },
       { signal },
     );
     await child.call("elicitation.respond", { elicitation_id: elicitation.id, ...answer }).catch(() => {});
@@ -72,7 +67,7 @@ export default definePlugin((rholet) => {
             if (openElicitations.has(elicitation.id)) return;
             const answered = new AbortController();
             openElicitations.set(elicitation.id, answered);
-            forwardElicitation(child, elicitation, description, answered.signal).catch(() => {});
+            forwardElicitation(child, elicitation, answered.signal).catch(() => {});
           };
           try {
             for await (const event of child.events({ signal: settled.signal })) {
