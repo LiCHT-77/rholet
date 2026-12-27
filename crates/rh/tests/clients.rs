@@ -123,6 +123,10 @@ async fn two_terminals_share_a_session_and_survive_each_other() {
     first.type_line("/model");
     first.shows("anthropic/test").await;
     first.tmux(&["send-keys", "Escape"]);
+    eventually("the model picker closed", async || {
+        !first.tmux(&["capture-pane", "-p"]).contains("Models")
+    })
+    .await;
     first.type_line("/suspend");
     first.closes().await;
     second.type_line("still here");
