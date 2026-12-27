@@ -42,8 +42,8 @@ const KEYS: [(&str, &str); 16] = [
     ("Tab", "complete a command"),
     ("Shift+Tab", "cycle effort"),
     ("Ctrl+C", "clear the input, or leave when it is empty"),
-    ("Ctrl+D, /quit", "leave; the session goes on"),
-    ("/stop", "stop the session and leave"),
+    ("Ctrl+D, /suspend", "leave; the session goes on"),
+    ("/quit", "stop the session and leave"),
 ];
 
 #[derive(Clone)]
@@ -1188,6 +1188,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_existing_slash_draft_does_not_capture_approval_keys() {
+        let mut f = Fixture::new(60, 20).await;
+        f.type_text("/suspend");
+        f.event(json!({"type": "turn.started", "turn_id": "t"}));
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.screen();
+        f.key(KeyCode::Esc, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.cancel"));
+        assert_eq!(f.app.editor.text(), "/suspend");
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("approval.respond"));
+        assert_eq!(f.app.editor.text(), "/suspend");
+    }
+
+    #[tokio::test]
+    async fn suspend_can_be_typed_while_an_approval_is_open() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.screen();
+        f.type_text("/suspend");
+        assert_eq!(f.app.editor.text(), "/suspend");
+        assert_eq!(f.app.approval_choice, 0);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.app.quit);
+        assert!(f.server.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn an_approval_is_chosen_with_arrows_and_enter() {
         let mut f = Fixture::new(60, 24).await;
         f.event(json!({"type": "approval.requested", "approval": {
@@ -1468,9 +1501,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_shuts_down_the_session_and_leaves_after_the_reply() {
+    async fn quit_shuts_down_the_session_and_leaves_after_the_reply() {
         let mut f = Fixture::new(50, 14).await;
-        f.type_text("/stop");
+        f.type_text("/quit");
         f.key(KeyCode::Enter, KeyModifiers::NONE);
         let request = f.request().await;
         assert_eq!(request["method"], json!("session.shutdown"));
@@ -1484,6 +1517,15 @@ mod tests {
         assert!(matches!(message, Message::Shutdown));
         f.app.on_message(message);
         assert!(f.app.quit);
+    }
+
+    #[tokio::test]
+    async fn suspend_leaves_without_stopping_the_session() {
+        let mut f = Fixture::new(50, 14).await;
+        f.type_text("/suspend");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.app.quit);
+        assert!(f.server.rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1543,14 +1585,14 @@ mod tests {
     async fn help_scrolls_to_show_every_key_in_a_short_terminal() {
         let mut f = Fixture::new(60, 16).await;
         f.app.overlay = Some(Overlay::Help { scroll: 0 });
-        assert!(!f.screen().contains("/stop"));
+        assert!(!f.screen().contains("/quit"));
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
-        assert!(f.screen().contains("/stop"));
+        assert!(f.screen().contains("/quit"));
         f.key(KeyCode::Up, KeyModifiers::NONE);
-        assert!(!f.screen().contains("/stop"));
+        assert!(!f.screen().contains("/quit"));
     }
 
     #[tokio::test]

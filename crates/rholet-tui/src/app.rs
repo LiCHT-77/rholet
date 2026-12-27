@@ -226,6 +226,7 @@ pub struct App {
     pub approval_detail_hidden: bool,
     pub approval_context_hidden: bool,
     pub approval_interactive: bool,
+    approval_command_input: bool,
 }
 
 impl App {
@@ -262,6 +263,7 @@ impl App {
             approval_detail_hidden: false,
             approval_context_hidden: false,
             approval_interactive: false,
+            approval_command_input: false,
         }
     }
 
@@ -570,11 +572,20 @@ impl App {
     }
 
     fn take_input(&mut self) -> String {
+        self.approval_command_input = false;
         let text = self.editor.take();
         self.scroll = 0;
         self.wants_history = false;
         self.history_scroll_extra = 0;
         text
+    }
+
+    fn shutdown_and_quit(&mut self) {
+        match &self.link {
+            Link::Up(rpc) => self.connection.shutdown(rpc),
+            Link::Stopped => self.quit = true,
+            Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
+        }
     }
 
     fn submit(&mut self) {
@@ -585,15 +596,11 @@ impl App {
         match command.as_str() {
             "/quit" => {
                 self.take_input();
-                self.quit = true;
+                self.shutdown_and_quit();
             }
-            "/stop" => {
+            "/suspend" => {
                 self.take_input();
-                match &self.link {
-                    Link::Up(rpc) => self.connection.shutdown(rpc),
-                    Link::Stopped => self.quit = true,
-                    Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
-                }
+                self.quit = true;
             }
             "/keys" => {
                 self.take_input();
@@ -732,7 +739,21 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         if self.approval().is_some() {
+            let typing_command = self.approval_command_input && self.editor.text().starts_with('/');
             match key.code {
+                KeyCode::Char('/') if !control && self.editor.is_empty() => {
+                    self.editor.insert("/");
+                    self.approval_command_input = true;
+                }
+                KeyCode::Char(c) if typing_command && !control => {
+                    self.editor.insert(c.encode_utf8(&mut [0; 4]))
+                }
+                KeyCode::Backspace if typing_command => self.editor.backspace(),
+                KeyCode::Enter if typing_command && key.modifiers.is_empty() => self.submit(),
+                KeyCode::Esc if typing_command => {
+                    self.editor.clear();
+                    self.approval_command_input = false;
+                }
                 KeyCode::Char(c) if !control && Self::approval_key_choice(c).is_some() => {
                     self.approval_choice = Self::approval_key_choice(c).expect("checked by the guard");
                 }
@@ -844,9 +865,9 @@ impl App {
         let own = [
             ("keys", "Show the keyboard shortcuts"),
             ("new", "Start another session here"),
-            ("quit", "Leave; the session goes on"),
+            ("quit", "Stop the session and leave"),
             ("sessions", "Open another session"),
-            ("stop", "Stop the session and leave"),
+            ("suspend", "Leave; the session goes on"),
         ];
         let own = own.map(|(name, description)| CommandInfo {
             name: name.into(),
