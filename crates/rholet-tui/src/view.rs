@@ -526,10 +526,13 @@ fn approval_lines(
 }
 
 fn text_input_rows(editor: &crate::editor::Editor, width: usize, focused: bool) -> Vec<Row> {
-    let mut text = plain(editor.text());
-    if focused {
-        text.insert(editor.cursor().min(text.len()), '▏');
-    }
+    let text = if focused {
+        let cursor = editor.cursor().min(editor.text().len());
+        let (before, after) = editor.text().split_at(cursor);
+        format!("{}▏{}", plain(before), plain(after))
+    } else {
+        plain(editor.text())
+    };
     let mut rows = Vec::new();
     for line in text.split('\n') {
         rows.extend(
@@ -2092,6 +2095,18 @@ mod tests {
         assert_eq!(request["params"]["action"], "accept");
         assert_eq!(request["params"]["content"]["choice"], "first");
         assert_eq!(request["params"]["content"]["choice_custom"], "custom");
+    }
+
+    #[tokio::test]
+    async fn an_elicitation_text_cursor_survives_tabs_and_wide_unicode() {
+        let mut f = Fixture::new(52, 18).await;
+        f.event(form_event());
+        f.screen();
+        let form = f.app.elicitation_form.as_mut().unwrap();
+        form.focus = 1;
+        form.focused_text().unwrap().insert("\téé");
+        let screen = f.screen();
+        assert!(screen.contains("éé"), "{screen}");
     }
 
     #[tokio::test]
