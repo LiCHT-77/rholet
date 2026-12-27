@@ -577,6 +577,14 @@ impl App {
         text
     }
 
+    fn shutdown_and_quit(&mut self) {
+        match &self.link {
+            Link::Up(rpc) => self.connection.shutdown(rpc),
+            Link::Stopped => self.quit = true,
+            Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
+        }
+    }
+
     fn submit(&mut self) {
         if self.editor.text().trim().is_empty() {
             return;
@@ -585,15 +593,11 @@ impl App {
         match command.as_str() {
             "/quit" => {
                 self.take_input();
-                self.quit = true;
+                self.shutdown_and_quit();
             }
-            "/stop" => {
+            "/suspend" => {
                 self.take_input();
-                match &self.link {
-                    Link::Up(rpc) => self.connection.shutdown(rpc),
-                    Link::Stopped => self.quit = true,
-                    Link::Down(_) => self.say(NoticeLevel::Error, "not connected to the session".into()),
-                }
+                self.quit = true;
             }
             "/keys" => {
                 self.take_input();
@@ -745,8 +749,8 @@ impl App {
                 KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
                     self.call(methods::CANCEL, json!({}));
                 }
-                KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
-                KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
+                KeyCode::Char('c') if control && self.editor.is_empty() => self.shutdown_and_quit(),
+                KeyCode::Char('d') if control && self.editor.is_empty() => self.shutdown_and_quit(),
                 KeyCode::Char('o') if control => self.expanded = !self.expanded,
                 KeyCode::PageUp => self.scroll_up(self.height),
                 KeyCode::PageDown => self.scroll_down(self.height),
@@ -772,8 +776,8 @@ impl App {
             KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
                 self.call(methods::CANCEL, json!({}));
             }
-            KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
-            KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
+            KeyCode::Char('c') if control && self.editor.is_empty() => self.shutdown_and_quit(),
+            KeyCode::Char('d') if control && self.editor.is_empty() => self.shutdown_and_quit(),
             KeyCode::Char(c) if control => match c {
                 'c' => self.editor.clear(),
                 'j' => self.editor.insert("\n"),
@@ -844,9 +848,9 @@ impl App {
         let own = [
             ("keys", "Show the keyboard shortcuts"),
             ("new", "Start another session here"),
-            ("quit", "Leave; the session goes on"),
+            ("quit", "Stop the session and leave"),
             ("sessions", "Open another session"),
-            ("stop", "Stop the session and leave"),
+            ("suspend", "Leave; the session goes on"),
         ];
         let own = own.map(|(name, description)| CommandInfo {
             name: name.into(),

@@ -63,6 +63,20 @@ impl Terminal {
         }
         panic!("{text:?} is not in\n{}", self.tmux(&["capture-pane", "-p"]));
     }
+
+    fn is_open(&self) -> bool {
+        Command::new("tmux")
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["-f", "/dev/null", "has-session"])
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    async fn closes(&self) {
+        eventually("the tui left", async || !self.is_open()).await;
+    }
 }
 
 impl Drop for Terminal {
@@ -108,20 +122,22 @@ async fn two_terminals_share_a_session_and_survive_each_other() {
     first.shows("done: wrote n.txt").await;
     first.type_line("/model");
     first.shows("anthropic/test").await;
-    first.tmux(&["send-keys", "C-d"]);
+    first.tmux(&["send-keys", "Escape"]);
+    first.type_line("/suspend");
+    first.closes().await;
     second.type_line("still here");
     second.shows("echo: still here").await;
     assert_eq!(home.json(&["list", "--json"]).await[0]["id"], json!(id));
 }
 
 #[tokio::test]
-async fn stop_in_the_tui_ends_the_session_and_leaves() {
+async fn quit_in_the_tui_ends_the_session_and_leaves() {
     let home = Home::new("").await;
-    let tui = Terminal::open(&home, "stop.sock", RH);
+    let tui = Terminal::open(&home, "quit.sock", RH);
     tui.shows("idle").await;
     let sessions = home.json(&["list", "--json"]).await;
     let id = rholet_protocol::SessionId::from(sessions[0]["id"].as_str().unwrap());
-    tui.type_line("/stop");
+    tui.type_line("/quit");
     eventually("the session stopped", async || {
         rholet_store::lock::probe(&home.paths().lock_file(&id)).is_none()
     })
@@ -130,17 +146,7 @@ async fn stop_in_the_tui_ends_the_session_and_leaves() {
         home.json(&["list", "--json"]).await[0]["status"],
         json!("stopped")
     );
-    eventually("the tui left", async || {
-        !Command::new("tmux")
-            .arg("-S")
-            .arg(&tui.socket)
-            .args(["-f", "/dev/null", "has-session"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    })
-    .await;
+    tui.closes().await;
 }
 
 #[tokio::test]
