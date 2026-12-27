@@ -1642,6 +1642,10 @@ mod tests {
     #[tokio::test]
     async fn model_command_opens_picker_filters_and_updates_the_session() {
         let mut f = Fixture::new(60, 14).await;
+        let commands =
+            json!([{"name": "model", "description": "Show or set the model", "plugin": "commands"}]);
+        f.app
+            .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
         f.type_text("/model");
         f.key(KeyCode::Enter, KeyModifiers::NONE);
         let request = f.request().await;

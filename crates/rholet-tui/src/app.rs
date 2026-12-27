@@ -618,7 +618,7 @@ impl App {
                 self.take_input();
                 self.connection.list_sessions();
             }
-            (false, "/model") => {
+            (_, "/model") => {
                 self.take_input();
                 self.open_models();
             }
