@@ -2,6 +2,7 @@ mod app;
 mod connection;
 mod editor;
 mod markdown;
+pub mod resume;
 mod text;
 mod view;
 
@@ -51,13 +52,24 @@ impl Drop for Screen {
     }
 }
 
-pub async fn run(endpoint: Endpoint, session: SessionId) -> Result<()> {
+pub async fn run(
+    endpoint: Endpoint,
+    session: SessionId,
+    mut resume: Option<resume::ProgramResume>,
+) -> Result<()> {
     let (messages, mut inbox) = mpsc::unbounded_channel();
     let connection = Connection::open(endpoint, session, messages).await?;
     let mut app = App::new(connection);
     let (_screen, mut terminal) = Screen::enter()?;
     let mut input = EventStream::new();
+    #[cfg(unix)]
+    let mut continued = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
+        rustix::process::Signal::CONT.as_raw(),
+    ))?;
     while !app.quit {
+        if let Some(resume) = &mut resume {
+            resume.report(&app.connection.session);
+        }
         terminal.draw(|frame| view::draw(&mut app, frame))?;
         tokio::select! {
             event = input.next() => match event {
@@ -70,8 +82,19 @@ pub async fn run(endpoint: Endpoint, session: SessionId) -> Result<()> {
                     app.on_message(message);
                 }
             }
+            #[cfg(unix)]
+            _ = continued.recv() => {
+                if let Some(resume) = &mut resume {
+                    resume.report_again(&app.connection.session);
+                }
+            }
             () = sleep(SPINNER_INTERVAL), if app.is_busy() => app.tick(),
         }
+    }
+    if app.quit
+        && let Some(resume) = &mut resume
+    {
+        resume.clear();
     }
     Ok(())
 }
