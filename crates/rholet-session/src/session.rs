@@ -473,7 +473,21 @@ impl Session {
             action: params.action.clone(),
         };
         let mut slots = self.elicitations.lock().unwrap();
-        self.hub.commit(resolved).map_err(ErrorObject::internal)?;
+        let committed = self
+            .hub
+            .commit_if(|state| {
+                state
+                    .elicitations
+                    .iter()
+                    .any(|elicitation| elicitation.id == params.elicitation_id)
+                    .then_some(resolved)
+            })
+            .map_err(ErrorObject::internal)?;
+        if !committed {
+            return Err(ErrorObject::not_found(
+                "the elicitation does not exist or was already answered",
+            ));
+        }
         match slots.remove(&params.elicitation_id) {
             Some(ElicitationSlot::Waiting(reply)) => {
                 let _ = reply.send(params.action);

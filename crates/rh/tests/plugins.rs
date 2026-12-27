@@ -1280,6 +1280,14 @@ async fn ask_user_merges_a_custom_answer_after_validation() {
     assert!(answer.contains(r#""choice":"custom answer""#), "{answer}");
     assert!(!answer.contains("choice_custom"), "{answer}");
     assert!(client.state().elicitations.is_empty());
+
+    let error = client
+        .error(
+            "elicitation.respond",
+            json!({"elicitation_id": elicitation.id, "action": "decline"}),
+        )
+        .await;
+    assert!(error.message.contains("already answered"), "{error}");
 }
 
 #[tokio::test]
