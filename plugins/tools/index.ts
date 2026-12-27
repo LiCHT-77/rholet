@@ -241,6 +241,9 @@ export default definePlugin((rholet) => {
                   ? "Optional free-text answer. A non-empty answer replaces the selected option."
                   : "Optional free-text answer. A non-empty answer is added to the selected options.",
             };
+            if (question.required === true) {
+              properties[key]._meta = { "rholet:required-alternative": customKey };
+            }
           }
         } else if (type === "text") {
           properties[key] = { ...base, type: "string", ...(question.required === true ? { minLength: 1 } : {}) };
@@ -249,7 +252,7 @@ export default definePlugin((rholet) => {
         } else {
           throw new Error(`${key}: unsupported type ${type}`);
         }
-        if (question.required === true) required.push(key);
+        if (question.required === true && !customKeys.has(key)) required.push(key);
       }
       const result = await rholet.elicitations.request(
         {

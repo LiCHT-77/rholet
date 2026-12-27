@@ -39,6 +39,9 @@ const ITEMS_KEYS: &[&str] = &["type", "enum", "anyOf", "_meta"];
 const OPTION_KEYS: &[&str] = &["const", "title", "description", "_meta"];
 const FORMATS: &[&str] = &["email", "uri", "date", "date-time"];
 
+/// `_meta` key marking a field satisfied either by itself or by a companion free-text field.
+pub const REQUIRED_ALTERNATIVE_META: &str = "rholet:required-alternative";
+
 fn error(path: &str, message: impl std::fmt::Display) -> String {
     format!("{path}: {message}")
 }
@@ -141,6 +144,14 @@ fn secretish(text: &str) -> bool {
         )
     }) || (words.contains(&"api") && words.contains(&"key"))
         || (words.contains(&"private") && words.contains(&"key"))
+}
+
+fn required_alternative<'a>(object: &'a Map<String, Value>) -> Option<&'a str> {
+    object
+        .get("_meta")
+        .and_then(Value::as_object)?
+        .get(REQUIRED_ALTERNATIVE_META)
+        .and_then(Value::as_str)
 }
 
 fn common_text(object: &Map<String, Value>, path: &str) -> Result<(), String> {
@@ -332,19 +343,26 @@ fn validate_property(name: &str, property: &Value) -> Result<Vec<String>, String
     }
 }
 
+/// Rejects form text that tries to collect credentials. Form mode is not a secret input channel.
+pub fn validate_message(message: &str) -> Result<(), String> {
+    if secretish(message) {
+        return Err(error(
+            "message",
+            "form mode must not request passwords, tokens, keys, or other credentials",
+        ));
+    }
+    Ok(())
+}
+
 /// Checks that a requested form schema stays within the stable subset understood by both ACP v1
 /// and v2 clients. In particular `pattern` is intentionally unsupported because v2 removed it.
 pub fn validate_schema(schema: &Value) -> Result<(), String> {
     let root = as_object(schema, "schema")?;
     keys(root, OBJECT_KEYS, "schema")?;
-    if contains_pattern(schema) {
-        return Err(error("schema", "pattern is outside the v1/v2 common subset"));
-    }
     if root.get("type").and_then(Value::as_str) != Some("object") {
         return Err(error("schema", "type must be object"));
     }
-    string(root, "title", "schema")?;
-    string(root, "description", "schema")?;
+    common_text(root, "schema")?;
     let properties = root
         .get("properties")
         .ok_or_else(|| error("schema", "properties is required"))?;
@@ -355,10 +373,26 @@ pub fn validate_schema(schema: &Value) -> Result<(), String> {
     for (name, property) in properties {
         validate_property(name, property)?;
     }
-    if let Some(required) = strings(root, "required", "schema")? {
-        for name in required {
-            if !properties.contains_key(name) {
-                return Err(error("schema.required", format!("{name} is not a property")));
+    let required = strings(root, "required", "schema")?.unwrap_or_default();
+    for name in &required {
+        if !properties.contains_key(*name) {
+            return Err(error("schema.required", format!("{name} is not a property")));
+        }
+    }
+    for (name, property) in properties {
+        let property = as_object(property, "schema.properties")?;
+        if let Some(alternative) = required_alternative(property) {
+            if required.contains(&name.as_str()) {
+                return Err(error(
+                    "schema.required",
+                    format!("{name} cannot also require an alternative"),
+                ));
+            }
+            if !properties.contains_key(alternative) {
+                return Err(error(
+                    "schema.properties",
+                    format!("{alternative} is not a property"),
+                ));
             }
         }
     }
@@ -493,6 +527,25 @@ pub fn validate_content(schema: &Value, content: &Value) -> Result<(), String> {
             }
         }
     }
+    for (name, property) in properties {
+        let Some(alternative) = property
+            .as_object()
+            .and_then(|property| required_alternative(property))
+        else {
+            continue;
+        };
+        let filled = |key: &str| {
+            content.get(key).is_some_and(|value| match value {
+                Value::String(text) => !text.trim().is_empty(),
+                Value::Array(values) => !values.is_empty(),
+                Value::Null => false,
+                _ => true,
+            })
+        };
+        if !filled(name) && !filled(alternative) {
+            return Err(error("content", format!("{name} or {alternative} is required")));
+        }
+    }
     for (name, value) in content {
         if let Some(property) = properties.get(name) {
             validate_value(name, property, value)?;
@@ -555,5 +608,36 @@ mod tests {
 
         let schema = json!({"type": "object", "properties": {"api_key": {"type": "string"}}});
         assert!(validate_schema(&schema).unwrap_err().contains("credentials"));
+        assert!(
+            validate_message("Enter the API token")
+                .unwrap_err()
+                .contains("credentials")
+        );
+
+        let schema = json!({"type": "object", "properties": {"pattern": {"type": "string"}}});
+        validate_schema(&schema).unwrap();
+    }
+
+    #[test]
+    fn a_required_alternative_accepts_the_companion_answer() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "choice": {
+                    "type": "string",
+                    "enum": ["a", "b"],
+                    "_meta": {"rholet:required-alternative": "choice_custom"}
+                },
+                "choice_custom": {"type": "string"}
+            }
+        });
+        validate_schema(&schema).unwrap();
+        validate_content(&schema, &json!({"choice_custom": "custom"})).unwrap();
+        validate_content(&schema, &json!({"choice": "a"})).unwrap();
+        assert!(
+            validate_content(&schema, &json!({}))
+                .unwrap_err()
+                .contains("choice or choice_custom")
+        );
     }
 }

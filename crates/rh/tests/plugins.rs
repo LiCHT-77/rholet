@@ -1244,7 +1244,11 @@ async fn ask_user_merges_a_custom_answer_after_validation() {
         elicitation.requested_schema["properties"]["choice"]["enum"],
         json!(["first", "second"])
     );
-    assert_eq!(elicitation.requested_schema["required"], json!(["choice"]));
+    assert!(elicitation.requested_schema.get("required").is_none());
+    assert_eq!(
+        elicitation.requested_schema["properties"]["choice"]["_meta"]["rholet:required-alternative"],
+        json!("choice_custom")
+    );
     assert!(elicitation.requested_schema["properties"]["choice_custom"]["type"].as_str() == Some("string"));
 
     let error = client
@@ -1266,7 +1270,7 @@ async fn ask_user_merges_a_custom_answer_after_validation() {
             json!({
                 "elicitation_id": elicitation.id,
                 "action": "accept",
-                "content": {"choice": "first", "choice_custom": "custom answer"}
+                "content": {"choice_custom": "custom answer"}
             }),
         )
         .await;

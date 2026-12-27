@@ -1,6 +1,6 @@
 use crate::editor::Editor;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rholet_protocol::{Elicitation, ElicitationId, validate_content};
+use rholet_protocol::{Elicitation, ElicitationId, REQUIRED_ALTERNATIVE_META, validate_content};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -200,11 +200,17 @@ impl Form {
                         }
                     }
                 };
+                let alternative_required = object
+                    .get("_meta")
+                    .and_then(Value::as_object)
+                    .and_then(|meta| meta.get(REQUIRED_ALTERNATIVE_META))
+                    .and_then(Value::as_str)
+                    .is_some();
                 fields.push(Field {
                     key: key.clone(),
                     title,
                     description,
-                    required: required.contains(key.as_str()),
+                    required: required.contains(key.as_str()) || alternative_required,
                     control,
                 });
             }

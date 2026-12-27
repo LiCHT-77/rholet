@@ -14,7 +14,7 @@ use rholet_protocol::{
     Approval, ApprovalId, Block, CallId, DeltaKind, Elicitation, ElicitationId, ErrorObject, Event,
     MAX_LIVE_OUTPUT, NoticeLevel, TurnId, Usage, keep_tail,
     method::{CreateParams, UpdateParams, notification},
-    now_ms, validate_schema,
+    now_ms, validate_message, validate_schema,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -135,10 +135,12 @@ impl HostOps for Session {
                         .cloned()
                         .ok_or_else(|| PluginError::new("requested_schema is required"))?;
                     validate_schema(&requested_schema).map_err(PluginError::new)?;
+                    let message = text(&args, "message")?;
+                    validate_message(&message).map_err(PluginError::new)?;
                     let elicitation = Elicitation {
                         id: ElicitationId::generate(),
                         call_id: args["call_id"].as_str().map(|id| CallId(id.into())),
-                        message: text(&args, "message")?,
+                        message,
                         requested_schema,
                         created_at: now_ms(),
                     };
