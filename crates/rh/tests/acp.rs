@@ -405,6 +405,34 @@ async fn acp_cancel_interrupts_command_expansion() {
 }
 
 #[tokio::test]
+async fn acp_refreshes_available_commands() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    home.write(
+        ".agents/skills/fresh-skill/SKILL.md",
+        "---\nname: fresh-skill\ndescription: Handles fresh work. Use when the task is fresh.\n---\n\nFresh instructions.\n",
+    );
+
+    assert_eq!(acp.prompt(&session, "hello").await["stopReason"], "end_turn");
+    loop {
+        let found = acp.updates.iter().any(|message| {
+            message["params"]["update"]["sessionUpdate"] == "available_commands_update"
+                && message["params"]["update"]["availableCommands"]
+                    .as_array()
+                    .is_some_and(|commands| commands.iter().any(|command| command["name"] == "fresh-skill"))
+        });
+        if found {
+            break;
+        }
+        let message = acp.read_message().await;
+        if message["method"] == "session/update" {
+            acp.updates.push(message);
+        }
+    }
+}
+
+#[tokio::test]
 async fn acp_close_cancels_a_waiting_approval() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;
