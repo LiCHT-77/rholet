@@ -146,7 +146,7 @@ fn secretish(text: &str) -> bool {
         || (words.contains(&"private") && words.contains(&"key"))
 }
 
-fn required_alternative<'a>(object: &'a Map<String, Value>) -> Option<&'a str> {
+fn required_alternative(object: &Map<String, Value>) -> Option<&str> {
     object
         .get("_meta")
         .and_then(Value::as_object)?
