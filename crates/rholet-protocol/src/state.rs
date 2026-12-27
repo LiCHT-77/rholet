@@ -1,4 +1,4 @@
-use crate::{ApprovalId, CallId, MessageId, NoticeId, PromptId, SessionId, TurnId};
+use crate::{ApprovalId, CallId, ElicitationId, MessageId, NoticeId, PromptId, SessionId, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -26,6 +26,7 @@ pub enum SessionStatus {
     Idle,
     Running,
     WaitingApproval,
+    WaitingInput,
     /// The in-memory session can no longer be trusted because its journal rejected a write.
     /// Restarting the session process restores the last persisted state.
     Failed,
@@ -167,6 +168,37 @@ pub enum Decision {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Elicitation {
+    pub id: ElicitationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<CallId>,
+    pub message: String,
+    /// ACP-compatible restricted JSON Schema for form mode. The object is kept as JSON so the
+    /// same value can be forwarded to an ACP client without a lossy intermediate model.
+    pub requested_schema: Value,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ElicitationAction {
+    Accept {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<BTreeMap<String, Value>>,
+    },
+    Decline,
+    Cancel,
+}
+
+impl ElicitationAction {
+    pub fn accept(content: BTreeMap<String, Value>) -> Self {
+        Self::Accept {
+            content: Some(content),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueuedPrompt {
     pub id: PromptId,
     pub blocks: Vec<Block>,
@@ -249,6 +281,8 @@ pub struct SessionState {
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolRun>,
     pub approvals: Vec<Approval>,
+    #[serde(default)]
+    pub elicitations: Vec<Elicitation>,
     pub queue: Vec<QueuedPrompt>,
     pub notices: Vec<Notice>,
     pub plugins: Vec<PluginInfo>,

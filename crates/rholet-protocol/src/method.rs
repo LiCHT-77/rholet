@@ -18,6 +18,8 @@ pub mod session {
     pub const SHUTDOWN: &str = "session.shutdown";
     pub const APPROVAL_LIST: &str = "approval.list";
     pub const APPROVAL_RESPOND: &str = "approval.respond";
+    pub const ELICITATION_LIST: &str = "elicitation.list";
+    pub const ELICITATION_RESPOND: &str = "elicitation.respond";
     pub const COMMAND_LIST: &str = "command.list";
     pub const COMMAND_RUN: &str = "command.run";
     pub const TOOL_LIST: &str = "tool.list";
@@ -43,6 +45,8 @@ pub mod session {
         SHUTDOWN,
         APPROVAL_LIST,
         APPROVAL_RESPOND,
+        ELICITATION_LIST,
+        ELICITATION_RESPOND,
         COMMAND_LIST,
         COMMAND_RUN,
         TOOL_LIST,
@@ -225,6 +229,13 @@ pub struct ApprovalParams {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ElicitationParams {
+    pub elicitation_id: ElicitationId,
+    #[serde(flatten)]
+    pub action: ElicitationAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandParams {
     pub name: String,
@@ -326,5 +337,19 @@ mod tests {
         ] {
             assert!(!params.as_object().unwrap().contains_key("effort"));
         }
+    }
+
+    #[test]
+    fn elicitation_params_flatten_the_action() {
+        let params: ElicitationParams = serde_json::from_value(serde_json::json!({
+            "elicitation_id": "e",
+            "action": "accept",
+            "content": {"choice": "a"}
+        }))
+        .unwrap();
+        assert!(matches!(params.action, ElicitationAction::Accept { .. }));
+        let serialized = serde_json::to_value(&params).unwrap();
+        assert_eq!(serialized["action"], "accept");
+        assert_eq!(serialized["content"]["choice"], "a");
     }
 }

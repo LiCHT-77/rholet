@@ -878,7 +878,10 @@ async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() 
             .collect()
     };
     let tools = names(client.call("tool.list", json!({})).await);
-    assert_eq!(tools, ["bash", "edit", "glob", "grep", "ls", "read", "write"]);
+    assert_eq!(
+        tools,
+        ["ask_user", "bash", "edit", "glob", "grep", "ls", "read", "write"]
+    );
     client.call("plugin.disable", json!({"name": "tools"})).await;
     client.call("plugin.enable", json!({"name": "subagent"})).await;
     assert_eq!(names(client.call("tool.list", json!({})).await), ["task"]);
@@ -1219,4 +1222,86 @@ async fn openai_model_listing_excludes_non_chat_models() {
             || m.contains("dall-e")),
         "{models:?}"
     );
+}
+
+#[tokio::test]
+async fn ask_user_merges_a_custom_answer_after_validation() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    client
+        .prompt(
+            r#"call ask_user {"message":"Need input","questions":[{"key":"choice","question":"Pick one","options":["first","second"],"required":true}]}"#,
+        )
+        .await;
+    let event = client
+        .until(|event| matches!(event, Event::ElicitationRequested { .. }))
+        .await;
+    let Event::ElicitationRequested { elicitation } = event else {
+        unreachable!()
+    };
+    assert_eq!(elicitation.message, "Need input");
+    assert_eq!(
+        elicitation.requested_schema["properties"]["choice"]["enum"],
+        json!(["first", "second"])
+    );
+    assert_eq!(elicitation.requested_schema["required"], json!(["choice"]));
+    assert!(elicitation.requested_schema["properties"]["choice_custom"]["type"].as_str() == Some("string"));
+
+    let error = client
+        .error(
+            "elicitation.respond",
+            json!({
+                "elicitation_id": elicitation.id,
+                "action": "accept",
+                "content": {"choice": "unknown"}
+            }),
+        )
+        .await;
+    assert!(error.message.contains("choice"), "{error}");
+    assert_eq!(client.state().elicitations.len(), 1);
+
+    client
+        .call(
+            "elicitation.respond",
+            json!({
+                "elicitation_id": elicitation.id,
+                "action": "accept",
+                "content": {"choice": "first", "choice_custom": "custom answer"}
+            }),
+        )
+        .await;
+    client.until_idle().await;
+    let answer = client.state().final_text().unwrap_or_default();
+    assert!(answer.contains(r#""action":"accept""#), "{answer}");
+    assert!(answer.contains(r#""choice":"custom answer""#), "{answer}");
+    assert!(!answer.contains("choice_custom"), "{answer}");
+    assert!(client.state().elicitations.is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_cancels_its_pending_elicitation() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    client
+        .prompt(
+            r#"call ask_user {"message":"Need input","questions":[{"key":"answer","question":"Say something","type":"text"}]}"#,
+        )
+        .await;
+    client
+        .until(|event| matches!(event, Event::ElicitationRequested { .. }))
+        .await;
+    client.call("session.cancel", json!({})).await;
+    client
+        .until(|event| {
+            matches!(
+                event,
+                Event::ElicitationResolved {
+                    action: rholet_protocol::ElicitationAction::Cancel,
+                    ..
+                }
+            )
+        })
+        .await;
+    client.until_idle().await;
+    assert!(client.state().elicitations.is_empty());
 }

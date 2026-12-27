@@ -82,6 +82,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         submissions: Mutex::new((0, CancellationToken::new())),
         work: Notify::new(),
         approvals: Default::default(),
+        elicitations: Default::default(),
         streams: Default::default(),
         outputs: Default::default(),
         connections: Default::default(),
@@ -144,6 +145,12 @@ fn recover(session: &Session) -> Option<TurnId> {
                 decision: Decision::Deny,
             });
         }
+    }
+    for elicitation in &state.elicitations {
+        let _ = session.hub.commit(Event::ElicitationResolved {
+            elicitation_id: elicitation.id.clone(),
+            action: rholet_protocol::ElicitationAction::Cancel,
+        });
     }
     let reason = "the session process stopped while this ran, so its effects are unknown";
     for run in state.tools.iter().filter(|run| run.status == ToolStatus::Running) {
@@ -420,6 +427,8 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
         }
         methods::APPROVAL_LIST => done(session.hub.read(|s| s.approvals.clone())),
         methods::APPROVAL_RESPOND => done(session.respond(parse_params(params)?)?),
+        methods::ELICITATION_LIST => done(session.hub.read(|s| s.elicitations.clone())),
+        methods::ELICITATION_RESPOND => done(session.respond_elicitation(parse_params(params)?)?),
         methods::COMMAND_LIST => {
             session.activate_startup().await;
             done(session.commands())

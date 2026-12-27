@@ -1,6 +1,7 @@
 mod app;
 mod connection;
 mod editor;
+mod form;
 mod markdown;
 pub mod resume;
 mod text;

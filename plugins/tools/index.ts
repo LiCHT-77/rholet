@@ -158,6 +158,129 @@ export default definePlugin((rholet) => {
   });
 
   rholet.tools.register({
+    name: "ask_user",
+    description:
+      "Ask the user structured questions and wait for the answers. Use it only when blocked on a decision that " +
+      "the request, the code, or a sensible default cannot settle. Give select and multiselect questions 2-4 " +
+      "distinct options with the recommended one first. Questions may be left unanswered unless required is true. " +
+      "Never ask for passwords, tokens, keys, or other credentials.",
+    parameters: object(
+      {
+        message: string("Short explanation of why input is needed"),
+        questions: {
+          type: "array",
+          minItems: 1,
+          maxItems: 4,
+          items: object(
+            {
+              key: string("Stable snake_case answer key"),
+              question: string("Question shown to the user"),
+              type: {
+                type: "string",
+                enum: ["text", "select", "multiselect", "number", "integer", "boolean"],
+              },
+              options: {
+                type: "array",
+                minItems: 2,
+                maxItems: 4,
+                items: { type: "string", minLength: 1 },
+              },
+              required: { type: "boolean" },
+              allow_custom: { type: "boolean" },
+              description: string("Additional guidance shown under the question"),
+            },
+            ["key", "question"],
+          ),
+        },
+      },
+      ["message", "questions"],
+    ),
+    permission: () => ({ kind: "none", title: "ask the user a question" }),
+    async run({ message, questions }, { callId, signal }) {
+      const properties: Record<string, any> = {};
+      const required: string[] = [];
+      const customKeys = new Map<string, string>();
+      const customMulti = new Set<string>();
+      const keys = new Set<string>();
+      for (const [index, question] of questions.entries()) {
+        const key = String(question.key ?? "");
+        if (!/^[a-z][a-z0-9_]*$/.test(key)) throw new Error(`question ${index + 1}: key must be snake_case`);
+        if (keys.has(key)) throw new Error(`question key ${key} is repeated or collides with a companion key`);
+        keys.add(key);
+        const type = question.type ?? (question.options ? "select" : "text");
+        const base = {
+          title: String(question.question),
+          ...(question.description ? { description: String(question.description) } : {}),
+        };
+        if (type === "select" || type === "multiselect") {
+          const options = question.options;
+          if (!Array.isArray(options) || options.length < 2 || options.length > 4) {
+            throw new Error(`${key}: ${type} needs 2-4 options`);
+          }
+          if (new Set(options).size !== options.length) throw new Error(`${key}: options must be distinct`);
+          properties[key] =
+            type === "select"
+              ? { ...base, type: "string", enum: options }
+              : {
+                  ...base,
+                  type: "array",
+                  items: { type: "string", enum: options },
+                  ...(question.required === true ? { minItems: 1 } : {}),
+                };
+          if (question.allow_custom !== false) {
+            const customKey = `${key}_custom`;
+            if (keys.has(customKey)) throw new Error(`${key}: companion key ${customKey} collides with a question key`);
+            keys.add(customKey);
+            customKeys.set(key, customKey);
+            if (type === "multiselect") customMulti.add(key);
+            properties[customKey] = {
+              type: "string",
+              title: `Other answer for: ${question.question}`,
+              description:
+                type === "select"
+                  ? "Optional free-text answer. A non-empty answer replaces the selected option."
+                  : "Optional free-text answer. A non-empty answer is added to the selected options.",
+            };
+          }
+        } else if (type === "text") {
+          properties[key] = { ...base, type: "string", ...(question.required === true ? { minLength: 1 } : {}) };
+        } else if (type === "number" || type === "integer" || type === "boolean") {
+          properties[key] = { ...base, type };
+        } else {
+          throw new Error(`${key}: unsupported type ${type}`);
+        }
+        if (question.required === true) required.push(key);
+      }
+      const result = await rholet.elicitations.request(
+        {
+          message: String(message),
+          call_id: callId,
+          requested_schema: {
+            type: "object",
+            title: "Input needed",
+            properties,
+            ...(required.length ? { required } : {}),
+          },
+        },
+        { signal },
+      );
+      if (result.action !== "accept") return JSON.stringify({ action: result.action });
+      const content: Record<string, any> = { ...(result.content ?? {}) };
+      for (const [key, customKey] of customKeys) {
+        const custom = content[customKey];
+        delete content[customKey];
+        if (typeof custom !== "string" || custom.trim() === "") continue;
+        if (customMulti.has(key)) {
+          content[key] = [...(Array.isArray(content[key]) ? content[key] : []), custom];
+        } else {
+          content[key] = custom;
+        }
+      }
+      return JSON.stringify({ action: "accept", content });
+    },
+  });
+
+  rholet.tools.register({
     name: "bash",
     description:
       "Run a shell command in the working directory. Each call starts a new shell. Long output keeps its end. " +

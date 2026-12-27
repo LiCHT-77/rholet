@@ -1,5 +1,6 @@
 use crate::{
     app::{APPROVAL_OPTIONS, App, Link, Overlay, filtered_models},
+    form::{Control, Form},
     markdown::markdown_mapped,
     text::{CopyText, MappedLine, plain, wrap_mapped},
 };
@@ -11,8 +12,8 @@ use ratatui::{
     widgets::{Block as Border, Clear, Paragraph},
 };
 use rholet_protocol::{
-    Approval, Block, CallId, ChatMessage, MessageId, Notice, NoticeLevel, Role, SessionState, SessionStatus,
-    ToolRun, ToolStatus, TurnOutcome,
+    Approval, Block, CallId, ChatMessage, Elicitation, MessageId, Notice, NoticeLevel, Role, SessionState,
+    SessionStatus, ToolRun, ToolStatus, TurnOutcome,
 };
 use std::{
     collections::HashMap,
@@ -524,6 +525,281 @@ fn approval_lines(
     }
 }
 
+fn text_input_rows(editor: &crate::editor::Editor, width: usize, focused: bool) -> Vec<Row> {
+    let mut text = plain(editor.text());
+    if focused {
+        text.insert(editor.cursor().min(text.len()), '▏');
+    }
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        rows.extend(
+            wrap_mapped(vec![Span::raw(line.to_owned())], width, "  ", "  ")
+                .into_iter()
+                .map(Row::from),
+        );
+    }
+    rows
+}
+
+fn choice_option_spans(
+    index: usize,
+    title: &str,
+    description: &str,
+    selected: bool,
+    cursor: bool,
+    focused: bool,
+    multi: bool,
+) -> Vec<Span<'static>> {
+    let marker = if multi {
+        if selected { "[x]" } else { "[ ]" }
+    } else if selected {
+        "(•)"
+    } else {
+        "( )"
+    };
+    let mut style = if selected {
+        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    };
+    if cursor && focused {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    let mut spans = vec![
+        Span::styled(
+            format!("{marker} "),
+            if selected {
+                Style::new().fg(Color::Cyan)
+            } else {
+                DIM
+            },
+        ),
+        Span::styled(format!("{}.", index + 1), DIM),
+        Span::styled(format!(" {}", plain(title)), style),
+    ];
+    if !description.is_empty() {
+        spans.push(Span::styled(format!("  {}", plain(description)), DIM));
+    }
+    spans
+}
+
+fn boolean_rows(value: Option<bool>, focused: bool, width: usize) -> Vec<Row> {
+    let mut spans = Vec::new();
+    for (index, (label, answer)) in [("no", false), ("yes", true)].into_iter().enumerate() {
+        if index > 0 {
+            spans.push("   ".into());
+        }
+        let selected = value == Some(answer);
+        let mut style = if selected {
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        if focused {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        spans.extend([
+            Span::styled(
+                if selected { "(•) " } else { "( ) " },
+                if selected {
+                    Style::new().fg(Color::Cyan)
+                } else {
+                    DIM
+                },
+            ),
+            Span::styled(label, style),
+        ]);
+    }
+    wrap_mapped(spans, width, "  ", "  ")
+        .into_iter()
+        .map(Row::from)
+        .collect()
+}
+
+struct FullFormRows {
+    rows: Vec<Row>,
+    focus_start: usize,
+    focus_end: usize,
+    tail_start: usize,
+}
+
+fn form_action_row(form: &Form, _width: usize) -> Row {
+    let focused = form.focus == form.fields.len();
+    let actions = ["Submit", "Decline", "Cancel"];
+    let options: Vec<_> = actions
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let chosen = focused && form.action == index;
+            let style = if chosen {
+                Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::new().fg(Color::DarkGray)
+            };
+            vec![Span::styled(format!("[ {label} ]"), style)]
+        })
+        .collect();
+    horizontal_options(options).into()
+}
+
+fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: usize) -> FullFormRows {
+    let mut rows = styled(&elicitation.message, Style::new().bold(), width, "", "  ");
+    rows.push(Line::default().into());
+    let mut focus_start = rows.len();
+    let mut focus_end = rows.len();
+    for (index, field) in form.fields.iter().enumerate() {
+        let focused = form.focus == index;
+        let start = rows.len();
+        let marker = if focused { "❯ " } else { "  " };
+        let mut title = vec![Span::styled(
+            format!("{}{}", marker, plain(&field.title)),
+            if focused {
+                Style::new().bold()
+            } else {
+                Style::new()
+            },
+        )];
+        if field.required {
+            title.push(Span::styled(" *", Style::new().fg(Color::Yellow)));
+        }
+        rows.extend(wrap_mapped(title, width, "", "  ").into_iter().map(Row::from));
+        if !field.description.is_empty() {
+            rows.extend(styled(&field.description, DIM, width, "  ", "  "));
+        }
+        match &field.control {
+            Control::Text { editor, .. } => rows.extend(text_input_rows(editor, width, focused)),
+            Control::Boolean { value } => rows.extend(boolean_rows(*value, focused, width)),
+            Control::Select {
+                options,
+                cursor,
+                selected,
+            } => {
+                for (option_index, option) in options.iter().enumerate() {
+                    rows.extend(
+                        wrap_mapped(
+                            choice_option_spans(
+                                option_index,
+                                &option.title,
+                                &option.description,
+                                *selected == Some(option_index),
+                                *cursor == option_index,
+                                focused,
+                                false,
+                            ),
+                            width,
+                            "  ",
+                            "    ",
+                        )
+                        .into_iter()
+                        .map(Row::from),
+                    );
+                }
+            }
+            Control::MultiSelect {
+                options,
+                cursor,
+                selected,
+            } => {
+                for (option_index, option) in options.iter().enumerate() {
+                    rows.extend(
+                        wrap_mapped(
+                            choice_option_spans(
+                                option_index,
+                                &option.title,
+                                &option.description,
+                                selected.contains(&option_index),
+                                *cursor == option_index,
+                                focused,
+                                true,
+                            ),
+                            width,
+                            "  ",
+                            "    ",
+                        )
+                        .into_iter()
+                        .map(Row::from),
+                    );
+                }
+            }
+        }
+        rows.push(Line::default().into());
+        if focused {
+            focus_start = start;
+            focus_end = rows.len();
+        }
+    }
+    if form.focus == form.fields.len() {
+        focus_start = rows.len();
+        focus_end = rows.len() + 1;
+    }
+    let tail_start = rows.len();
+    rows.push(form_action_row(form, width));
+    if let Some(error) = &form.error {
+        rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
+    }
+    if more > 0 {
+        rows.push(Line::styled(format!("  {more} more waiting"), DIM).into());
+    }
+    FullFormRows {
+        rows,
+        focus_start,
+        focus_end,
+        tail_start,
+    }
+}
+
+struct ElicitationLines {
+    rows: Vec<Row>,
+    critical_visible: bool,
+}
+
+fn form_core_rows(elicitation: &Elicitation, form: &Form, more: usize, width: usize) -> usize {
+    full_form_rows(elicitation, form, more, width).rows.len()
+}
+
+fn elicitation_lines(
+    elicitation: &Elicitation,
+    form: &Form,
+    more: usize,
+    width: usize,
+    max_rows: usize,
+) -> ElicitationLines {
+    let full = full_form_rows(elicitation, form, more, width);
+    if full.rows.len() <= max_rows {
+        return ElicitationLines {
+            rows: full.rows,
+            critical_visible: max_rows > 0,
+        };
+    }
+    if max_rows == 0 {
+        return ElicitationLines {
+            rows: Vec::new(),
+            critical_visible: false,
+        };
+    }
+    let tail_len = full.rows.len() - full.tail_start;
+    if max_rows <= tail_len + 1 {
+        return ElicitationLines {
+            rows: full.rows.into_iter().take(max_rows).collect(),
+            critical_visible: false,
+        };
+    }
+    let body_capacity = max_rows - tail_len - 1;
+    let focus_len = full.focus_end.saturating_sub(full.focus_start).max(1);
+    let body_end = full.tail_start;
+    let mut start = full
+        .focus_start
+        .saturating_sub(body_capacity.saturating_sub(focus_len) / 2);
+    start = start.min(body_end.saturating_sub(body_capacity));
+    let mut rows: Vec<Row> = full.rows[start..(start + body_capacity).min(body_end)].to_vec();
+    rows.push(Line::styled("  …", DIM).into());
+    rows.extend(full.rows[full.tail_start..].iter().cloned());
+    ElicitationLines {
+        rows,
+        critical_visible: true,
+    }
+}
+
 fn highlight_row(row: Row, start_column: usize, end_column: usize) -> Line<'static> {
     let Some(copy) = row.copy else { return row.line };
     let mut spans = Vec::new();
@@ -561,6 +837,7 @@ fn status_line(app: &App) -> Line<'static> {
             spans.push(match live.0.status {
                 SessionStatus::Running => format!("{} working", SPINNER[app.frame % SPINNER.len()]).yellow(),
                 SessionStatus::WaitingApproval => "? approval".magenta(),
+                SessionStatus::WaitingInput => "? input".magenta(),
                 SessionStatus::Failed => "journal failed; restart the session".red(),
                 SessionStatus::Idle | SessionStatus::Stopped => "idle".green(),
             });
@@ -610,28 +887,37 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let first_row = (cursor_row + 1).saturating_sub(input_rows);
 
     let approvals = app.live.as_ref().map_or(0, |l| l.0.state.approvals.len());
+    let elicitations = app.live.as_ref().map_or(0, |l| l.0.state.elicitations.len());
     let has_approval = app.approval().is_some();
+    let active_form = app.elicitation().zip(app.elicitation_form.as_ref());
+    let has_form = active_form.is_some();
     let suggestions = app.suggestions();
-    let suggestion_rows = if has_approval { 0 } else { suggestions.len().min(8) };
-    let mut input_height = input_rows + 2;
-    let core_rows = match app.approval() {
-        Some(approval) => approval_core_rows(approval, approvals - 1, width - 4, app.approval_choice),
-        None => 0,
+    let suggestion_rows = if has_approval || has_form {
+        0
+    } else {
+        suggestions.len().min(8)
     };
+    let mut input_height = if has_form { 0 } else { input_rows + 2 };
+    let core_rows = match (app.approval(), active_form) {
+        (Some(approval), _) => approval_core_rows(approval, approvals - 1, width - 4, app.approval_choice),
+        (None, Some((elicitation, form))) => form_core_rows(elicitation, form, elicitations - 1, width - 4),
+        (None, None) => 0,
+    };
+    let has_panel = has_approval || has_form;
     let normal_chrome_rows = input_height + suggestion_rows + 1 + 1;
-    if has_approval && (area.height as usize).saturating_sub(normal_chrome_rows) < core_rows + 2 {
+    if has_panel && (area.height as usize).saturating_sub(normal_chrome_rows) < core_rows + 2 {
         input_height = 0;
     }
     let chrome_rows = input_height + suggestion_rows + 1 + 1;
-    let max_approval_rows = (area.height as usize).saturating_sub(chrome_rows);
-    let max_approval_content_rows = max_approval_rows.saturating_sub(2);
+    let max_panel_rows = (area.height as usize).saturating_sub(chrome_rows);
+    let max_panel_content_rows = max_panel_rows.saturating_sub(2);
     let approval_layout = match app.approval() {
         Some(approval) => approval_lines(
             approval,
             approvals - 1,
             width - 4,
             app.approval_choice,
-            max_approval_content_rows,
+            max_panel_content_rows,
         ),
         None => ApprovalLines {
             rows: Vec::new(),
@@ -640,17 +926,39 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             critical_visible: false,
         },
     };
+    let form_layout = if has_approval {
+        None
+    } else {
+        active_form.map(|(elicitation, form)| {
+            elicitation_lines(
+                elicitation,
+                form,
+                elicitations - 1,
+                width - 4,
+                max_panel_content_rows,
+            )
+        })
+    };
     app.approval_detail_hidden = approval_layout.detail_hidden;
     app.approval_context_hidden = approval_layout.context_hidden;
-    let approval_rows = if has_approval && max_approval_content_rows > 0 {
-        approval_layout.rows.len() + 2
+    let panel_content_rows = if has_approval {
+        approval_layout.rows.len()
+    } else {
+        form_layout.as_ref().map_or(0, |layout| layout.rows.len())
+    };
+    let panel_rows = if has_panel && max_panel_content_rows > 0 {
+        panel_content_rows + 2
     } else {
         0
     };
-    app.approval_interactive = has_approval && approval_rows > 0 && approval_layout.critical_visible;
-    let [body, approval_area, input, hints, status] = Layout::vertical([
+    app.approval_interactive = has_approval && panel_rows > 0 && approval_layout.critical_visible;
+    app.form_interactive = has_form
+        && !has_approval
+        && panel_rows > 0
+        && form_layout.as_ref().is_some_and(|layout| layout.critical_visible);
+    let [body, panel_area, input, hints, status] = Layout::vertical([
         Constraint::Min(1),
-        Constraint::Length(approval_rows as u16),
+        Constraint::Length(panel_rows as u16),
         Constraint::Length(input_height as u16),
         Constraint::Length(suggestion_rows as u16),
         Constraint::Length(1),
@@ -684,12 +992,20 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         .collect();
     frame.render_widget(Paragraph::new(visible_lines), body);
 
-    if approval_rows > 0 {
+    if has_approval && panel_rows > 0 {
         let border = Border::bordered()
             .title(" Allow this? (↑/↓, Enter) ")
             .border_style(Color::Magenta);
         let approval_lines: Vec<_> = approval_layout.rows.into_iter().map(|row| row.line).collect();
-        frame.render_widget(Paragraph::new(approval_lines).block(border), approval_area);
+        frame.render_widget(Paragraph::new(approval_lines).block(border), panel_area);
+    } else if panel_rows > 0 {
+        let border = Border::bordered()
+            .title(" Answer (↑/↓ fields, Space select, Enter submit, Esc cancel) ")
+            .border_style(Color::Magenta);
+        let form_lines: Vec<_> = form_layout
+            .map(|layout| layout.rows.into_iter().map(|row| row.line).collect())
+            .unwrap_or_default();
+        frame.render_widget(Paragraph::new(form_lines).block(border), panel_area);
     }
 
     let shown: Vec<_> = rows[first_row..first_row + input_rows]
@@ -731,7 +1047,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         .and_then(|l| l.0.state.meta.model.as_deref())
         .map(str::to_owned);
     match &mut app.overlay {
-        None if !has_approval => frame.set_cursor_position(Position::new(
+        None if !has_panel => frame.set_cursor_position(Position::new(
             input.x + cursor_column as u16,
             input.y + 1 + (cursor_row - first_row) as u16,
         )),
@@ -754,6 +1070,7 @@ fn draw_overlay(overlay: &mut Overlay, current_model: Option<&str>, frame: &mut 
                     SessionStatus::Idle => "idle".green(),
                     SessionStatus::Running => "running".yellow(),
                     SessionStatus::WaitingApproval => "approval".magenta(),
+                    SessionStatus::WaitingInput => "input".magenta(),
                     SessionStatus::Failed => "failed".red(),
                     SessionStatus::Stopped => Span::styled("stopped", DIM),
                 };
@@ -1721,6 +2038,7 @@ mod tests {
             f.event(
                 json!({"type": "approval.requested", "approval": {"id": "a", "title": "x", "created_at": 1}}),
             );
+            f.event(form_event());
             f.app.editor.insert("日本");
             f.screen();
             f.app.overlay = Some(Overlay::Help { scroll: 0 });
@@ -1733,5 +2051,64 @@ mod tests {
             });
             f.screen();
         }
+    }
+    fn form_event() -> serde_json::Value {
+        json!({
+            "type": "elicitation.requested",
+            "elicitation": {
+                "id": "e",
+                "message": "Need input",
+                "requested_schema": {
+                    "type": "object",
+                    "properties": {
+                        "choice": {"type": "string", "title": "Pick one", "enum": ["first", "second"]},
+                        "choice_custom": {"type": "string", "title": "Other answer"}
+                    },
+                    "required": ["choice"]
+                },
+                "created_at": 1
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn an_elicitation_form_submits_a_choice_and_custom_text() {
+        let mut f = Fixture::new(52, 18).await;
+        f.event(form_event());
+        let screen = f.screen();
+        assert!(screen.contains("Need input"), "{screen}");
+        assert!(screen.contains("Pick one"), "{screen}");
+        assert!(screen.contains("first"), "{screen}");
+        assert!(screen.contains("Other answer"), "{screen}");
+
+        f.key(KeyCode::Char(' '), KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.type_text("custom");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["elicitation_id"], "e");
+        assert_eq!(request["params"]["action"], "accept");
+        assert_eq!(request["params"]["content"]["choice"], "first");
+        assert_eq!(request["params"]["content"]["choice_custom"], "custom");
+    }
+
+    #[tokio::test]
+    async fn an_elicitation_form_can_be_declined_from_its_action_row() {
+        let mut f = Fixture::new(52, 18).await;
+        f.event(form_event());
+        f.screen();
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(f.app.elicitation_form.as_ref().unwrap().focus, 2);
+        assert_eq!(f.app.elicitation_form.as_ref().unwrap().action, 1);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.app.elicitation_form.is_none());
+
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "decline");
     }
 }

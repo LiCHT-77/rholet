@@ -101,6 +101,10 @@ export interface Rholet {
     /** Waits until a client answers, for as long as that takes. */
     request(request: { title: string; detail?: string; reason?: string }, options?: CallOptions): Promise<Decision>;
   };
+  readonly elicitations: {
+    /** Shows a structured input form and waits until a client answers. Form mode is never for credentials. */
+    request(request: ElicitationRequest, options?: CallOptions): Promise<ElicitationResult>;
+  };
   readonly sessions: Sessions;
   /** Accounts the user signed in to with `rh login <provider>`. */
   readonly accounts: { get(name: string, options?: CallOptions): Promise<Account> };
@@ -224,6 +228,87 @@ export interface PermissionPolicy {
 
 export type PermissionDecision = { action: "allow" } | { action: "ask" | "deny"; reason?: string };
 export type Decision = "allow" | "allow_always" | "deny";
+
+export interface ElicitationRequest {
+  message: string;
+  /** Restricted JSON Schema shared by ACP v1 and v2 form mode. `pattern` is intentionally unsupported. */
+  requested_schema: ElicitationSchema;
+  /** Tool call the form belongs to, when the request is made while one runs. */
+  call_id?: string;
+}
+
+export interface ElicitationSchema {
+  type: "object";
+  title?: string;
+  description?: string;
+  properties: Record<string, ElicitationProperty>;
+  required?: string[];
+}
+
+export type ElicitationProperty =
+  | ElicitationStringProperty
+  | ElicitationNumberProperty
+  | ElicitationIntegerProperty
+  | ElicitationBooleanProperty
+  | ElicitationMultiSelectProperty;
+
+interface ElicitationPropertyBase {
+  title?: string;
+  description?: string;
+}
+
+export interface ElicitationChoice {
+  const: string;
+  title: string;
+  description?: string;
+}
+
+export interface ElicitationStringProperty extends ElicitationPropertyBase {
+  type: "string";
+  minLength?: number;
+  maxLength?: number;
+  format?: "email" | "uri" | "date" | "date-time";
+  default?: string;
+  enum?: string[];
+  oneOf?: ElicitationChoice[];
+}
+
+export interface ElicitationNumberProperty extends ElicitationPropertyBase {
+  type: "number";
+  minimum?: number;
+  maximum?: number;
+  default?: number;
+}
+
+export interface ElicitationIntegerProperty extends ElicitationPropertyBase {
+  type: "integer";
+  minimum?: number;
+  maximum?: number;
+  default?: number;
+}
+
+export interface ElicitationBooleanProperty extends ElicitationPropertyBase {
+  type: "boolean";
+  default?: boolean;
+}
+
+export interface ElicitationMultiSelectProperty extends ElicitationPropertyBase {
+  type: "array";
+  minItems?: number;
+  maxItems?: number;
+  items: {
+    /** Required with `enum`; titled `anyOf` items omit it. */
+    type?: "string";
+    enum?: string[];
+    anyOf?: ElicitationChoice[];
+  };
+  default?: string[];
+}
+
+export type ElicitationContentValue = string | number | boolean | string[];
+export type ElicitationResult =
+  | { action: "accept"; content?: Record<string, ElicitationContentValue> }
+  | { action: "decline" | "cancel" };
 
 export interface Context {
   system: string;
