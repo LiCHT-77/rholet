@@ -137,13 +137,52 @@ fn secretish(text: &str) -> bool {
         })
         .collect();
     let words: Vec<_> = normalized.split('_').filter(|word| !word.is_empty()).collect();
-    words.iter().any(|word| {
+    if words.iter().any(|word| {
         matches!(
             *word,
-            "password" | "passphrase" | "secret" | "token" | "credential" | "credentials"
+            "password" | "passphrase" | "secret" | "credential" | "credentials"
         )
     }) || (words.contains(&"api") && words.contains(&"key"))
         || (words.contains(&"private") && words.contains(&"key"))
+    {
+        return true;
+    }
+    if !words.contains(&"token") {
+        return false;
+    }
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "access"
+                | "refresh"
+                | "auth"
+                | "authentication"
+                | "api"
+                | "bearer"
+                | "personal"
+                | "session"
+                | "oauth"
+                | "jwt"
+                | "pat"
+        )
+    }) {
+        return true;
+    }
+    !words.iter().any(|word| {
+        matches!(
+            *word,
+            "budget"
+                | "budgets"
+                | "limit"
+                | "limits"
+                | "count"
+                | "cost"
+                | "usage"
+                | "quota"
+                | "context"
+                | "size"
+        )
+    })
 }
 
 fn required_alternative(object: &Map<String, Value>) -> Option<&str> {
@@ -613,9 +652,19 @@ mod tests {
                 .unwrap_err()
                 .contains("credentials")
         );
+        assert!(
+            validate_message("Enter your token")
+                .unwrap_err()
+                .contains("credentials")
+        );
+        validate_message("Should the token budget be 4000 or 8000?").unwrap();
 
         let schema = json!({"type": "object", "properties": {"pattern": {"type": "string"}}});
         validate_schema(&schema).unwrap();
+        let schema = json!({"type": "object", "properties": {"token_budget": {"type": "integer"}}});
+        validate_schema(&schema).unwrap();
+        let schema = json!({"type": "object", "properties": {"token": {"type": "string"}}});
+        assert!(validate_schema(&schema).unwrap_err().contains("credentials"));
     }
 
     #[test]
