@@ -1585,14 +1585,14 @@ mod tests {
     async fn help_scrolls_to_show_every_key_in_a_short_terminal() {
         let mut f = Fixture::new(60, 16).await;
         f.app.overlay = Some(Overlay::Help { scroll: 0 });
-        assert!(!f.screen().contains("/suspend"));
+        assert!(!f.screen().contains("/quit"));
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
-        assert!(f.screen().contains("/suspend"));
+        assert!(f.screen().contains("/quit"));
         f.key(KeyCode::Up, KeyModifiers::NONE);
-        assert!(!f.screen().contains("/suspend"));
+        assert!(!f.screen().contains("/quit"));
     }
 
     #[tokio::test]
