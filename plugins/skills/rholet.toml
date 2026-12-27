@@ -1,4 +1,4 @@
 name = "skills"
-version = "0.2.0"
+version = "0.3.0"
 description = "Discovers Agent Skills and lets the model load their instructions"
 activate = "startup"
