@@ -736,7 +736,15 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         if self.approval().is_some() {
+            let typing_command = self.editor.text().starts_with('/');
             match key.code {
+                KeyCode::Char('/') if !control && self.editor.is_empty() => self.editor.insert("/"),
+                KeyCode::Char(c) if typing_command && !control => {
+                    self.editor.insert(c.encode_utf8(&mut [0; 4]))
+                }
+                KeyCode::Backspace if typing_command => self.editor.backspace(),
+                KeyCode::Enter if typing_command && key.modifiers.is_empty() => self.submit(),
+                KeyCode::Esc if typing_command => self.editor.clear(),
                 KeyCode::Char(c) if !control && Self::approval_key_choice(c).is_some() => {
                     self.approval_choice = Self::approval_key_choice(c).expect("checked by the guard");
                 }

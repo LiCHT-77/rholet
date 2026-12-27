@@ -1188,6 +1188,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suspend_can_be_typed_while_an_approval_is_open() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(json!({"type": "approval.requested", "approval": {
+            "id": "a1", "title": "write x", "detail": "+new", "created_at": 1}}));
+        f.screen();
+        f.type_text("/suspend");
+        assert_eq!(f.app.editor.text(), "/suspend");
+        assert_eq!(f.app.approval_choice, 0);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.app.quit);
+        assert!(f.server.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn an_approval_is_chosen_with_arrows_and_enter() {
         let mut f = Fixture::new(60, 24).await;
         f.event(json!({"type": "approval.requested", "approval": {
