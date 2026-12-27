@@ -2936,6 +2936,7 @@ name = "rholet-tui"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64",
  "comrak",
  "crossterm",
@@ -2944,6 +2945,7 @@ dependencies = [
  "rholet-client",
  "rholet-protocol",
  "rholet-store",
+ "rustix",
  "serde_json",
  "tokio",
  "unicode-segmentation",

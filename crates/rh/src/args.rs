@@ -18,14 +18,8 @@ pub struct Args {
     #[arg(long, global = true, env = "RHOLET_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// Name or path of rh on an SSH remote
-    #[arg(
-        long,
-        global = true,
-        env = "RHOLET_REMOTE_RH",
-        default_value = "rh",
-        value_name = "PATH"
-    )]
-    pub remote_rh: String,
+    #[arg(long, global = true, env = "RHOLET_REMOTE_RH", value_name = "PATH")]
+    pub remote_rh: Option<String>,
 }
 
 #[derive(clap::Args)]

@@ -14,6 +14,7 @@ use rholet_protocol::{
     method::{CreateParams, SessionParams, broker},
 };
 use rholet_store::{Config, Index, Paths, config::find_project};
+use rholet_tui::resume::{ProgramResume, TOKEN_ENV};
 use serde_json::json;
 use std::{
     io::{ErrorKind, IsTerminal, Read, Write},
@@ -23,7 +24,20 @@ use std::{
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+fn take_program_resume_token() -> Option<String> {
+    let token = std::env::var(TOKEN_ENV).ok().filter(|token| !token.is_empty());
+    if std::env::var_os(TOKEN_ENV).is_some() {
+        // SAFETY: this runs before the runtime starts, while the process is still single-threaded.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::remove_var(TOKEN_ENV);
+        }
+    }
+    token
+}
+
 fn main() -> ExitCode {
+    let resume_token = take_program_resume_token();
     let args = Args::parse();
     let level = if matches!(args.command, Some(Command::SessionHost { .. })) {
         "info"
@@ -41,7 +55,7 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("a runtime starts");
-    let result = runtime.block_on(dispatch(args));
+    let result = runtime.block_on(dispatch(args, resume_token));
     // A blocked read of stdin would otherwise keep the process alive.
     runtime.shutdown_background();
     match result {
@@ -99,13 +113,41 @@ fn session_cwd(cwd: Option<PathBuf>, remote: bool) -> Result<Option<String>> {
     ))
 }
 
-async fn dispatch(args: Args) -> Result<ExitCode> {
+fn program_resume(token: Option<String>, args: &Args) -> Option<ProgramResume> {
+    let websocket_token_in_env = args
+        .token
+        .as_ref()
+        .is_some_and(|token| std::env::var("RHOLET_TOKEN").ok().as_ref() == Some(token));
+    Some(ProgramResume::new(
+        token?,
+        "rh".into(),
+        program_resume_options(args, websocket_token_in_env)?,
+    ))
+}
+
+fn program_resume_options(args: &Args, websocket_token_in_env: bool) -> Option<Vec<String>> {
+    let mut options = Vec::new();
+    if let Some(remote) = &args.remote {
+        // A WebSocket token cannot go in argv. It can only resume when the terminal keeps RHOLET_TOKEN.
+        if (remote.starts_with("ws://") || remote.starts_with("wss://")) && !websocket_token_in_env {
+            return None;
+        }
+        options.extend(["--remote".into(), remote.clone()]);
+        if let Some(remote_rh) = &args.remote_rh {
+            options.extend(["--remote-rh".into(), remote_rh.clone()]);
+        }
+    }
+    Some(options)
+}
+
+async fn dispatch(args: Args, resume_token: Option<String>) -> Result<ExitCode> {
     let paths = Paths::from_env()?;
     let exe = std::env::current_exe()?;
     let local = LocalBroker::new(paths.clone(), exe.clone());
     let remote = args.remote.is_some();
+    let resume = program_resume(resume_token, &args);
     let endpoint = match &args.remote {
-        Some(url) => Endpoint::remote(url, args.token, args.remote_rh)?,
+        Some(url) => Endpoint::remote(url, args.token, args.remote_rh.unwrap_or_else(|| "rh".into()))?,
         None => Endpoint::Local(local.clone()),
     };
     let ensure_local = |what: &str| {
@@ -128,11 +170,11 @@ async fn dispatch(args: Args) -> Result<ExitCode> {
     match args.command {
         None => {
             let id = endpoint.connect().await?.create(create(args.new)?).await?;
-            rholet_tui::run(endpoint, id).await?;
+            rholet_tui::run(endpoint, id, resume).await?;
         }
         Some(Command::Attach { session }) => {
             let id = sessions::choose(&endpoint, session, remote).await?;
-            rholet_tui::run(endpoint, id).await?;
+            rholet_tui::run(endpoint, id, resume).await?;
         }
         Some(Command::New { new, prompt }) => {
             let params = create(new)?;
@@ -304,4 +346,52 @@ async fn connect(endpoint: &Endpoint, session: Option<String>) -> Result<()> {
     };
     client.bridge(wire).await;
     stdio.await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str]) -> Option<Vec<String>> {
+        program_resume_options(&Args::parse_from(args), false)
+    }
+
+    #[test]
+    fn the_resume_options_keep_only_what_attaching_needs() {
+        assert_eq!(options(&["rh"]).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            options(&["rh", "--remote", "ssh://devbox", "attach"]).unwrap(),
+            ["--remote", "ssh://devbox"]
+        );
+        assert_eq!(
+            options(&[
+                "rh",
+                "--remote",
+                "ssh://devbox",
+                "--remote-rh",
+                "/opt/rh",
+                "attach"
+            ])
+            .unwrap(),
+            ["--remote", "ssh://devbox", "--remote-rh", "/opt/rh"]
+        );
+    }
+
+    #[test]
+    fn an_explicit_remote_rh_is_kept_even_when_it_is_the_default_name() {
+        assert_eq!(
+            options(&["rh", "--remote", "ssh://devbox", "--remote-rh", "rh", "attach"]).unwrap(),
+            ["--remote", "ssh://devbox", "--remote-rh", "rh"]
+        );
+    }
+
+    #[test]
+    fn websocket_remotes_need_their_token_in_the_environment() {
+        assert_eq!(options(&["rh", "--remote", "ws://devbox"]), None);
+        assert_eq!(options(&["rh", "--remote", "wss://devbox"]), None);
+        assert_eq!(
+            program_resume_options(&Args::parse_from(["rh", "--remote", "ws://devbox"]), true).unwrap(),
+            ["--remote", "ws://devbox"]
+        );
+    }
 }
