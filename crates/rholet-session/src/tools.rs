@@ -10,7 +10,7 @@ use rholet_plugin::{
 };
 use rholet_protocol::{
     Approval, ApprovalId, Block, CallId, Decision, Event, NoticeLevel, Role, ToolResult, ToolRun, ToolStatus,
-    now_ms,
+    TurnId, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -360,18 +360,59 @@ impl Session {
     }
 
     /// Gives every call without a result one, because providers reject a conversation in which
-    /// a call was never answered.
+    /// a call was never answered. Once a process has settled the whole history, only the newest
+    /// response can gain unfinished calls: older responses were settled when their turn ended, and
+    /// a process restart scans the whole history again.
     pub fn settle_calls(&self, status: ToolStatus, reason: &str) {
+        self.settle_scanned_calls(status, reason, None)
+    }
+
+    pub fn settle_recent_calls(&self, status: ToolStatus, reason: &str, turn_id: &TurnId) {
+        self.settle_scanned_calls(status, reason, Some(turn_id))
+    }
+
+    fn settle_scanned_calls(&self, status: ToolStatus, reason: &str, turn_id: Option<&TurnId>) {
         let open: Vec<_> = self.hub.read(|s| {
-            let tools: std::collections::HashMap<_, _> =
-                s.tools.iter().map(|run| (run.call_id.as_str(), run)).collect();
-            let calls = s.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
-                Block::ToolCall { id, name, input } => Some((id, name, input)),
-                _ => None,
+            let tools = (turn_id.is_none()).then(|| {
+                s.tools
+                    .iter()
+                    .map(|run| (run.call_id.as_str(), run))
+                    .collect::<std::collections::HashMap<_, _>>()
             });
-            calls
-                .filter(|(id, ..)| !tools.get(id.as_str()).is_some_and(|run| run.status.is_finished()))
+            let start = match turn_id {
+                Some(turn_id) => {
+                    let response = s
+                        .messages
+                        .iter()
+                        .rposition(|message| message.role == Role::Assistant)
+                        .unwrap_or(s.messages.len());
+                    let mut current = s.messages.len();
+                    while current > 0 && s.messages[current - 1].turn_id.as_ref() == Some(turn_id) {
+                        current -= 1;
+                    }
+                    response.min(current)
+                }
+                None => 0,
+            };
+            s.messages[start..]
+                .iter()
+                .flat_map(|m| &m.blocks)
+                .filter_map(|b| match b {
+                    Block::ToolCall { id, name, input } => Some((id, name, input)),
+                    _ => None,
+                })
+                .filter(|(id, ..)| {
+                    let run = match &tools {
+                        Some(tools) => tools.get(id.as_str()).copied(),
+                        None => s.tool(id),
+                    };
+                    !run.is_some_and(|run| run.status.is_finished())
+                })
                 .map(|(id, name, input)| {
+                    let started = match &tools {
+                        Some(tools) => tools.contains_key(id.as_str()),
+                        None => s.tool(id).is_some(),
+                    };
                     let run = ToolRun {
                         call_id: id.clone(),
                         name: name.clone(),
@@ -381,7 +422,7 @@ impl Session {
                         output: String::new(),
                         content: Vec::new(),
                     };
-                    (run, tools.contains_key(id.as_str()))
+                    (run, started)
                 })
                 .collect()
         });

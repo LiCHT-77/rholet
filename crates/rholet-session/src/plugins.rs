@@ -283,13 +283,24 @@ impl Session {
         args: Value,
         cancel: &CancellationToken,
     ) -> OpResult {
+        self.invoke_serialized(entry, handler, args.to_string(), cancel)
+            .await
+    }
+
+    pub async fn invoke_serialized(
+        self: &Arc<Self>,
+        entry: &Entry,
+        handler: &str,
+        args: String,
+        cancel: &CancellationToken,
+    ) -> OpResult {
         let id = entry
             .offer
             .handlers
             .get(handler)
             .ok_or_else(|| PluginError::new(format!("{} has no {handler} handler", entry.offer.name)))?;
         self.host()?
-            .invoke(&entry.plugin, *id, args, cancel.child_token())
+            .invoke_serialized(&entry.plugin, *id, args, cancel.child_token())
             .await
     }
 
@@ -300,17 +311,59 @@ impl Session {
     pub async fn run_hooks(
         self: &Arc<Self>,
         name: &str,
-        mut payload: Value,
+        payload: Value,
         cancel: &CancellationToken,
     ) -> Result<Value, String> {
-        let hooks: Vec<_> = {
-            let registry = self.registry.lock().unwrap();
-            registry
-                .all(Kind::Hook)
-                .filter(|e| e.offer.name == name)
-                .cloned()
-                .collect()
-        };
+        self.run_hooks_tracking(name, payload, cancel)
+            .await
+            .map(|(payload, _)| payload)
+    }
+
+    fn hook_entries(&self, name: &str) -> Vec<Entry> {
+        self.registry
+            .lock()
+            .unwrap()
+            .all(Kind::Hook)
+            .filter(|e| e.offer.name == name)
+            .cloned()
+            .collect()
+    }
+
+    pub async fn run_hooks_tracking(
+        self: &Arc<Self>,
+        name: &str,
+        payload: Value,
+        cancel: &CancellationToken,
+    ) -> Result<(Value, bool), String> {
+        let hooks = self.hook_entries(name);
+        let ran = !hooks.is_empty();
+        let payload = self.run_hook_list(name, payload, hooks, cancel).await?;
+        Ok((payload, ran))
+    }
+
+    /// Runs hooks without evaluating `payload` when no hook is registered. Large model requests
+    /// use this so the common hookless path does not clone the conversation only to discard it.
+    pub async fn run_hooks_lazy(
+        self: &Arc<Self>,
+        name: &str,
+        payload: impl FnOnce() -> Value,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Value>, String> {
+        let hooks = self.hook_entries(name);
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        let payload = self.run_hook_list(name, payload(), hooks, cancel).await?;
+        Ok(Some(payload))
+    }
+
+    async fn run_hook_list(
+        self: &Arc<Self>,
+        name: &str,
+        mut payload: Value,
+        hooks: Vec<Entry>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
         for hook in hooks {
             match self.invoke(&hook, "run", payload.clone(), cancel).await {
                 Ok(Value::Object(patch)) => {
