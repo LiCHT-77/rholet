@@ -133,8 +133,8 @@ fn program_resume_options(args: &Args, websocket_token_in_env: bool) -> Option<V
             return None;
         }
         options.extend(["--remote".into(), remote.clone()]);
-        if args.remote_rh != "rh" {
-            options.extend(["--remote-rh".into(), args.remote_rh.clone()]);
+        if let Some(remote_rh) = &args.remote_rh {
+            options.extend(["--remote-rh".into(), remote_rh.clone()]);
         }
     }
     Some(options)
@@ -147,7 +147,7 @@ async fn dispatch(args: Args, resume_token: Option<String>) -> Result<ExitCode> 
     let remote = args.remote.is_some();
     let resume = program_resume(resume_token, &args);
     let endpoint = match &args.remote {
-        Some(url) => Endpoint::remote(url, args.token, args.remote_rh)?,
+        Some(url) => Endpoint::remote(url, args.token, args.remote_rh.unwrap_or_else(|| "rh".into()))?,
         None => Endpoint::Local(local.clone()),
     };
     let ensure_local = |what: &str| {
@@ -374,6 +374,14 @@ mod tests {
             ])
             .unwrap(),
             ["--remote", "ssh://devbox", "--remote-rh", "/opt/rh"]
+        );
+    }
+
+    #[test]
+    fn an_explicit_remote_rh_is_kept_even_when_it_is_the_default_name() {
+        assert_eq!(
+            options(&["rh", "--remote", "ssh://devbox", "--remote-rh", "rh", "attach"]).unwrap(),
+            ["--remote", "ssh://devbox", "--remote-rh", "rh"]
         );
     }
 
