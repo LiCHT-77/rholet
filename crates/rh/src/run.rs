@@ -163,7 +163,9 @@ pub async fn run(
                 eprintln!("{}: {}", notice.source, notice.text);
             }
             Event::ApprovalRequested { approval } => answer(&approval).await?,
-            Event::ElicitationRequested { elicitation } => cancel_elicitation(&elicitation).await?,
+            Event::ElicitationRequested { elicitation } if target_turn.is_some() => {
+                cancel_elicitation(&elicitation).await?;
+            }
             Event::TurnFinished { turn_id, outcome } if target_turn.as_ref() == Some(&turn_id) => {
                 break Some(outcome);
             }

@@ -77,6 +77,35 @@ async fn run_cancels_a_form_it_cannot_display() {
     );
 }
 
+#[tokio::test]
+async fn a_queued_run_does_not_cancel_the_current_turns_form() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let id = home.ok(&["new"]).await;
+    let first = r#"calls bash {"command":"sleep 0.4"} | ask_user {"message":"Need input","questions":[{"key":"answer","question":"Say something"}]}"#;
+    home.ok(&["send", &id, first]).await;
+
+    let mut child = home.command(&["run", "-s", &id, "queued"]).spawn().unwrap();
+    eventually("the second prompt is queued", async || {
+        home.json(&["call", &id, "session.get"]).await["state"]["queue"]
+            .as_array()
+            .is_some_and(|queue| queue.len() == 1)
+    })
+    .await;
+    eventually("the first turn opens its form", async || {
+        home.json(&["call", &id, "session.get"]).await["state"]["elicitations"]
+            .as_array()
+            .is_some_and(|elicitations| elicitations.len() == 1)
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let state = home.json(&["call", &id, "session.get"]).await["state"].clone();
+    assert_eq!(state["elicitations"].as_array().unwrap().len(), 1, "{state}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = home.rh(&["cancel", &id, "--all"]).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn missing_ca_certificates_are_explained_and_do_not_hang() {
