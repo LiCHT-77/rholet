@@ -336,16 +336,19 @@ impl Session {
         Ok(payload)
     }
 
-    pub async fn run_command(self: &Arc<Self>, name: &str, args: &str) -> RpcResult<CommandResult> {
+    pub async fn run_command(
+        self: &Arc<Self>,
+        name: &str,
+        args: &str,
+        cancel: &CancellationToken,
+    ) -> RpcResult<CommandResult> {
         let find = || self.registry.lock().unwrap().find(Kind::Command, name);
         if find().is_none() {
             self.activate(|spec| spec.manifest.commands.contains_key(name))
                 .await;
         }
         let command = find().ok_or_else(|| ErrorObject::not_found(format!("there is no command /{name}")))?;
-        let output = self
-            .invoke(&command, "run", json!({"args": args}), &self.shutdown)
-            .await;
+        let output = self.invoke(&command, "run", json!({"args": args}), cancel).await;
         let output = output.map_err(|e| ErrorObject::internal(format!("/{name}: {e}")))?;
         match output {
             Value::Null => Ok(CommandResult::Output(String::new())),

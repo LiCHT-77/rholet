@@ -368,6 +368,43 @@ async fn acp_cancel_interrupts_the_prompt_submit_hook() {
 }
 
 #[tokio::test]
+async fn acp_cancel_interrupts_command_expansion() {
+    let home = Home::new(
+        r#"{"plugins":{"expand":{"path":"expand.ts"},"hooks":{"config":{"hooks":[{"on":"command.before","command":"touch commanding; sleep 30"}]}}}}"#,
+    )
+    .await;
+    fs::write(
+        home.path("config/rholet/expand.ts"),
+        "export default (r) => { r.commands.register({ name: 'expand', run: (args) => ({ prompt: `expanded ${args}` }) }) }",
+    )
+    .unwrap();
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let id = acp
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "/expand hello"}],
+            }),
+        )
+        .await;
+    eventually("the command hook starts", async || {
+        home.read("commanding").is_some()
+    })
+    .await;
+
+    acp.notify("session/cancel", json!({"sessionId": session})).await;
+    let response = acp
+        .wait_response(id)
+        .await
+        .unwrap_or_else(|error| panic!("prompt: {error}"));
+
+    assert_eq!(response["stopReason"], "cancelled");
+    assert_eq!(home.model.count(), 0);
+}
+
+#[tokio::test]
 async fn acp_close_cancels_a_waiting_approval() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;

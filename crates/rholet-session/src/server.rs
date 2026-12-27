@@ -434,7 +434,7 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
                     &session.shutdown,
                 )
                 .await;
-            match session.run_command(&name, &args).await? {
+            match session.run_command(&name, &args, &session.shutdown).await? {
                 CommandResult::Output(output) => done(json!({"output": output})),
                 CommandResult::Prompt(prompt) => done(json!({"prompt": prompt})),
             }

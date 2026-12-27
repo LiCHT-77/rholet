@@ -194,6 +194,8 @@ impl Session {
     }
 
     pub async fn prompt(self: &Arc<Self>, params: PromptParams) -> RpcResult<PromptResult> {
+        let (submit, _submission) = self.begin_submission();
+        let cancelled = || ErrorObject::new(ErrorObject::CONFLICT, "the prompt was cancelled");
         let mut text = params.text;
         if text.starts_with('/') {
             self.activate_startup().await;
@@ -201,14 +203,17 @@ impl Session {
         if let Some(line) = text.strip_prefix('/') {
             let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
             let _ = self
-                .run_hooks(
-                    "command.before",
-                    json!({"name": name, "args": args}),
-                    &self.shutdown,
-                )
+                .run_hooks("command.before", json!({"name": name, "args": args}), &submit)
                 .await;
+            if submit.is_cancelled() {
+                return Err(cancelled());
+            }
             if self.commands().iter().any(|c| c.name == name) {
-                match self.run_command(name, args).await? {
+                let result = self.run_command(name, args, &submit).await;
+                if submit.is_cancelled() {
+                    return Err(cancelled());
+                }
+                match result? {
                     CommandResult::Output(output) => {
                         return Ok(PromptResult::Command {
                             name: name.into(),
@@ -222,7 +227,6 @@ impl Session {
         if text.trim().is_empty() && params.images.is_empty() {
             return Err(ErrorObject::invalid_params("the prompt is empty"));
         }
-        let (submit, _submission) = self.begin_submission();
         self.activate_startup().await;
         if submit.is_cancelled() {
             return Err(ErrorObject::new(
