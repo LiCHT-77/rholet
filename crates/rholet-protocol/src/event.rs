@@ -77,6 +77,9 @@ pub enum Event {
         key: String,
         value: Value,
     },
+    /// The set of slash commands changed. Clients should fetch `command.list` again.
+    #[serde(rename = "commands.changed")]
+    CommandsChanged,
     #[serde(rename = "notice")]
     Notice { notice: Notice },
     /// A durable write failed. This event is deliberately volatile: after a restart the session
@@ -142,6 +145,7 @@ impl Event {
                 | Self::PersistenceFailed { .. }
                 | Self::ToolOutput { .. }
                 | Self::PluginUpdated { .. }
+                | Self::CommandsChanged
                 | Self::Custom { .. }
         )
     }
@@ -167,6 +171,7 @@ impl Event {
             Self::ApprovalResolved { .. } => "approval.resolved",
             Self::PluginUpdated { .. } => "plugin.updated",
             Self::PluginStateChanged { .. } => "plugin.state",
+            Self::CommandsChanged => "commands.changed",
             Self::Notice { .. } => "notice",
             Self::PersistenceFailed { .. } => "persistence.failed",
             Self::Custom { .. } => "custom",
@@ -318,7 +323,7 @@ impl SessionState {
                 }
             }
             Event::PersistenceFailed { error } => self.persistence_error = Some(error.clone()),
-            Event::Custom { .. } => {}
+            Event::CommandsChanged | Event::Custom { .. } => {}
         }
     }
 

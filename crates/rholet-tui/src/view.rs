@@ -1477,6 +1477,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_selected_plugin_command_wins_over_a_same_named_local_command() {
+        let mut f = Fixture::new(50, 14).await;
+        let commands = json!([{"name": "quit", "description": "Skill quit", "plugin": "skills"}]);
+        f.app
+            .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
+        f.type_text("/quit");
+
+        let suggestions = f.app.suggestions();
+        assert_eq!(suggestions.len(), 2);
+        assert_eq!(suggestions[0].plugin, "rh");
+        assert_eq!(suggestions[1].plugin, "skills");
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.prompt"));
+        assert_eq!(request["params"]["text"], json!("/quit "));
+    }
+
+    #[tokio::test]
+    async fn a_tab_completed_plugin_command_still_wins_after_the_menu_closes() {
+        let mut f = Fixture::new(50, 14).await;
+        let commands = json!([{"name": "quit", "description": "Skill quit", "plugin": "skills"}]);
+        f.app
+            .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
+        f.type_text("/quit");
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(f.app.suggestions().is_empty());
+
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("session.prompt"));
+        assert_eq!(request["params"]["text"], json!("/quit "));
+    }
+
+    #[tokio::test]
+    async fn changed_commands_are_fetched_again() {
+        let mut f = Fixture::new(50, 14).await;
+        f.event(json!({"type": "commands.changed"}));
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("command.list"));
+    }
+
+    #[tokio::test]
     async fn shift_tab_cycles_effort() {
         let mut f = Fixture::new(50, 14).await;
         f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
@@ -1598,6 +1642,10 @@ mod tests {
     #[tokio::test]
     async fn model_command_opens_picker_filters_and_updates_the_session() {
         let mut f = Fixture::new(60, 14).await;
+        let commands =
+            json!([{"name": "model", "description": "Show or set the model", "plugin": "commands"}]);
+        f.app
+            .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
         f.type_text("/model");
         f.key(KeyCode::Enter, KeyModifiers::NONE);
         let request = f.request().await;

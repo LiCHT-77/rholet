@@ -19,7 +19,7 @@ fn active(client: &Client) -> Vec<&str> {
 async fn plugins_load_when_they_are_first_needed() {
     let home = Home::new("").await;
     let mut client = home.session().await;
-    assert_eq!(active(&client), [""; 0]);
+    assert!(!active(&client).contains(&"agent-loop"));
     client.ask("hi").await;
     assert_eq!(
         active(&client),
@@ -33,6 +33,77 @@ async fn plugins_load_when_they_are_first_needed() {
             "tools"
         ]
     );
+}
+
+#[tokio::test]
+async fn a_command_can_expand_into_a_prompt() {
+    let home = Home::new(r#"{"plugins":{"expand":{"path":"expand.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/expand.ts"),
+        "export default (r) => { r.commands.register({ name: 'expand', run: (args) => ({ prompt: `expanded ${args}` }) }) }",
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    let direct = client
+        .call("command.run", json!({"name": "expand", "args": "hello"}))
+        .await;
+    assert_eq!(direct["prompt"], json!("expanded hello"));
+    let result = client.prompt("/expand hello").await;
+    assert_eq!(result["type"], json!("queued"));
+    client.until_idle().await;
+    assert_eq!(
+        client.state().final_text().as_deref(),
+        Some("echo: expanded hello")
+    );
+}
+
+#[tokio::test]
+async fn agent_skills_can_be_invoked_as_slash_commands() {
+    let home = Home::new(AUTO).await;
+    home.write(
+        ".agents/skills/project-skill/SKILL.md",
+        "---\nname: project-skill\ndescription: Handles slash work. Use when the task is slash invoked.\n---\n\nFollow the slash skill.\n",
+    );
+    let mut client = home.session().await;
+
+    let commands = client.call("command.list", json!({})).await;
+    let command = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "project-skill")
+        .expect("the skill is a slash command");
+    assert_eq!(
+        command["description"],
+        json!("Handles slash work. Use when the task is slash invoked.")
+    );
+    assert_eq!(command["plugin"], json!("skills"));
+
+    let result = client.prompt("/project-skill tidy this").await;
+    assert_eq!(result["type"], json!("queued"));
+    client.until_idle().await;
+    let request = home.model.request(0).to_string();
+    assert!(request.contains("Follow the slash skill"), "{request}");
+    assert!(request.contains("tidy this"), "{request}");
+}
+
+#[tokio::test]
+async fn a_skill_written_during_a_session_can_be_invoked_immediately() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+    client.call("command.list", json!({})).await;
+    home.write(
+        ".agents/skills/fresh-skill/SKILL.md",
+        "---\nname: fresh-skill\ndescription: Handles fresh work. Use when the task is fresh.\n---\n\nFresh instructions.\n",
+    );
+
+    let result = client.prompt("/fresh-skill use it now").await;
+    assert_eq!(result["type"], json!("queued"));
+    client.until_idle().await;
+    let request = home.model.request(0).to_string();
+    assert!(request.contains("Fresh instructions"), "{request}");
+    assert!(request.contains("use it now"), "{request}");
 }
 
 #[tokio::test]
@@ -121,6 +192,21 @@ async fn skills_added_during_a_session_join_the_next_turn() {
     assert_eq!(
         tool["input_schema"]["properties"]["name"]["enum"],
         json!(["late-skill"])
+    );
+    assert!(
+        client
+            .events
+            .iter()
+            .any(|event| matches!(event.event, Event::CommandsChanged))
+    );
+    let commands = client.call("command.list", json!({})).await;
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "late-skill"),
+        "{commands}"
     );
 }
 

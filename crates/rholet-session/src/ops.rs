@@ -221,13 +221,22 @@ impl HostOps for Session {
                 if offer.kind == Kind::Event {
                     self.listening.notify_one();
                 }
-                return Ok(self.registry.lock().unwrap().add(plugin, source, offer).into());
+                let kind = offer.kind;
+                let id = self.registry.lock().unwrap().add(plugin, source, offer);
+                if kind == Kind::Command {
+                    let _ = self.hub.commit(Event::CommandsChanged);
+                }
+                return Ok(id.into());
             }
             "unregister" => {
-                self.registry
+                let removed = self
+                    .registry
                     .lock()
                     .unwrap()
                     .remove(plugin, args["id"].as_u64().unwrap_or_default() as u32);
+                if removed.is_some_and(|entry| entry.offer.kind == Kind::Command) {
+                    let _ = self.hub.commit(Event::CommandsChanged);
+                }
             }
             "messages" => return Ok(json!(self.hub.read(|s| s.model_messages()))),
             "turn.open_calls" => {

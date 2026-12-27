@@ -255,7 +255,7 @@ impl Bridge {
         let (handle, snapshot) = self
             .attach(session_id.as_str(), connection.clone(), false)
             .await?;
-        send_commands(&handle, connection.clone()).await;
+        send_commands(&handle, connection.clone());
         send_model_options(&handle, connection);
         let config_options = build_model_config_options(snapshot.state.meta.model.as_deref(), Vec::new());
         let mut response = acp::NewSessionResponse::new(handle.id.clone());
@@ -286,7 +286,7 @@ impl Bridge {
         } else {
             snapshot.state.meta.model
         };
-        send_commands(&handle, connection.clone()).await;
+        send_commands(&handle, connection.clone());
         send_model_options(&handle, connection);
         let config_options = build_model_config_options(current_model.as_deref(), Vec::new());
         let mut response = acp::LoadSessionResponse::new();
@@ -317,7 +317,7 @@ impl Bridge {
         } else {
             snapshot.state.meta.model
         };
-        send_commands(&handle, connection.clone()).await;
+        send_commands(&handle, connection.clone());
         send_model_options(&handle, connection);
         let config_options = build_model_config_options(current_model.as_deref(), Vec::new());
         let mut response = acp::ResumeSessionResponse::new();
@@ -680,7 +680,7 @@ async fn wait_for_seq(handle: &Arc<SessionHandle>, target: u64) {
     }
 }
 
-async fn send_commands(handle: &Arc<SessionHandle>, connection: v1::ConnectionTo<Client>) {
+fn send_commands(handle: &Arc<SessionHandle>, connection: v1::ConnectionTo<Client>) {
     let id = handle.id.clone();
     let rpc = handle.rpc.clone();
     tokio::spawn(async move {
@@ -806,6 +806,10 @@ fn forward_event(
                 approval.clone(),
                 handle.rpc.clone(),
             );
+            Ok(())
+        }
+        Event::CommandsChanged => {
+            send_commands(handle, connection.clone());
             Ok(())
         }
         Event::SessionUpdated { title, model, .. } => {

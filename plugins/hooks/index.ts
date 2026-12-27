@@ -10,6 +10,7 @@ interface ShellHook {
 }
 
 const HOOKS: (keyof Hooks)[] = [
+  "command.before",
   "prompt.submit",
   "turn.before",
   "turn.after",

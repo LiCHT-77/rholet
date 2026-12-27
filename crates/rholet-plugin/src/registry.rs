@@ -61,12 +61,27 @@ impl Registry {
         self.next
     }
 
-    pub fn remove(&mut self, plugin: &str, id: u32) {
-        self.entries.retain(|e| e.id != id || e.plugin != plugin);
+    pub fn remove(&mut self, plugin: &str, id: u32) -> Option<Entry> {
+        let position = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && e.plugin == plugin)?;
+        Some(self.entries.remove(position))
     }
 
-    pub fn remove_plugin(&mut self, plugin: &str) {
-        self.entries.retain(|e| e.plugin != plugin);
+    pub fn remove_plugin(&mut self, plugin: &str) -> Vec<Entry> {
+        let mut removed = Vec::new();
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.retain(|e| {
+            if e.plugin == plugin {
+                removed.push(e.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.entries = entries;
+        removed
     }
 
     pub fn find(&self, kind: Kind, name: &str) -> Option<Entry> {

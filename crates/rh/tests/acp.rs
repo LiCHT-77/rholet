@@ -368,6 +368,71 @@ async fn acp_cancel_interrupts_the_prompt_submit_hook() {
 }
 
 #[tokio::test]
+async fn acp_cancel_interrupts_command_expansion() {
+    let home = Home::new(
+        r#"{"plugins":{"expand":{"path":"expand.ts"},"hooks":{"config":{"hooks":[{"on":"command.before","command":"touch commanding; sleep 30"}]}}}}"#,
+    )
+    .await;
+    fs::write(
+        home.path("config/rholet/expand.ts"),
+        "export default (r) => { r.commands.register({ name: 'expand', run: (args) => ({ prompt: `expanded ${args}` }) }) }",
+    )
+    .unwrap();
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let id = acp
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "/expand hello"}],
+            }),
+        )
+        .await;
+    eventually("the command hook starts", async || {
+        home.read("commanding").is_some()
+    })
+    .await;
+
+    acp.notify("session/cancel", json!({"sessionId": session})).await;
+    let response = acp
+        .wait_response(id)
+        .await
+        .unwrap_or_else(|error| panic!("prompt: {error}"));
+
+    assert_eq!(response["stopReason"], "cancelled");
+    assert_eq!(home.model.count(), 0);
+}
+
+#[tokio::test]
+async fn acp_refreshes_available_commands() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    home.write(
+        ".agents/skills/fresh-skill/SKILL.md",
+        "---\nname: fresh-skill\ndescription: Handles fresh work. Use when the task is fresh.\n---\n\nFresh instructions.\n",
+    );
+
+    assert_eq!(acp.prompt(&session, "hello").await["stopReason"], "end_turn");
+    loop {
+        let found = acp.updates.iter().any(|message| {
+            message["params"]["update"]["sessionUpdate"] == "available_commands_update"
+                && message["params"]["update"]["availableCommands"]
+                    .as_array()
+                    .is_some_and(|commands| commands.iter().any(|command| command["name"] == "fresh-skill"))
+        });
+        if found {
+            break;
+        }
+        let message = acp.read_message().await;
+        if message["method"] == "session/update" {
+            acp.updates.push(message);
+        }
+    }
+}
+
+#[tokio::test]
 async fn acp_close_cancels_a_waiting_approval() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;

@@ -331,14 +331,24 @@ export interface Provider {
   models?(options: { signal: AbortSignal }): Promise<string[]> | string[];
 }
 
+export interface CommandPrompt {
+  /** Replaces the slash command with this prompt and runs it as a normal user prompt. */
+  prompt: string;
+}
+
 export interface Command {
   name: string;
   description?: string;
-  /** The returned text is shown to whoever ran the command. */
-  run(args: string, options: { signal: AbortSignal }): string | void | Promise<string | void>;
+  /** Returned text is shown to whoever ran the command. A `prompt` object expands the command into a user prompt. */
+  run(
+    args: string,
+    options: { signal: AbortSignal },
+  ): string | void | CommandPrompt | Promise<string | void | CommandPrompt>;
 }
 
 export interface Hooks {
+  /** Runs before a slash command is resolved, so plugins can offer commands discovered after startup. */
+  "command.before": { payload: { name: string; args: string }; patch: {} };
   "prompt.submit": { payload: { text: string }; patch: { text?: string; deny?: string } };
   "turn.before": { payload: { turn_id: string }; patch: {} };
   "turn.after": { payload: { turn_id: string; outcome: TurnOutcome }; patch: {} };
