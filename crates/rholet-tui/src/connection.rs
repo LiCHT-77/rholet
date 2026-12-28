@@ -24,6 +24,7 @@ pub enum Message {
     Shutdown,
     Sessions(Vec<SessionSummary>),
     Created(SessionId),
+    CreateFailed(String),
     Commands(Vec<CommandInfo>),
     Models(Vec<String>),
     Output(String),
@@ -156,7 +157,7 @@ impl Connection {
             messages.send(
                 created
                     .await
-                    .map_or_else(|e| Message::Error(format!("{e:#}")), Message::Created),
+                    .map_or_else(|e| Message::CreateFailed(format!("{e:#}")), Message::Created),
             )
         });
     }
