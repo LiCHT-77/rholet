@@ -11,9 +11,9 @@ const OUTSIDE =
 const STATE = "unattended";
 
 interface State {
-  /** The latest turn, when nothing but data from servers started it. */
+  /** The current turn, when nothing but data from servers started it. */
   turn?: string;
-  /** Tools the user allowed for good in such turns. */
+  /** Tools the user allowed for good in turns started by server data. */
   allowed: string[];
 }
 
@@ -36,33 +36,56 @@ export const report = (rholet: Rholet, text: string, images?: Picture[]) => tell
  */
 export class Guard {
   constructor(readonly rholet: Rholet) {
+    rholet.hooks.on("turn.before", async ({ turn_id }) => {
+      let unattended = true;
+      try {
+        unattended = await this.#unattended(turn_id);
+      } catch (error) {
+        rholet.log.warn("cannot check who started a turn; treating it as unattended:", error);
+      }
+      const { turn, allowed } = this.#state;
+      if (unattended) rholet.state.set(STATE, { turn: turn_id, allowed });
+      else if (turn) rholet.state.set(STATE, { allowed });
+    });
     rholet.events.on("message.finished", ({ message }) => {
       if (message.role !== "user" || !message.turn_id) return;
       const isOutside = message.blocks.some((block: any) => block.type === "text" && block.text.startsWith(OUTSIDE));
       const { turn, allowed } = this.#state;
-      if (isOutside && message.turn_id !== this.#attended) rholet.state.set(STATE, { turn: message.turn_id, allowed });
-      if (isOutside) return;
-      this.#attended = message.turn_id;
-      if (turn) rholet.state.set(STATE, { allowed });
+      if (!isOutside && turn === message.turn_id) rholet.state.set(STATE, { allowed });
     });
-    rholet.hooks.on("turn.after", () => {
+    rholet.hooks.on("turn.after", ({ turn_id }) => {
       const { turn, allowed } = this.#state;
-      if (turn) rholet.state.set(STATE, { allowed });
+      if (turn === turn_id) rholet.state.set(STATE, { allowed });
     });
   }
-
-  /** The latest turn with a prompt of the user. */
-  #attended?: string;
 
   get #state(): State {
     return this.rholet.state.get(STATE) ?? { allowed: [] };
   }
 
+  /** Whether the turn has server input and no prompt of the user, read from the journal rather than events. */
+  async #unattended(turnId: string) {
+    const session = await this.rholet.sessions.connect(this.rholet.session.id);
+    try {
+      const { state } = await session.call("session.get");
+      let outside = false;
+      for (const message of state.messages) {
+        if (message.role !== "user" || message.turn_id !== turnId) continue;
+        const isOutside = message.blocks.some((block: any) => block.type === "text" && block.text.startsWith(OUTSIDE));
+        if (!isOutside) return false;
+        outside = true;
+      }
+      return outside;
+    } finally {
+      session.close();
+    }
+  }
+
   /** The reason to refuse a call. */
   async refuse(tool: string, access: Access, signal: AbortSignal): Promise<string | undefined> {
+    if (["none", "read"].includes(access.kind) && !runsCommands(tool, access)) return undefined;
     const { turn, allowed } = this.#state;
     if (!turn || allowed.includes(tool)) return undefined;
-    if (["none", "read"].includes(access.kind) && !runsCommands(tool, access)) return undefined;
     const decision = await this.rholet.approvals.request(
       {
         title: `Let ${tool} run in a turn that MCP servers started?`,
