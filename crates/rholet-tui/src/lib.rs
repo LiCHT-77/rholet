@@ -2,6 +2,7 @@ mod app;
 mod connection;
 mod editor;
 mod form;
+mod hyperlink;
 mod markdown;
 pub mod resume;
 mod status;
@@ -17,20 +18,32 @@ use crossterm::{
         KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
+    terminal::{EnterAlternateScreen, enable_raw_mode},
 };
 use futures_util::StreamExt;
 use rholet_client::Endpoint;
 use rholet_protocol::SessionId;
-use std::{io::stdout, time::Duration};
+use std::{io::stdout, panic, time::Duration};
 use tokio::{sync::mpsc, time::sleep};
 
 const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
 
+type TuiBackend = hyperlink::HyperlinkBackend<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
+type TuiTerminal = ratatui::Terminal<TuiBackend>;
+
 struct Screen;
 
 impl Screen {
-    fn enter() -> Result<(Self, ratatui::DefaultTerminal)> {
-        let terminal = ratatui::try_init()?;
+    fn enter() -> Result<(Self, TuiTerminal)> {
+        let hook = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            ratatui::restore();
+            hook(info);
+        }));
+        enable_raw_mode()?;
+        execute!(stdout(), EnterAlternateScreen)?;
+        let backend = ratatui::backend::CrosstermBackend::new(stdout());
+        let terminal = ratatui::Terminal::new(hyperlink::HyperlinkBackend::new(backend))?;
         let screen = Self;
         execute!(
             stdout(),

@@ -1,4 +1,6 @@
 use ratatui::text::{Line, Span};
+use regex::Regex;
+use std::sync::{Arc, OnceLock};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -12,9 +14,8 @@ pub fn plain_with_tab_stops(text: &str) -> String {
 }
 
 fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut plain = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    let mut column = 0;
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
@@ -31,35 +32,108 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
             '\r' if chars.peek() == Some(&'\n') => {}
             // What follows overwrites the line, as progress bars do.
             '\r' => {
-                out.truncate(out.rfind('\n').map_or(0, |i| i + 1));
-                column = 0;
+                plain.truncate(plain.rfind('\n').map_or(0, |i| i + 1));
             }
+            '\t' => plain.push('\t'),
+            '\n' => plain.push('\n'),
+            c if c.is_control() => {}
+            c => plain.push(c),
+        }
+    }
+
+    if !plain.contains('\t') {
+        return crate::hyperlink::strip_internal_markers(plain);
+    }
+
+    let mut out = String::with_capacity(plain.len());
+    let mut segment_start = 0;
+    let mut column = 0;
+    for (index, c) in plain.char_indices() {
+        match c {
             '\t' => {
+                let segment = &plain[segment_start..index];
+                column += segment.width();
+                out.push_str(segment);
                 let width = tab_width(column);
                 out.extend(std::iter::repeat_n(' ', width));
                 column += width;
+                segment_start = index + 1;
             }
             '\n' => {
-                out.push('\n');
+                out.push_str(&plain[segment_start..=index]);
                 column = 0;
+                segment_start = index + 1;
             }
-            c if c.is_control() => {}
-            c => {
-                out.push(c);
-                column += 1;
-            }
+            _ => {}
         }
     }
-    out
+    out.push_str(&plain[segment_start..]);
+    crate::hyperlink::strip_internal_markers(out)
+}
+
+pub(crate) fn url_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r#"(?i)(?:(?:https?|ftp)://|mailto:)[^\s<>"']+"#).unwrap())
+}
+
+pub(crate) fn trim_url_end(mut url: &str) -> &str {
+    loop {
+        let trailing = url.ends_with(['.', ',', ';', ':', '!', '?'])
+            || (url.ends_with(')') && url.matches(')').count() > url.matches('(').count())
+            || (url.ends_with(']') && url.matches(']').count() > url.matches('[').count())
+            || (url.ends_with('}') && url.matches('}').count() > url.matches('{').count());
+        if !trailing {
+            return url;
+        }
+        url = &url[..url.len() - 1];
+    }
+}
+
+fn detect_bare_links(spans: &[Span<'static>], supplied: &[TextLink]) -> Vec<TextLink> {
+    let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let mut detected = Vec::new();
+    for found in url_pattern().find_iter(&text) {
+        let raw_start = text[..found.start()].width();
+        let raw_end = raw_start + found.as_str().width();
+        if supplied
+            .iter()
+            .any(|link| link.start < raw_end && raw_start < link.end)
+        {
+            continue;
+        }
+        let url = trim_url_end(found.as_str());
+        if url.is_empty() || !url.is_ascii() {
+            continue;
+        }
+        detected.push(TextLink {
+            start: raw_start,
+            end: raw_start + url.width(),
+            url: url.into(),
+        });
+    }
+    detected
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextLink {
+    /// Start and end are display columns within the accompanying text.
+    pub start: usize,
+    pub end: usize,
+    pub url: Arc<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyText {
     pub prefix_width: usize,
     pub copied_prefix_width: usize,
+    /// Whether this row continues a logical line from the row above.
     pub continuation: bool,
+    /// Whether the logical line continues on the next rendered row.
+    pub continues_below: bool,
     pub leading: String,
     pub text: String,
+    /// Renderer-supplied links, as display columns within `text`.
+    pub links: Vec<TextLink>,
 }
 
 #[derive(Clone)]
@@ -73,6 +147,27 @@ struct CopyState {
     continuation: bool,
     leading: String,
     text: String,
+    input_start: usize,
+}
+
+fn slice_links(
+    links: &[TextLink],
+    input_start: usize,
+    input_end: usize,
+    copied_base: usize,
+) -> Vec<TextLink> {
+    links
+        .iter()
+        .filter_map(|link| {
+            let start = link.start.max(input_start);
+            let end = link.end.min(input_end);
+            (start < end).then(|| TextLink {
+                start: copied_base + start - input_start,
+                end: copied_base + end - input_start,
+                url: link.url.clone(),
+            })
+        })
+        .collect()
 }
 
 fn flush_wrapped(
@@ -81,18 +176,24 @@ fn flush_wrapped(
     rest: &str,
     prefix_width: usize,
     copy: &mut CopyState,
+    links: &[TextLink],
+    input_end: usize,
 ) {
     let rendered = Line::from(std::mem::replace(line, vec![Span::raw(rest.to_owned())]));
+    let row_links = slice_links(links, copy.input_start, input_end, copy.copied_prefix_width);
     lines.push(MappedLine {
         line: rendered,
         copy: CopyText {
             prefix_width,
             copied_prefix_width: copy.copied_prefix_width,
             continuation: copy.continuation,
+            continues_below: true,
             leading: std::mem::take(&mut copy.leading),
             text: std::mem::take(&mut copy.text),
+            links: row_links,
         },
     });
+    copy.input_start = input_end;
 }
 
 pub fn wrap_mapped(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &str) -> Vec<MappedLine> {
@@ -106,8 +207,25 @@ pub fn wrap_mapped_with_copy_prefix(
     rest: &str,
     copy_prefix: &str,
 ) -> Vec<MappedLine> {
+    wrap_mapped_with_copy_prefix_and_links(spans, width, first, rest, copy_prefix, &[])
+}
+
+pub fn wrap_mapped_with_copy_prefix_and_links(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    first: &str,
+    rest: &str,
+    copy_prefix: &str,
+    links: &[TextLink],
+) -> Vec<MappedLine> {
     debug_assert!(first.starts_with(copy_prefix));
     let width = width.max(first.width().max(rest.width()) + 2);
+    // Detect bare URLs before viewport clipping can split the logical line. Every
+    // wrapped fragment then carries the complete target instead of re-guessing it
+    // from the visible slice.
+    let mut all_links = links.to_vec();
+    all_links.extend(detect_bare_links(&spans, links));
+    let links = &all_links;
     let mut lines = Vec::new();
     let mut line = vec![Span::raw(first.to_owned())];
     let mut column = first.width();
@@ -117,19 +235,31 @@ pub fn wrap_mapped_with_copy_prefix(
         continuation: false,
         leading: String::new(),
         text: copy_prefix.to_owned(),
+        input_start: 0,
     };
+    let mut input_column = 0;
     let mut fresh = true;
     for span in spans {
         for word in span.content.split_word_bounds() {
             let wide = word.width();
             if column + wide > width && !fresh {
-                flush_wrapped(&mut lines, &mut line, rest, prefix_width, &mut copy);
+                flush_wrapped(
+                    &mut lines,
+                    &mut line,
+                    rest,
+                    prefix_width,
+                    &mut copy,
+                    links,
+                    input_column,
+                );
                 column = rest.width();
                 prefix_width = rest.width();
                 copy.continuation = true;
                 copy.copied_prefix_width = 0;
                 fresh = true;
                 if word.trim().is_empty() {
+                    input_column += wide;
+                    copy.input_start = input_column;
                     copy.leading = word.to_owned();
                     continue;
                 }
@@ -138,10 +268,20 @@ pub fn wrap_mapped_with_copy_prefix(
                 line.push(Span::styled(word.to_owned(), span.style));
                 copy.text.push_str(word);
                 column += wide;
+                input_column += wide;
             } else {
                 for grapheme in word.graphemes(true) {
-                    if column + grapheme.width() > width {
-                        flush_wrapped(&mut lines, &mut line, rest, prefix_width, &mut copy);
+                    let grapheme_width = grapheme.width();
+                    if column + grapheme_width > width {
+                        flush_wrapped(
+                            &mut lines,
+                            &mut line,
+                            rest,
+                            prefix_width,
+                            &mut copy,
+                            links,
+                            input_column,
+                        );
                         column = rest.width();
                         prefix_width = rest.width();
                         copy.continuation = true;
@@ -149,21 +289,25 @@ pub fn wrap_mapped_with_copy_prefix(
                     }
                     line.push(Span::styled(grapheme.to_owned(), span.style));
                     copy.text.push_str(grapheme);
-                    column += grapheme.width();
+                    column += grapheme_width;
+                    input_column += grapheme_width;
                 }
             }
             fresh = false;
         }
     }
     let rendered = Line::from(line);
+    let row_links = slice_links(links, copy.input_start, input_column, copy.copied_prefix_width);
     lines.push(MappedLine {
         line: rendered,
         copy: CopyText {
             prefix_width,
             copied_prefix_width: copy.copied_prefix_width,
             continuation: copy.continuation,
+            continues_below: false,
             leading: copy.leading,
             text: copy.text,
+            links: row_links,
         },
     });
     lines
@@ -180,6 +324,36 @@ pub fn wrap(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_preserves_regional_tags_in_flags() {
+        let scotland = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        assert_eq!(plain(scotland), scotland);
+    }
+
+    #[test]
+    fn emoji_ligatures_do_not_change_tab_stops() {
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(
+            plain_with_tab_stops(&format!("{family}\tx")),
+            format!("{family}  x")
+        );
+    }
+
+    #[test]
+    fn regional_tags_do_not_change_tab_stops() {
+        let scotland = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        assert_eq!(
+            plain_with_tab_stops(&format!("{scotland}\tx")),
+            format!("{scotland}  x")
+        );
+    }
+
+    #[test]
+    fn plain_removes_internal_hyperlink_marker_sequences() {
+        let marker = crate::hyperlink::hyperlink_marker(3);
+        assert_eq!(plain(&format!("a{marker}b")), "ab");
+    }
 
     fn text(lines: &[Line]) -> Vec<String> {
         lines
@@ -223,6 +397,51 @@ mod tests {
         assert_eq!(lines[0].copy.text, "  nested");
         assert_eq!(lines[0].copy.prefix_width, 4);
         assert_eq!(lines[0].copy.copied_prefix_width, 2);
+    }
+
+    #[test]
+    fn link_ranges_follow_text_across_wrapping() {
+        let url = "https://example.com/a.";
+        let text = format!("see {url} now");
+        let start = text.find(url).unwrap();
+        let lines = wrap_mapped_with_copy_prefix_and_links(
+            vec![Span::raw(text)],
+            12,
+            "  ",
+            "  ",
+            "  ",
+            &[TextLink {
+                start,
+                end: start + url.len(),
+                url: url.into(),
+            }],
+        );
+        let fragments: String = lines
+            .iter()
+            .flat_map(|line| {
+                line.copy
+                    .links
+                    .iter()
+                    .map(|link| line.copy.text[link.start..link.end].to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(fragments, url);
+    }
+
+    #[test]
+    fn wrapped_bare_link_rows_share_one_target_allocation() {
+        let url = "https://example.com/a/rather/long/path";
+        let lines = wrap_mapped(vec![Span::raw(format!("see {url} now"))], 12, "", "");
+        let urls: Vec<_> = lines
+            .iter()
+            .flat_map(|line| line.copy.links.iter().map(|link| &link.url))
+            .collect();
+        assert!(urls.len() > 1);
+        assert!(
+            urls.windows(2)
+                .all(|pair| std::sync::Arc::ptr_eq(pair[0], pair[1]))
+        );
     }
 
     #[test]

@@ -1,11 +1,13 @@
 use crate::{
     app::{APPROVAL_OPTIONS, App, Link, Overlay, filtered_models},
     form::{Control, Form},
+    hyperlink::{begin_hyperlink_frame, hyperlink_marker, register_hyperlink},
     markdown::markdown_mapped,
-    text::{CopyText, MappedLine, plain, wrap_mapped},
+    text::{CopyText, MappedLine, TextLink, plain, trim_url_end, url_pattern, wrap_mapped},
 };
 use ratatui::{
     Frame,
+    buffer::CellWidth,
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span, Text},
@@ -18,6 +20,7 @@ use rholet_protocol::{
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -812,6 +815,196 @@ fn elicitation_lines(
     }
 }
 
+#[derive(Clone)]
+struct LogicalSegment {
+    row: usize,
+    start: usize,
+    end: usize,
+    copy: CopyText,
+}
+
+struct LogicalLine {
+    text: String,
+    segments: Vec<LogicalSegment>,
+    truncated_below: bool,
+    links: Vec<TextLink>,
+}
+
+fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
+    let mut lines: Vec<LogicalLine> = Vec::new();
+    for (row, copy) in rows.iter().enumerate() {
+        let Some(copy) = copy else { continue };
+        let continues = copy.continuation
+            && lines
+                .last()
+                .and_then(|line| line.segments.last())
+                .is_some_and(|segment| segment.row + 1 == row);
+        if !continues {
+            lines.push(LogicalLine {
+                text: String::new(),
+                segments: Vec::new(),
+                truncated_below: false,
+                links: Vec::new(),
+            });
+        }
+        let line = lines.last_mut().expect("a line was just started");
+        if continues {
+            line.text.push_str(&copy.leading);
+        }
+        let start = line.text.width();
+        line.text.push_str(&copy.text);
+        let end = line.text.width();
+        line.truncated_below = copy.continues_below;
+        for link in &copy.links {
+            line.links.push(TextLink {
+                start: start + link.start,
+                end: start + link.end,
+                url: link.url.clone(),
+            });
+        }
+        line.segments.push(LogicalSegment {
+            row,
+            start,
+            end,
+            copy: copy.clone(),
+        });
+    }
+    lines
+}
+
+fn visual_column(copy: &CopyText, logical_column: usize) -> usize {
+    let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
+    if logical_column < copy.copied_prefix_width {
+        logical_column
+    } else {
+        logical_column + generated_width
+    }
+}
+
+struct HyperlinkRange {
+    row: usize,
+    from: usize,
+    to: usize,
+    url: Arc<str>,
+}
+
+fn supported_link_target(url: &str) -> bool {
+    ["http://", "https://", "ftp://", "mailto:"].iter().any(|prefix| {
+        url.len() > prefix.len()
+            && url
+                .get(..prefix.len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(prefix))
+    })
+}
+
+fn append_link_ranges(
+    ranges: &mut Vec<HyperlinkRange>,
+    line: &LogicalLine,
+    start_column: usize,
+    end_column: usize,
+    url: &Arc<str>,
+) {
+    for segment in &line.segments {
+        let start = start_column.max(segment.start);
+        let end = end_column.min(segment.end);
+        if start >= end {
+            continue;
+        }
+        let from = visual_column(&segment.copy, start - segment.start);
+        let to = visual_column(&segment.copy, end - segment.start);
+        if from < to {
+            ranges.push(HyperlinkRange {
+                row: segment.row,
+                from,
+                to,
+                url: Arc::clone(url),
+            });
+        }
+    }
+}
+
+fn links_overlap(a: &TextLink, b: &TextLink) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn renderer_links(line: &LogicalLine) -> Vec<&TextLink> {
+    let mut selected = Vec::new();
+    for link in &line.links {
+        if link.url.is_empty() || !link.url.is_ascii() || !supported_link_target(&link.url) {
+            continue;
+        }
+        // Markdown is nested inside-out: an image inside a link is emitted before the
+        // surrounding link. When ranges overlap, the later outer range therefore wins.
+        selected.retain(|existing: &&TextLink| !links_overlap(existing, link));
+        selected.push(link);
+    }
+    selected
+}
+
+fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
+    let mut ranges = Vec::new();
+    for line in logical_lines(rows) {
+        let renderer_links = renderer_links(&line);
+        for found in url_pattern().find_iter(&line.text) {
+            if line.truncated_below && found.end() == line.text.len() {
+                continue;
+            }
+            let raw_start = line.text[..found.start()].width();
+            let raw_end = raw_start + found.as_str().width();
+            // Renderer metadata marks Markdown link syntax even when its destination is
+            // unsupported. A URL-looking label must not fall back to the bare-URL guess and
+            // open a different target than the Markdown source specifies.
+            let renderer_supplied = line
+                .links
+                .iter()
+                .any(|link| link.start < raw_end && raw_start < link.end);
+            if renderer_supplied {
+                continue;
+            }
+            let url = trim_url_end(found.as_str());
+            if url.is_empty() || !url.is_ascii() {
+                continue;
+            }
+            let url: Arc<str> = url.into();
+            append_link_ranges(&mut ranges, &line, raw_start, raw_start + url.width(), &url);
+        }
+        for link in renderer_links {
+            append_link_ranges(&mut ranges, &line, link.start, link.end, &link.url);
+        }
+    }
+    ranges
+}
+
+fn mark_hyperlinks(frame: &mut Frame, area: Rect, rows: &[Option<CopyText>]) {
+    begin_hyperlink_frame();
+    for range in hyperlink_ranges(rows) {
+        let (row, from, to, url) = (range.row, range.from, range.to, range.url);
+        if row >= area.height as usize {
+            continue;
+        }
+        let marker = hyperlink_marker(register_hyperlink(url));
+        let y = area.y + row as u16;
+        let end = to.min(area.width as usize);
+        if end <= from {
+            continue;
+        }
+        let mut skip_until = from;
+        for column in from..end {
+            if column < skip_until {
+                continue;
+            }
+            let Some(cell) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) else {
+                continue;
+            };
+            let text = cell.symbol().to_owned();
+            skip_until = column + text.cell_width().max(1) as usize;
+            let mut symbol = text;
+            symbol.push_str(&marker);
+            cell.set_symbol(&symbol);
+        }
+    }
+}
+
 fn highlight_row(row: Row, start_column: usize, end_column: usize) -> Line<'static> {
     let Some(copy) = row.copy else { return row.line };
     let mut spans = Vec::new();
@@ -1003,6 +1196,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         })
         .collect();
     frame.render_widget(Paragraph::new(visible_lines), body);
+    mark_hyperlinks(frame, body, &app.copy_rows);
 
     if has_approval && panel_rows > 0 {
         let border = Border::bordered()
@@ -1176,6 +1370,7 @@ fn draw_overlay(overlay: &mut Overlay, current_model: Option<&str>, frame: &mut 
 mod tests {
     use super::*;
     use crate::connection::{Connection, Message};
+    use crate::hyperlink::is_hyperlink_marked;
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
     use rholet_client::{RpcClient, Wire};
@@ -1298,6 +1493,252 @@ mod tests {
     }
 
     #[test]
+    fn hyperlinks_keep_their_target_across_display_wrapping() {
+        let url = "https://example.com/a/rather/long/path";
+        let text = format!("see {url} now");
+        let rows: Vec<_> = wrap_mapped(vec![Span::raw(text)], 24, "", "")
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(ranges.len() > 1);
+        assert!(ranges.iter().all(|range| range.url.as_ref() == url));
+        assert!(ranges.windows(2).all(|pair| pair[0].row + 1 == pair[1].row));
+        assert_eq!(
+            ranges.iter().map(|range| range.to - range.from).sum::<usize>(),
+            url.width()
+        );
+    }
+
+    #[test]
+    fn hyperlinks_start_after_generated_prefixes() {
+        let rows = vec![Some(CopyText {
+            prefix_width: 4,
+            copied_prefix_width: 2,
+            continuation: false,
+            continues_below: false,
+            leading: String::new(),
+            text: "  https://example.com".into(),
+            links: Vec::new(),
+        })];
+        let ranges = hyperlink_ranges(&rows);
+        assert_eq!(ranges[0].from, 4);
+    }
+
+    #[test]
+    fn links_clipped_by_the_window_keep_their_complete_target() {
+        let url = "https://example.com/a/rather/long/path";
+        let wrapped: Vec<_> = wrap_mapped(vec![Span::raw(format!("see {url} now"))], 24, "", "")
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        for rows in [
+            wrapped.iter().take(1).cloned().collect::<Vec<_>>(),
+            wrapped.iter().skip(1).cloned().collect(),
+        ] {
+            let ranges = hyperlink_ranges(&rows);
+            assert!(!ranges.is_empty());
+            assert!(ranges.iter().all(|range| range.url.as_ref() == url));
+        }
+    }
+
+    #[tokio::test]
+    async fn rendered_links_are_osc8_hyperlinks_across_wrapping() {
+        let mut f = Fixture::new(24, 8).await;
+        let url = "https://example.com/a/rather/long/path";
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": format!("see {url} now")}]),
+        ));
+        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let cells = f.terminal.backend().buffer().content();
+        let starts: Vec<_> = cells
+            .iter()
+            .filter(|cell| is_hyperlink_marked(cell.symbol()))
+            .collect();
+        assert!(starts.len() > 1);
+        assert!(cells.iter().all(|cell| !cell.symbol().contains(url)));
+    }
+
+    #[tokio::test]
+    async fn wide_link_characters_do_not_emit_a_linked_trailing_blank() {
+        let mut f = Fixture::new(40, 8).await;
+        let url = "https://example.com";
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": format!("[あ]({url})")}]),
+        ));
+        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let cells = f.terminal.backend().buffer().content();
+        let wide = cells
+            .iter()
+            .position(|cell| is_hyperlink_marked(cell.symbol()) && cell.symbol().contains('あ'))
+            .expect("the wide character is linked");
+        assert_eq!(cells[wide].symbol().width(), 2);
+        assert!(!is_hyperlink_marked(cells[wide + 1].symbol()));
+    }
+
+    #[tokio::test]
+    async fn selected_links_keep_exact_highlighting() {
+        let mut f = Fixture::new(24, 8).await;
+        let url = "https://example.com/a/rather/long/path";
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": format!("see {url} now")}]),
+        ));
+        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let ranges = hyperlink_ranges(&f.app.copy_rows);
+        let (row, from) = (ranges[0].row, ranges[0].from);
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (row, from),
+            head: (row, from + 2),
+        });
+        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let cells = f.terminal.backend().buffer().content();
+        let starts = cells
+            .iter()
+            .filter(|cell| is_hyperlink_marked(cell.symbol()))
+            .count();
+        assert!(starts > ranges.len());
+    }
+
+    #[test]
+    fn markdown_links_keep_punctuation_that_is_part_of_the_destination() {
+        let url = "https://example.com/a.";
+        let rows: Vec<_> = markdown_mapped(&format!("[docs]({url})"), 20, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(!ranges.is_empty());
+        assert!(ranges.iter().all(|range| range.url.as_ref() == url));
+    }
+
+    #[test]
+    fn markdown_link_metadata_does_not_change_bare_urls_on_the_same_line() {
+        let rows: Vec<_> = markdown_mapped(
+            "bare https://example.com/a. [docs](https://example.com/a.)",
+            80,
+            Style::new(),
+        )
+        .into_iter()
+        .map(|mapped| Some(mapped.copy))
+        .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(
+            ranges
+                .iter()
+                .any(|range| range.url.as_ref() == "https://example.com/a")
+        );
+        assert!(
+            ranges
+                .iter()
+                .any(|range| range.url.as_ref() == "https://example.com/a.")
+        );
+    }
+
+    #[test]
+    fn linked_images_open_the_outer_link_destination() {
+        let image = "https://example.com/image.png";
+        let outer = "https://example.com/page";
+        let rows: Vec<_> = markdown_mapped(&format!("[![alt]({image})]({outer})"), 120, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(ranges.iter().any(|range| range.url.as_ref() == outer));
+        assert!(ranges.iter().all(|range| range.url.as_ref() != image));
+    }
+
+    #[test]
+    fn multiline_linked_images_open_the_outer_link_destination() {
+        let image = "https://example.com/image.png";
+        let outer = "https://example.com/page";
+        let rows: Vec<_> = markdown_mapped(&format!("[![alt]({image})\ntext]({outer})"), 120, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(
+            ranges
+                .iter()
+                .any(|range| range.row == 0 && range.url.as_ref() == outer)
+        );
+        assert!(
+            ranges
+                .iter()
+                .any(|range| range.row == 1 && range.url.as_ref() == outer)
+        );
+        assert!(ranges.iter().all(|range| range.url.as_ref() != image));
+    }
+
+    #[test]
+    fn relative_link_labels_do_not_fall_back_to_bare_urls() {
+        let rows: Vec<_> = markdown_mapped("[https://example.com/label](relative/page)", 120, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        assert!(hyperlink_ranges(&rows).is_empty());
+    }
+
+    #[test]
+    fn images_inside_relative_links_keep_their_exact_image_url() {
+        let image = "https://example.com/image.";
+        let rows: Vec<_> = markdown_mapped(&format!("[![alt]({image})](relative/page)"), 120, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(ranges.iter().any(|range| range.url.as_ref() == image));
+    }
+
+    #[test]
+    fn markdown_table_links_keep_their_exact_destination() {
+        let url = "https://example.com/a.";
+        let rows: Vec<_> =
+            markdown_mapped(&format!("| link |\n| --- |\n| [docs]({url}) |"), 80, Style::new())
+                .into_iter()
+                .map(|mapped| Some(mapped.copy))
+                .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(!ranges.is_empty());
+        assert!(ranges.iter().all(|range| range.url.as_ref() == url));
+    }
+
+    #[test]
+    fn hyperlinks_do_not_include_markdown_closing_punctuation() {
+        let rows: Vec<_> = wrap_mapped(
+            vec![Span::raw("docs (https://example.com/a).".to_owned())],
+            80,
+            "",
+            "",
+        )
+        .into_iter()
+        .map(|mapped| Some(mapped.copy))
+        .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].url.as_ref(), "https://example.com/a");
+
+        let rows: Vec<_> = wrap_mapped(
+            vec![Span::raw("https://example.com/a_(b)".to_owned())],
+            80,
+            "",
+            "",
+        )
+        .into_iter()
+        .map(|mapped| Some(mapped.copy))
+        .collect();
+        assert_eq!(
+            hyperlink_ranges(&rows)[0].url.as_ref(),
+            "https://example.com/a_(b)"
+        );
+    }
+
+    #[test]
     fn highlight_marks_only_copyable_cells() {
         let row = Row {
             line: Line::from("    abc"),
@@ -1305,8 +1746,10 @@ mod tests {
                 prefix_width: 4,
                 copied_prefix_width: 0,
                 continuation: false,
+                continues_below: false,
                 leading: String::new(),
                 text: "abc".into(),
+                links: Vec::new(),
             }),
         };
         let line = highlight_row(row, 0, usize::MAX);
