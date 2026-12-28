@@ -2,7 +2,7 @@ use ratatui::text::{Line, Span};
 use regex::Regex;
 use std::sync::{Arc, OnceLock};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 pub fn plain(text: &str) -> String {
     plain_with_tabs(text, |_| 4)
@@ -14,9 +14,8 @@ pub fn plain_with_tab_stops(text: &str) -> String {
 }
 
 fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut plain = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
-    let mut column = 0;
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
@@ -33,30 +32,42 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
             '\r' if chars.peek() == Some(&'\n') => {}
             // What follows overwrites the line, as progress bars do.
             '\r' => {
-                out.truncate(out.rfind('\n').map_or(0, |i| i + 1));
-                column = 0;
+                plain.truncate(plain.rfind('\n').map_or(0, |i| i + 1));
             }
+            '\t' => plain.push('\t'),
+            '\n' => plain.push('\n'),
+            c if c.is_control() => {}
+            c => plain.push(c),
+        }
+    }
+
+    if !plain.contains('\t') {
+        return crate::hyperlink::strip_internal_markers(plain);
+    }
+
+    let mut out = String::with_capacity(plain.len());
+    let mut segment_start = 0;
+    let mut column = 0;
+    for (index, c) in plain.char_indices() {
+        match c {
             '\t' => {
-                // Character widths are contextual for emoji ligatures, so measure a non-ASCII
-                // line as a whole instead of trusting the width accumulated one char at a time.
-                let line_start = out.rfind('\n').map_or(0, |index| index + 1);
-                let line = &out[line_start..];
-                column = if line.is_ascii() { column } else { line.width() };
+                let segment = &plain[segment_start..index];
+                column += segment.width();
+                out.push_str(segment);
                 let width = tab_width(column);
                 out.extend(std::iter::repeat_n(' ', width));
                 column += width;
+                segment_start = index + 1;
             }
             '\n' => {
-                out.push('\n');
+                out.push_str(&plain[segment_start..=index]);
                 column = 0;
+                segment_start = index + 1;
             }
-            c if c.is_control() => {}
-            c => {
-                out.push(c);
-                column += c.width().unwrap_or(0);
-            }
+            _ => {}
         }
     }
+    out.push_str(&plain[segment_start..]);
     crate::hyperlink::strip_internal_markers(out)
 }
 
