@@ -2,7 +2,7 @@ use ratatui::text::{Line, Span};
 use regex::Regex;
 use std::sync::{Arc, OnceLock};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn plain(text: &str) -> String {
     plain_with_tabs(text, |_| 4)
@@ -37,6 +37,11 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
                 column = 0;
             }
             '\t' => {
+                // Character widths are contextual for emoji ligatures, so measure a non-ASCII
+                // line as a whole instead of trusting the width accumulated one char at a time.
+                let line_start = out.rfind('\n').map_or(0, |index| index + 1);
+                let line = &out[line_start..];
+                column = if line.is_ascii() { column } else { line.width() };
                 let width = tab_width(column);
                 out.extend(std::iter::repeat_n(' ', width));
                 column += width;
@@ -48,7 +53,7 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
             c if c.is_control() => {}
             c => {
                 out.push(c);
-                column += 1;
+                column += c.width().unwrap_or(0);
             }
         }
     }
@@ -313,6 +318,24 @@ mod tests {
     fn plain_preserves_regional_tags_in_flags() {
         let scotland = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
         assert_eq!(plain(scotland), scotland);
+    }
+
+    #[test]
+    fn emoji_ligatures_do_not_change_tab_stops() {
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(
+            plain_with_tab_stops(&format!("{family}\tx")),
+            format!("{family}  x")
+        );
+    }
+
+    #[test]
+    fn regional_tags_do_not_change_tab_stops() {
+        let scotland = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        assert_eq!(
+            plain_with_tab_stops(&format!("{scotland}\tx")),
+            format!("{scotland}  x")
+        );
     }
 
     #[test]
