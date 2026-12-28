@@ -21,7 +21,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use url::Url;
+use url::{Host, Url};
 
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 const MAX_INPUT_ROWS: usize = 10;
@@ -670,7 +670,12 @@ fn address_rows(address: &str, width: usize) -> Vec<Row> {
             "",
         ));
     }
-    if url.scheme() == "http" {
+    let local = match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
+    if url.scheme() == "http" && !local {
         rows.extend(styled("This address is not encrypted.", warning, width, "", ""));
     }
     rows
@@ -2197,6 +2202,20 @@ mod tests {
         let mut f = Fixture::new(70, 18).await;
         f.event(url_event("https://xn--pple-43d.com/"));
         assert!(f.screen().contains("can imitate another site"));
+    }
+
+    #[tokio::test]
+    async fn only_a_page_on_another_machine_is_flagged_as_unencrypted() {
+        for (address, flagged) in [
+            ("http://mcp.example.com/", true),
+            ("http://127.0.0.1:4000/", false),
+            ("http://[::1]:4000/", false),
+            ("https://mcp.example.com/", false),
+        ] {
+            let mut f = Fixture::new(70, 18).await;
+            f.event(url_event(address));
+            assert_eq!(f.screen().contains("not encrypted"), flagged, "{address}");
+        }
     }
 
     #[tokio::test]
