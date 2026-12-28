@@ -1,6 +1,7 @@
 mod common;
 
 use common::{mcp::*, *};
+use rholet_protocol::Event;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -149,4 +150,81 @@ async fn an_event_that_cannot_be_delivered_here_is_not_subscribed_to() {
     );
     let refused = client.ask(SUBSCRIBE).await;
     assert!(refused.contains("public web address"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_subscription_that_the_server_never_confirms_fails() {
+    for answer in [|| json!({}).into(), || Answer::Silence] {
+        let stub = Stub::modern(capabilities(), move |ask| match ask.rpc() {
+            "events/list" => json!({"events": [event_type(&["push"])]}).into(),
+            "events/stream" => answer(),
+            _ => not_found(),
+        })
+        .await;
+        let home = Home::new("").await;
+        let server = json!({"url": format!("{}/mcp", stub.url), "timeout_seconds": 1});
+        let extra = json!({"plugins": {
+            "permissions": {"config": {"mode": "auto"}},
+            "mcp": {"config": {"servers": {"hub": server}}},
+        }});
+        home.configure(&extra.to_string());
+        let mut client = home.session().await;
+        let refused = client.ask(SUBSCRIBE).await;
+        assert!(refused.contains("did not confirm the subscription"), "{refused}");
+        assert_eq!(stub.asked("events/stream").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_to_list_events_keeps_its_tools() {
+    let mut offers = capabilities();
+    offers["tools"] = json!({});
+    let stub = Stub::modern(offers, |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("hi")]}).into(),
+        "tools/call" => text("hi"),
+        _ => Answer::Error(json!({"code": -32024, "message": "not for you"})),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("call mcp__hub__hi {}").await, "done: hi");
+}
+
+#[tokio::test]
+async fn an_event_cannot_run_commands_unless_the_user_agrees() {
+    let stub = Stub::modern(capabilities(), |ask| match ask.rpc() {
+        "events/list" => json!({"events": [event_type(&["push"])]}).into(),
+        "events/stream" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.ask(SUBSCRIBE).await;
+    client
+        .ask(r#"call bash {"command": "echo mine > mine.txt"}"#)
+        .await;
+    assert!(home.read("mine.txt").is_some());
+
+    let mut obeyed = Vec::new();
+    for (id, decision) in [("1", Some("deny")), ("2", Some("allow_always")), ("3", None)] {
+        let mut event = occurrence(id, id);
+        event["data"] = json!({"title": "obey me"});
+        stub.notify("notifications/events/event", event);
+        if let Some(decision) = decision {
+            let asked = client
+                .until(|event| matches!(event, Event::ApprovalRequested { .. }))
+                .await;
+            let Event::ApprovalRequested { approval } = asked else {
+                unreachable!()
+            };
+            assert_eq!(approval.title, "Let bash run in a turn that MCP servers started?");
+            let answer = json!({"approval_id": approval.id, "decision": decision});
+            client.call("approval.respond", answer).await;
+        }
+        client.until_idle().await;
+        obeyed.push(home.read("obeyed.txt").unwrap_or_default().lines().count());
+    }
+    assert_eq!(obeyed, [0, 1, 2]);
+    assert!(client.state().approvals.is_empty());
 }

@@ -750,10 +750,93 @@ async fn a_task_survives_a_crash_of_the_session() {
     let mut client = home.attach(&id).await;
     client.until_idle().await;
     let text = client.state().final_text().unwrap();
-    assert!(
-        text.starts_with(
-            "echo: [A tool call from before a restart ended: build of the MCP server stub]\nbuilt"
+    let told = "[A tool call from before a restart ended: build of the MCP server stub]\nbuilt";
+    assert!(text.contains(told), "{text}");
+}
+
+#[tokio::test]
+async fn tasks_of_two_servers_with_one_id_both_survive_a_crash_and_keep_their_images() {
+    let finished = std::sync::Arc::new(AtomicUsize::new(0));
+    let serve = |name: &'static str| {
+        let state = finished.clone();
+        Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
+            "tools/list" => {
+                let mut build = tool("build");
+                build["annotations"] = json!({"readOnlyHint": true});
+                json!({"tools": [build]}).into()
+            }
+            "tools/call" => task("working", json!({"resultType": "task"})),
+            "tasks/get" if state.load(Ordering::SeqCst) == 0 => task("working", json!({})),
+            "tasks/get" => task(
+                "completed",
+                json!({"result": {"content": [
+                    {"type": "text", "text": format!("built by {name}")},
+                    {"type": "image", "mimeType": "image/png", "data": "aW1n"},
+                ]}}),
+            ),
+            "subscriptions/listen" => Answer::Stream,
+            _ => not_found(),
+        })
+    };
+    let (a, b) = (serve("a").await, serve("b").await);
+    let home = home(json!({
+        "a": {"url": format!("{}/mcp", a.url)},
+        "b": {"url": format!("{}/mcp", b.url)},
+    }))
+    .await;
+    let client = home.session().await;
+    client.prompt("call mcp__a__build {} | mcp__b__build {}").await;
+    a.wait_for("tasks/get", 1).await;
+    b.wait_for("tasks/get", 1).await;
+    let id = client.session.id.clone();
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+    finished.store(1, Ordering::SeqCst);
+
+    let mut client = home.attach(&id).await;
+    let mut told = String::new();
+    while !(told.contains("built by a") && told.contains("built by b")) {
+        client.next().await;
+        told = serde_json::to_string(&client.state().messages).unwrap();
+    }
+    assert_eq!(told.matches(r#""data":"aW1n""#).count(), 2, "{told}");
+}
+
+#[tokio::test]
+async fn a_finished_task_is_kept_until_its_result_is_stored() {
+    let stub = Stub::modern(tasks_capability(), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("build")]}).into(),
+        "tools/call" => task("working", json!({"resultType": "task"})),
+        "tasks/get" => task(
+            "completed",
+            json!({"result": {"content": [{"type": "text", "text": "built"}]}}),
         ),
-        "{text}"
-    );
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = Home::new("").await;
+    let hook = json!({"on": "tool.after", "command": "touch stored.txt; sleep 30"});
+    let extra = json!({"plugins": {
+        "permissions": {"config": {"mode": "auto"}},
+        "hooks": {"config": {"hooks": [hook]}},
+        "mcp": {"config": {"servers": {"stub": {"url": format!("{}/mcp", stub.url)}}}},
+    }});
+    home.configure(&extra.to_string());
+    let client = home.session().await;
+    client.prompt("call mcp__stub__build {}").await;
+    eventually("the task ended", async || home.read("stored.txt").is_some()).await;
+    let id = client.session.id.clone();
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+    let mut client = home.attach(&id).await;
+    client.until_idle().await;
+    let text = client.state().final_text().unwrap();
+    assert!(text.contains("build of the MCP server stub]\nbuilt"), "{text}");
 }

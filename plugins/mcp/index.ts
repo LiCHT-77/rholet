@@ -1,5 +1,6 @@
 import { type McpServer, type Rholet, definePlugin } from "@rholet/sdk";
 import { EVENTS, Events, registerEventTools } from "./events";
+import { Guard } from "./inbox";
 import { Prompts } from "./prompts";
 import { Watch, registerResourceTools } from "./resources";
 import { Server, SignInRequired } from "./server";
@@ -47,6 +48,7 @@ export default definePlugin((rholet) => {
   const changed = new Set<string>();
   const tasks = new Tasks(rholet);
   const skills = new Skills(rholet);
+  const guard = new Guard(rholet);
 
   const find = (name: string) => {
     const server = servers.get(name);
@@ -183,7 +185,7 @@ export default definePlugin((rholet) => {
   });
 
   rholet.hooks.on("tool.access", async ({ name, access }, { signal }) => {
-    const deny = await skills.refuseExecution(name, access, signal);
+    const deny = (await skills.refuseExecution(name, access, signal)) ?? (await guard.refuse(name, access, signal));
     if (deny) return { deny };
   });
 

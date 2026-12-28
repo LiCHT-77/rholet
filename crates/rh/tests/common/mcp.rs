@@ -49,6 +49,8 @@ pub enum Answer {
     },
     /// Sends what [`Stub::notify`] gets until the client hangs up.
     Stream,
+    /// Leaves the client waiting.
+    Silence,
 }
 
 impl From<Value> for Answer {
@@ -182,6 +184,10 @@ impl Stub {
                     let reply = match answer(&ask) {
                         Answer::Stream => {
                             return stream_events(stream, &ask, events).await;
+                        }
+                        Answer::Silence => {
+                            let _ = stream.read(&mut [0]).await;
+                            return;
                         }
                         Answer::Http {
                             status,
