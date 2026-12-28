@@ -14,6 +14,7 @@ const HOOKS: (keyof Hooks)[] = [
   "prompt.submit",
   "turn.before",
   "turn.after",
+  "model.prepare",
   "model.before",
   "tool.before",
   "tool.access",

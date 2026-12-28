@@ -200,6 +200,25 @@ async fn codemode_serializes_tools_that_do_not_allow_parallel_calls() {
 }
 
 #[tokio::test]
+async fn codemode_only_mode_is_not_charged_for_hidden_tools_in_the_context_budget() {
+    let home = Home::new(
+        r#"{"plugins":{"codemode":{"config":{"mode":"only"}},"context":{"config":{"system_prompt":"","context_tokens":{"*":1000},"output_reserve_tokens":0}}}}"#,
+    )
+    .await;
+    let mut client = home.session().await;
+
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    let tools: Vec<_> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["codemode"]);
+}
+
+#[tokio::test]
 async fn codemode_nested_tools_keep_session_permissions() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"readonly"}}}}"#).await;
     let mut client = home.session().await;

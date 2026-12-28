@@ -164,7 +164,7 @@ impl Session {
         cancel: &CancellationToken,
         turn_id: Option<&TurnId>,
     ) -> OpResult {
-        Ok(self.build_context_inner(cancel, turn_id, true).await?.value)
+        Ok(self.build_context_inner(cancel, turn_id, true, None).await?.value)
     }
 
     async fn build_context_inner(
@@ -172,6 +172,7 @@ impl Session {
         cancel: &CancellationToken,
         turn_id: Option<&TurnId>,
         expand_reused_messages: bool,
+        tools: Option<&[Value]>,
     ) -> OpResult<BuiltContext> {
         let name = self.config().slots.context.clone();
         let context = self
@@ -193,6 +194,10 @@ impl Session {
         if let Some(turn_id) = turn_id {
             request.push_str(",\"turn_id\":");
             request.push_str(&serde_json::to_string(turn_id.as_str())?);
+        }
+        if let Some(tools) = tools {
+            request.push_str(",\"tools\":");
+            request.push_str(&serde_json::to_string(tools)?);
         }
         request.push('}');
         let mut built = self.invoke_serialized(&context, "build", request, cancel).await?;
@@ -237,8 +242,23 @@ impl Session {
         }
         let mut reused_messages_json = None;
         if live {
+            let prepared = self
+                .run_hooks_lazy(
+                    "model.prepare",
+                    || json!({"tools": request.tools.clone()}),
+                    cancel,
+                )
+                .await
+                .map_err(PluginError::new)?;
+            if let Some(mut prepared) = prepared {
+                if let Some(tools) = prepared.get_mut("tools").map(Value::take) {
+                    request.tools = serde_json::from_value(tools)?;
+                }
+            }
             if request.messages.is_null() {
-                let context = self.build_context_inner(cancel, turn_id.as_ref(), false).await?;
+                let context = self
+                    .build_context_inner(cancel, turn_id.as_ref(), false, Some(&request.tools))
+                    .await?;
                 reused_messages_json = context.reused_messages_json;
                 if reused_messages_json.is_none() {
                     if !context.value["messages"].is_array() {
