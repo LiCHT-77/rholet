@@ -330,8 +330,12 @@ impl Session {
         self.hub
             .commit_if(|state| {
                 let title = title.filter(|t| state.meta.title.as_ref() != Some(t));
-                let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
-                let effort = effort.filter(|e| state.meta.effort.as_ref() != Some(e));
+                let model = model.filter(|m| {
+                    state.meta.model.as_ref() != Some(m) || state.meta.model_from_config != Some(false)
+                });
+                let effort = effort.filter(|e| {
+                    state.meta.effort.as_ref() != Some(e) || state.meta.effort_from_config != Some(false)
+                });
                 (title.is_some() || model.is_some() || effort.is_some()).then_some(Event::SessionUpdated {
                     model_from_config: model.as_ref().map(|_| false),
                     effort_from_config: effort.as_ref().map(|_| false),

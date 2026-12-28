@@ -769,12 +769,10 @@ async fn config_reload_updates_defaults_without_replacing_session_choices() {
     assert_eq!(meta().await["model"], json!("bench/two"));
     assert_eq!(meta().await["effort"], json!("medium"));
 
-    client
-        .call("session.update", json!({"model": "bench/custom"}))
-        .await;
+    client.call("session.update", json!({"model": "bench/two"})).await;
     home.configure(r#"{"model":"bench/three","effort":"high"}"#);
     client.call("config.reload", json!({})).await;
-    assert_eq!(meta().await["model"], json!("bench/custom"));
+    assert_eq!(meta().await["model"], json!("bench/two"));
     assert_eq!(meta().await["effort"], json!("high"));
 }
 
