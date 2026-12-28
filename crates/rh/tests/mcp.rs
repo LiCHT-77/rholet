@@ -543,6 +543,44 @@ async fn prompts_become_commands_that_ask_for_what_is_missing() {
 }
 
 #[tokio::test]
+async fn a_failed_prompt_list_after_reconnect_removes_the_old_commands() {
+    let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed = failing.clone();
+    let stub = Stub::modern(json!({"prompts": {}}), move |ask| match ask.rpc() {
+        "prompts/list" if failed.load(Ordering::SeqCst) => {
+            Answer::Error(json!({"code": -32000, "message": "not now"}))
+        }
+        "prompts/list" => json!({"prompts": [{"name": "review"}]}).into(),
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    let has_review = async |client: &Client| {
+        client
+            .call("command.list", json!({}))
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "stub:review")
+    };
+    eventually("the prompt is a command", async || has_review(&client).await).await;
+
+    failing.store(true, Ordering::SeqCst);
+    command(&client, "/mcp reconnect stub").await;
+    eventually("the stale command is removed", async || {
+        !has_review(&client).await
+    })
+    .await;
+    client
+        .until(|event| {
+            matches!(event, Event::Notice { notice } if notice.text.contains("does not list its prompts: not now"))
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn resources_are_read_and_a_change_is_reported_before_the_next_step() {
     let stub = Stub::modern(json!({"resources": {"subscribe": true}}), |ask| match ask.rpc() {
         "resources/list" => json!({"resources": [{"uri": "note://a", "name": "a"}]}).into(),
