@@ -104,11 +104,6 @@ fn guarded(ask: &Ask, url: &str, answer: impl Fn(&Ask) -> Answer) -> Answer {
             "code_challenge_methods_supported": ["S256"],
             "authorization_response_iss_parameter_supported": true,
         })),
-        "/register" => {
-            let mut client = ask.body.clone();
-            client["client_id"] = "registered".into();
-            page(client)
-        }
         "/token" => page(json!({"access_token": "secret", "token_type": "Bearer", "expires_in": 3600})),
         "/mcp" if ask.headers.get("authorization").map(String::as_str) == Some("Bearer secret") => {
             answer(ask)
@@ -144,6 +139,46 @@ async fn browse(url: &str, issuer: &str) -> reqwest::Response {
 }
 
 #[tokio::test]
+async fn a_sign_in_without_a_known_client_registers_none() {
+    let metadata_url = "https://rholet.example.com/client.json";
+    for (auth, reads_documents, outcome) in [
+        (json!({}), false, "register one at the authorization server"),
+        (json!({}), true, "auth.client_id or auth.client_metadata_url"),
+        (
+            json!({"client_metadata_url": metadata_url}),
+            false,
+            "does not support auth.client_metadata_url",
+        ),
+    ] {
+        let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let own = base.clone();
+        let stub = Stub::start(move |ask| {
+            let mut answer = guarded(ask, own.get().unwrap(), |_| not_found());
+            if ask.path == "/.well-known/oauth-authorization-server"
+                && let Answer::Http { body, .. } = &mut answer
+            {
+                let mut metadata: Value = serde_json::from_str(body).unwrap();
+                metadata["client_id_metadata_document_supported"] = reads_documents.into();
+                *body = metadata.to_string();
+            }
+            answer
+        })
+        .await;
+        base.set(stub.url.clone()).unwrap();
+        let home = home(json!({"stub": {"url": format!("{}/mcp", stub.url), "auth": auth}})).await;
+        let client = home.session().await;
+        let login = client
+            .session
+            .rpc
+            .call::<Value>("session.prompt", json!({"text": "/mcp login stub"}))
+            .await;
+        let shown = format!("{login:?}");
+        assert!(shown.contains(outcome), "{shown}");
+        assert!(stub.fetched("/register").is_empty());
+    }
+}
+
+#[tokio::test]
 async fn signing_in_opens_a_server_until_the_user_signs_out() {
     let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
     let own = base.clone();
@@ -162,7 +197,8 @@ async fn signing_in_opens_a_server_until_the_user_signs_out() {
     })
     .await;
     base.set(stub.url.clone()).unwrap();
-    let home = home_with(&stub).await;
+    let server = json!({"url": format!("{}/mcp", stub.url), "auth": {"client_id": "rholet"}});
+    let home = home(json!({"stub": server})).await;
     let mut client = home.session().await;
     client.ask("hi").await;
     assert!(has_notice(&client, "run /mcp login stub"));
@@ -185,9 +221,10 @@ async fn signing_in_opens_a_server_until_the_user_signs_out() {
     );
     let grant = &stub.fetched("/token")[0].text;
     assert!(
-        grant.contains("code_verifier=") && grant.contains("resource="),
+        grant.contains("code_verifier=") && grant.contains("resource=") && grant.contains("client_id=rholet"),
         "{grant}"
     );
+    assert!(stub.fetched("/register").is_empty());
     assert_eq!(client.ask("call mcp__stub__open {}").await, "done: opened");
 
     let mut second = home.session().await;
