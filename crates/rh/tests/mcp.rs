@@ -404,3 +404,166 @@ async fn a_server_may_ask_during_a_call_and_is_started_again_when_it_exits() {
         assert_eq!(client.state().final_text().as_deref(), Some("done: thanks"));
     }
 }
+
+fn task(status: &str, more: Value) -> Answer {
+    let mut task = json!({
+        "taskId": "t1",
+        "status": status,
+        "createdAt": "2026-07-28T10:00:00Z",
+        "lastUpdatedAt": "2026-07-28T10:00:00Z",
+        "ttlMs": null,
+        "pollIntervalMs": 100,
+    });
+    merge_json(&mut task, more);
+    task.into()
+}
+
+fn tasks_capability() -> Value {
+    json!({"tools": {}, "extensions": {"io.modelcontextprotocol/tasks": {}}})
+}
+
+#[tokio::test]
+async fn a_task_is_followed_to_its_result_and_asks_once() {
+    let answered = AtomicUsize::new(0);
+    let stub = Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("greet")]}).into(),
+        "tools/call" => task("working", json!({"resultType": "task"})),
+        "tasks/get" if answered.load(Ordering::SeqCst) == 0 => task(
+            "input_required",
+            json!({"inputRequests": {"who": {"method": "elicitation/create", "params": {
+                "message": "Who?",
+                "requestedSchema": serde_json::from_str::<Value>(FORM).unwrap(),
+            }}}}),
+        ),
+        "tasks/get" => task(
+            "completed",
+            json!({"result": {"content": [{"type": "text", "text": "hello"}]}}),
+        ),
+        "tasks/update" => {
+            answered.fetch_add(1, Ordering::SeqCst);
+            json!({}).into()
+        }
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.prompt("call mcp__stub__greet {}").await;
+    let elicitation = asked_user(&mut client).await;
+    let polls = stub.asked("tasks/get").len();
+    stub.wait_for("tasks/get", polls + 3).await;
+    answer_user(
+        &client,
+        &elicitation,
+        json!({"action": "accept", "content": {"name": "Ada"}}),
+    )
+    .await;
+    client.until_idle().await;
+    assert_eq!(client.state().final_text().as_deref(), Some("done: hello"));
+
+    let updates = stub.asked("tasks/update");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].params()["taskId"], "t1");
+    assert_eq!(
+        updates[0].params()["inputResponses"]["who"],
+        json!({"action": "accept", "content": {"name": "Ada"}})
+    );
+    assert_eq!(updates[0].headers["mcp-name"], "t1");
+    let filter = &stub.asked("subscriptions/listen")[0];
+    assert_eq!(filter.params()["notifications"], json!({"taskIds": ["t1"]}));
+    let call = stub.asked("tools/call").remove(0);
+    let declared = &call.params()["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"];
+    assert!(
+        declared["io.modelcontextprotocol/tasks"].is_object(),
+        "{declared}"
+    );
+}
+
+#[tokio::test]
+async fn a_task_ends_as_soon_as_the_server_reports_it() {
+    let stub = Stub::modern(tasks_capability(), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("build")]}).into(),
+        "tools/call" => task(
+            "working",
+            json!({"resultType": "task", "pollIntervalMs": 3_600_000}),
+        ),
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.prompt("call mcp__stub__build {}").await;
+    stub.wait_for("subscriptions/listen", 1).await;
+    let Answer::Result(failed) = task(
+        "failed",
+        json!({"error": {"code": -32603, "message": "out of disk"}}),
+    ) else {
+        unreachable!()
+    };
+    stub.notify("notifications/tasks", failed);
+    client.until_idle().await;
+    let text = client.state().final_text().unwrap();
+    assert!(text.contains("out of disk"), "{text}");
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_cancels_its_task() {
+    let stub = Stub::modern(tasks_capability(), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("build")]}).into(),
+        "tools/call" => task("working", json!({"resultType": "task"})),
+        "tasks/get" => task("working", json!({})),
+        "tasks/cancel" => json!({}).into(),
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.prompt("call mcp__stub__build {}").await;
+    stub.wait_for("tasks/get", 1).await;
+    client.call("session.cancel", json!({})).await;
+    client.until_idle().await;
+    let cancel = stub.wait_for("tasks/cancel", 1).await;
+    assert_eq!(cancel.params()["taskId"], "t1");
+}
+
+#[tokio::test]
+async fn a_task_survives_a_crash_of_the_session() {
+    let finished = std::sync::Arc::new(AtomicUsize::new(0));
+    let state = finished.clone();
+    let stub = Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("build")]}).into(),
+        "tools/call" => task("working", json!({"resultType": "task"})),
+        "tasks/get" if state.load(Ordering::SeqCst) == 0 => task("working", json!({})),
+        "tasks/get" => task(
+            "completed",
+            json!({"result": {"content": [{"type": "text", "text": "built"}]}}),
+        ),
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let client = home.session().await;
+    client.prompt("call mcp__stub__build {}").await;
+    stub.wait_for("tasks/get", 1).await;
+    let id = client.session.id.clone();
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+    finished.store(1, Ordering::SeqCst);
+
+    let mut client = home.attach(&id).await;
+    client.until_idle().await;
+    let text = client.state().final_text().unwrap();
+    assert!(
+        text.starts_with(
+            "echo: [A tool call from before a restart ended: build of the MCP server stub]\nbuilt"
+        ),
+        "{text}"
+    );
+}

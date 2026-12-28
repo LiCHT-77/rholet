@@ -2,6 +2,7 @@ import { type McpServer, type Rholet, definePlugin } from "@rholet/sdk";
 import { Prompts } from "./prompts";
 import { Watch, registerResourceTools } from "./resources";
 import { Server, SignInRequired } from "./server";
+import { TASKS, Tasks } from "./tasks";
 import { Tools } from "./tools";
 
 const MAX_INSTRUCTIONS = 4000;
@@ -31,7 +32,7 @@ const readConfig = (rholet: Rholet, config: any): McpServer => ({
   ...(config.auth && { auth: { type: "oauth", ...withSecrets(rholet, config.auth) } }),
 });
 
-const CAPABILITIES = { elicitation: { form: {}, url: {} } };
+const CAPABILITIES = { elicitation: { form: {}, url: {} }, extensions: { [TASKS]: {} } };
 
 export default definePlugin((rholet) => {
   const servers = new Map<string, Server>();
@@ -39,6 +40,7 @@ export default definePlugin((rholet) => {
   const prompts = new Map<string, Prompts>();
   const watches = new Map<string, Watch>();
   const changed = new Set<string>();
+  const tasks = new Tasks(rholet);
 
   const find = (name: string) => {
     const server = servers.get(name);
@@ -54,12 +56,14 @@ export default definePlugin((rholet) => {
 
   const add = (name: string, config: McpServer) => {
     const server = new Server(rholet, name, config, CAPABILITIES);
+    const watch = new Watch(server);
     const own = {
-      tools: new Tools(server, (server, tool, input, options) =>
-        server.request("tools/call", { name: tool.name, arguments: input }, options),
-      ),
+      tools: new Tools(server, async (server, tool, input, options) => {
+        const result = await server.request("tools/call", { name: tool.name, arguments: input }, options);
+        return result.resultType === "task" ? tasks.follow(server, watch, tool, result, options) : result;
+      }),
       prompts: new Prompts(server),
-      watch: new Watch(server),
+      watch,
     };
     servers.set(name, server);
     tools.set(name, own.tools);
@@ -72,6 +76,7 @@ export default definePlugin((rholet) => {
       offerResources();
       if (server.modern) own.watch.restart();
       else for (const uri of own.watch.resources) await server.request("resources/subscribe", { uri });
+      tasks.resume(server, own.watch);
     };
     const refresh = (part: { refresh(): Promise<void> }) =>
       part.refresh().catch((error) => rholet.ui.notify(`MCP server ${name}: ${error.message}`, "warning"));

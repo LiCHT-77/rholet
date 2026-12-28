@@ -5,8 +5,7 @@ import type { Server } from "./server";
 /** What a server is asked to report on its own, across the core protocol and its extensions. */
 export class Watch {
   readonly resources = new Set<string>();
-  /** Filters that extensions add. */
-  readonly extra: Record<string, unknown> = {};
+  readonly #tasks = new Set<string>();
   #current?: AbortController;
 
   constructor(readonly server: Server) {}
@@ -18,7 +17,7 @@ export class Watch {
       ...(offers.prompts?.listChanged && { promptsListChanged: true }),
       ...(offers.resources?.listChanged && { resourcesListChanged: true }),
       ...(this.resources.size > 0 && { resourceSubscriptions: [...this.resources] }),
-      ...this.extra,
+      ...(this.#tasks.size > 0 && { taskIds: [...this.#tasks] }),
     };
   }
 
@@ -58,6 +57,13 @@ export class Watch {
       await server.onConnect();
       return;
     }
+  }
+
+  /** Asks for status notifications, which only shorten the wait for the next poll. */
+  setTask(id: string, watch: boolean) {
+    if (watch) this.#tasks.add(id);
+    else this.#tasks.delete(id);
+    this.restart();
   }
 
   async set(uri: string, watch: boolean) {
