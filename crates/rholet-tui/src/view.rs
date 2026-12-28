@@ -1696,6 +1696,20 @@ mod tests {
     }
 
     #[test]
+    fn multiline_linked_images_open_the_outer_link_destination() {
+        let image = "https://example.com/image.png";
+        let outer = "https://example.com/page";
+        let rows: Vec<_> = markdown_mapped(&format!("[![alt]({image})\ntext]({outer})"), 120, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(ranges.iter().any(|range| range.row == 0 && range.url == outer));
+        assert!(ranges.iter().any(|range| range.row == 1 && range.url == outer));
+        assert!(ranges.iter().all(|range| range.url != image));
+    }
+
+    #[test]
     fn relative_link_labels_do_not_fall_back_to_bare_urls() {
         let rows: Vec<_> = markdown_mapped("[https://example.com/label](relative/page)", 120, Style::new())
             .into_iter()

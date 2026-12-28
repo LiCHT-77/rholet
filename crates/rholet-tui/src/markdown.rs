@@ -238,17 +238,20 @@ impl Renderer<'_> {
                 .collect();
             let url = plain(&link.url);
             let line_index = lines.len() - 1;
-            let line = lines.last_mut().expect("there is always a line");
-            if !url.is_empty() && first_line == line_index {
-                let end = spans_width(&line.spans);
-                if first_width < end {
-                    line.links.push(TextLink {
-                        start: first_width,
-                        end,
-                        url: url.clone(),
-                    });
+            if !url.is_empty() {
+                for (index, line) in lines.iter_mut().enumerate().take(line_index + 1).skip(first_line) {
+                    let start = if index == first_line { first_width } else { 0 };
+                    let end = spans_width(&line.spans);
+                    if start < end {
+                        line.links.push(TextLink {
+                            start,
+                            end,
+                            url: url.clone(),
+                        });
+                    }
                 }
             }
+            let line = lines.last_mut().expect("there is always a line");
             if label.is_empty() {
                 let start = spans_width(&line.spans);
                 line.spans.push(Span::styled(url.clone(), style));
