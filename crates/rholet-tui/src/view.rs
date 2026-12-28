@@ -649,6 +649,7 @@ struct FullFormRows {
     focus_end: usize,
     tail_start: usize,
     action_start: usize,
+    address: Option<(usize, usize)>,
 }
 
 fn form_action_rows(form: &Form, width: usize) -> Vec<Row> {
@@ -815,11 +816,11 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
     }
     let action_start = rows.len();
-    if action_focused {
+    if action_focused && address.is_none() {
         focus_start = action_start;
     }
     rows.extend(form_action_rows(form, width));
-    if action_focused {
+    if action_focused && address.is_none() {
         focus_end = rows.len();
     }
     FullFormRows {
@@ -828,6 +829,7 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         focus_end,
         tail_start,
         action_start,
+        address,
     }
 }
 
@@ -890,7 +892,9 @@ fn elicitation_lines(
     let mut rows: Vec<Row> = full.rows[start..shown_end].to_vec();
     rows.push(Line::styled("  …", DIM).into());
     rows.extend(full.rows[full.tail_start..].iter().cloned());
-    let address_cut = matches!(elicitation.mode, ElicitationMode::Url { .. }) && focus_len > body_capacity;
+    let address_cut = full
+        .address
+        .is_some_and(|(address_start, address_end)| address_start < start || address_end > shown_end);
     ElicitationLines {
         rows,
         actions_visible: true,
@@ -2266,6 +2270,16 @@ mod tests {
         let request = f.request().await;
         assert_eq!(request["method"], "elicitation.respond");
         assert_eq!(request["params"]["action"], "decline");
+    }
+
+    #[tokio::test]
+    async fn a_taller_but_still_truncated_page_cannot_be_opened() {
+        let mut f = Fixture::new(30, 16).await;
+        f.app.open_browser = |_| panic!("opened without showing the address");
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
     }
 
     #[tokio::test]
