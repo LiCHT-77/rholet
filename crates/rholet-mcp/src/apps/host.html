@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Rholet apps</title>
+<style nonce="{{nonce}}">
+:root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; --line: light-dark(#d4d4d4, #404040); --dim: light-dark(#666, #a3a3a3) }
+body { margin: 0 auto; padding: 16px; max-width: 960px; background: light-dark(#fff, #171717); color: light-dark(#171717, #fafafa) }
+#status { color: var(--dim) }
+.view { margin: 0 0 24px }
+.view header { display: flex; gap: 8px; align-items: baseline; padding: 6px 0 }
+.view h2 { font-size: 14px; margin: 0 }
+.about { flex: 1; color: var(--dim); font-size: 12px; overflow-wrap: anywhere }
+.view iframe { display: block; box-sizing: border-box; width: 100%; height: 240px; border: 0 }
+.view.border iframe { border: 1px solid var(--line); border-radius: 8px }
+.view.fullscreen { position: fixed; inset: 0; margin: 0; padding: 0 12px; display: flex; flex-direction: column; background: Canvas; z-index: 1 }
+.view.fullscreen iframe { flex: 1 }
+dialog { max-width: 640px; border: 1px solid var(--line); border-radius: 8px }
+dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto }
+dialog form { display: flex; gap: 8px; justify-content: flex-end }
+</style>
+<p id="status">Connecting to the session.</p>
+<main></main>
+<template id="view">
+  <section class="view">
+    <header><h2></h2><span class="about"></span><button class="mode">Full screen</button><button class="close">Close</button></header>
+  </section>
+</template>
+<dialog>
+  <h3></h3>
+  <pre></pre>
+  <form method="dialog">
+    <button value="deny" autofocus>Deny</button>
+    <button value="allow_always">Always allow in this session</button>
+    <button value="allow">Allow</button>
+  </form>
+</dialog>
+<script nonce="{{nonce}}">
+const SANDBOX = "{{sandbox}}";
+const VERSION = "2026-01-26";
+const MODES = ["inline", "fullscreen"];
+const FEATURES = { camera: "camera", microphone: "microphone", geolocation: "geolocation", clipboardWrite: "clipboard-write" };
+const TEARDOWN = "rholet-teardown";
+const TEARDOWN_MS = 3000;
+/** Keeps a click that was meant for an app from landing on a question that just appeared. */
+const SETTLE_MS = 600;
+
+const views = new Map();
+const dark = matchMedia("(prefers-color-scheme: dark)");
+const status = document.querySelector("#status");
+
+let sending = Promise.resolve();
+const send = (body) => {
+  const post = () => fetch("messages", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  sending = sending.then(post).catch(() => {});
+};
+
+const dialog = document.querySelector("dialog");
+const questions = [];
+const nextQuestion = () => {
+  const question = questions[0];
+  if (!question || dialog.open) return;
+  dialog.querySelector("h3").textContent = question.title;
+  dialog.querySelector("pre").textContent = question.detail;
+  const [, always, allow] = dialog.querySelectorAll("button");
+  always.hidden = !question.always;
+  always.disabled = allow.disabled = true;
+  setTimeout(() => (always.disabled = allow.disabled = false), SETTLE_MS);
+  dialog.returnValue = "deny";
+  dialog.showModal();
+};
+dialog.addEventListener("close", () => {
+  questions.shift()?.answer(dialog.returnValue || "deny");
+  nextQuestion();
+});
+const ask = (question) =>
+  new Promise((answer) => {
+    questions.push({ ...question, answer });
+    nextQuestion();
+  });
+
+const decode = (base64) => new TextDecoder().decode(Uint8Array.from(atob(base64), (char) => char.charCodeAt(0)));
+
+class View {
+  mode = "inline";
+  /** The app asked to initialize and gets everything that follows. */
+  started = false;
+  /** The app confirmed the initialization; nothing may be sent earlier. */
+  ready = false;
+  waiting = [];
+
+  constructor(spec) {
+    this.spec = spec;
+    this.section = document.querySelector("#view").content.firstElementChild.cloneNode(true);
+    this.section.classList.toggle("border", spec.border);
+    this.section.querySelector("h2").textContent = spec.title;
+    const reach = spec.external.length > 0 ? `; it can reach ${spec.external.join(", ")}` : "";
+    this.section.querySelector(".about").textContent = `made by the MCP server ${spec.server}${reach}`;
+    this.section.querySelector(".mode").onclick = () => this.show(this.mode === "inline" ? "fullscreen" : "inline");
+    this.section.querySelector(".close").onclick = () => this.remove("the user closed it");
+    this.frame = document.createElement("iframe");
+    this.frame.title = spec.title;
+    this.frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms");
+    this.frame.allow = Object.keys(FEATURES)
+      .filter((name) => spec.permissions?.[name])
+      .map((name) => `${FEATURES[name]} *`)
+      .join("; ");
+    this.frame.src = spec.url;
+    this.section.append(this.frame);
+    document.querySelector("main").prepend(this.section);
+  }
+
+  post(message) {
+    this.frame.contentWindow?.postMessage({ jsonrpc: "2.0", ...message }, SANDBOX);
+  }
+
+  notify(method, params) {
+    if (this.ready) this.post({ method, params });
+    else if (method !== "ui/notifications/host-context-changed") this.waiting.push({ method, params });
+  }
+
+  get context() {
+    const { clientWidth: width, clientHeight: height } = this.frame;
+    return {
+      theme: dark.matches ? "dark" : "light",
+      displayMode: this.mode,
+      containerDimensions: this.mode === "inline" ? { width, maxHeight: this.maxHeight } : { width, height },
+    };
+  }
+
+  get maxHeight() {
+    return Math.max(400, innerHeight - 120);
+  }
+
+  contextChanged() {
+    this.notify("ui/notifications/host-context-changed", this.context);
+  }
+
+  show(mode) {
+    const possible = MODES.includes(mode) && (this.modes?.includes(mode) ?? true);
+    if (!possible || mode === this.mode) return;
+    this.mode = mode;
+    this.section.classList.toggle("fullscreen", mode === "fullscreen");
+    this.section.querySelector(".mode").textContent = mode === "inline" ? "Full screen" : "Leave full screen";
+    this.contextChanged();
+  }
+
+  finish(outcome) {
+    if (outcome.result) this.notify("ui/notifications/tool-result", outcome.result);
+    else this.notify("ui/notifications/tool-cancelled", { reason: outcome.cancelled });
+  }
+
+  initialize(params) {
+    this.started = true;
+    this.ready = false;
+    this.modes = params?.appCapabilities?.availableDisplayModes;
+    this.section.querySelector(".mode").hidden = !(this.modes?.includes("fullscreen") ?? true);
+    this.waiting = [];
+    this.notify("ui/notifications/tool-input", { arguments: this.spec.input });
+    if (this.spec.outcome) this.finish(this.spec.outcome);
+    const { hostInfo, hostCapabilities, toolInfo } = this.spec;
+    const { timeZone } = Intl.DateTimeFormat().resolvedOptions();
+    const about = {
+      toolInfo,
+      availableDisplayModes: MODES,
+      locale: navigator.language,
+      timeZone,
+      userAgent: `${hostInfo.name}/${hostInfo.version}`,
+      platform: "web",
+      deviceCapabilities: { touch: matchMedia("(any-pointer: coarse)").matches, hover: matchMedia("(any-hover: hover)").matches },
+    };
+    return { protocolVersion: VERSION, hostInfo, hostCapabilities, hostContext: { ...this.context, ...about } };
+  }
+
+  async openLink(address) {
+    const url = URL.canParse(address) ? new URL(address) : undefined;
+    if (!["http:", "https:"].includes(url?.protocol)) return { error: { code: -32000, message: "Invalid URL" } };
+    const question = { title: `The app of ${this.spec.server} wants to open a page`, detail: url.href };
+    if ((await ask(question)) === "deny") return { error: { code: -32000, message: "Link opening denied by user" } };
+    open(url.href, "_blank", "noopener,noreferrer");
+    return { result: {} };
+  }
+
+  async receive(message) {
+    const { id, method, params } = message;
+    if (method === undefined) {
+      if (id === TEARDOWN) this.tornDown?.();
+      return;
+    }
+    if (method === "ui/notifications/sandbox-proxy-ready") {
+      const { html = decode(this.spec.blob ?? ""), csp, permissions } = this.spec;
+      return this.post({ method: "ui/notifications/sandbox-resource-ready", params: { html, csp, permissions } });
+    }
+    if (method === "ui/notifications/initialized") {
+      this.ready = true;
+      for (const waiting of this.waiting.splice(0)) this.post(waiting);
+      return;
+    }
+    if (method === "ui/notifications/size-changed") {
+      if (this.mode === "inline" && params?.height > 0) this.frame.style.height = `${Math.min(params.height, this.maxHeight)}px`;
+      return;
+    }
+    if (method === "ui/initialize") return this.post({ id, result: this.initialize(params) });
+    if (method === "ping") return this.post({ id, result: {} });
+    if (method === "ui/open-link") {
+      send({ type: "log", view: this.spec.id, text: `${method} ${params?.url}` });
+      return this.post({ id, ...(await this.openLink(params?.url)) });
+    }
+    if (method === "ui/request-display-mode") {
+      this.show(params?.mode);
+      return this.post({ id, result: { mode: this.mode } });
+    }
+    send({ type: "rpc", view: this.spec.id, message });
+  }
+
+  async remove(reason) {
+    if (this.leaving) return;
+    this.leaving = true;
+    if (this.ready) {
+      const answered = new Promise((resolve) => (this.tornDown = resolve));
+      this.post({ id: TEARDOWN, method: "ui/resource-teardown", params: { reason } });
+      await Promise.race([answered, new Promise((resolve) => setTimeout(resolve, TEARDOWN_MS))]);
+    }
+    this.section.remove();
+    views.delete(this.spec.id);
+    send({ type: "removed", view: this.spec.id });
+  }
+}
+
+addEventListener("message", ({ source, origin, data }) => {
+  if (origin !== SANDBOX || data?.jsonrpc !== "2.0") return;
+  if (data.method !== undefined && typeof data.method !== "string") return;
+  for (const view of views.values()) if (source === view.frame.contentWindow) view.receive(data);
+});
+addEventListener("pagehide", () => {
+  for (const view of views.values()) {
+    if (view.ready) view.post({ id: TEARDOWN, method: "ui/resource-teardown", params: { reason: "the page was closed" } });
+  }
+});
+const contextChanged = () => views.forEach((view) => view.contextChanged());
+dark.addEventListener("change", contextChanged);
+let resizing;
+addEventListener("resize", () => {
+  clearTimeout(resizing);
+  resizing = setTimeout(contextChanged, 100);
+});
+
+const actions = {
+  show({ view }) {
+    if (!views.has(view.id)) views.set(view.id, new View(view));
+  },
+  outcome({ view, outcome }) {
+    const shown = views.get(view);
+    if (!shown) return;
+    shown.spec.outcome = outcome;
+    if (shown.started) shown.finish(outcome);
+  },
+  reply({ view, message }) {
+    views.get(view)?.post(message);
+  },
+  async ask(question) {
+    send({ type: "answer", id: question.id, decision: await ask(question) });
+  },
+  withdraw({ id }) {
+    const index = questions.findIndex((question) => question.id === id);
+    if (index === 0) dialog.close("deny");
+    if (index > 0) questions.splice(index, 1);
+  },
+  remove({ view, reason }) {
+    views.get(view)?.remove(reason);
+  },
+  replaced() {
+    events.close();
+    document.querySelector("main").replaceChildren();
+    views.clear();
+    status.textContent = "The apps moved to a newer tab.";
+  },
+};
+const events = new EventSource("events");
+let opened = false;
+events.onopen = () => {
+  if (opened) location.reload();
+  opened = true;
+  status.textContent = "Apps of this session. New ones appear at the top.";
+};
+events.onerror = () => (status.textContent = "The session is not reachable.");
+events.onmessage = ({ data }) => {
+  const message = JSON.parse(data);
+  actions[message.type](message);
+};
+</script>
+</html>

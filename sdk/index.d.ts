@@ -186,11 +186,37 @@ export interface Mcp {
   signIn(request: { server: McpServer; challenge?: string }, options?: CallOptions): Promise<McpSignIn>;
   /** Forgets the sign-in. `false` means there was none. */
   signOut(server: McpServer): Promise<boolean>;
+  /** Serves a browser page, on this machine only, that shows the user interfaces of tools (MCP Apps). */
+  openApps(): Promise<McpApps>;
   /**
    * Explains how a file, as `resources/read` returned it, differs from what the entry of its skill says.
    * For SKILL.md that includes the frontmatter.
    */
   verifySkillFile(skill: McpSkill, contents: { uri: string; text?: string; blob?: string }): string | undefined;
+}
+
+/** Origins that an MCP App may use, as its server declares them. */
+export interface McpAppCsp {
+  connectDomains: string[];
+  resourceDomains: string[];
+  frameDomains: string[];
+  baseUriDomains: string[];
+}
+
+export type McpAppEvent =
+  /** A page connected and shows nothing yet. It takes the place of an earlier one. */
+  { type: "opened" } | { type: "closed" } | { type: "message"; message: any };
+
+export interface McpApps {
+  /** The address holds a secret: whoever knows it can act for the user on the page. */
+  readonly url: string;
+  /** Prepares the frame of one app. `csp` is what the frame may reach; `refused` are the entries that name no origin. */
+  sandbox(csp: Partial<McpAppCsp>): Promise<{ url: string; csp: McpAppCsp; refused: string[] }>;
+  closeSandbox(url: string): Promise<void>;
+  /** `false` means that no page is open. */
+  send(message: object): Promise<boolean>;
+  events(options?: CallOptions): AsyncIterable<McpAppEvent>;
+  close(): Promise<void>;
 }
 
 export interface McpSkill {

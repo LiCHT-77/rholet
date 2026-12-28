@@ -41,6 +41,7 @@ export type CallTool = (server: Server, tool: any, input: any, options: RequestO
 /** Keeps the registered tools equal to what the server lists. */
 export class Tools {
   readonly #registered = new Map<string, { spec: string; registration: Disposable }>();
+  #listed: any[] = [];
   constructor(
     readonly server: Server,
     readonly call: CallTool,
@@ -50,7 +51,13 @@ export class Tools {
     return this.#registered.size;
   }
 
+  /** Also finds tools that are hidden from the model. */
+  find(name: string) {
+    return this.#listed.find((tool) => tool.name === name);
+  }
+
   clear() {
+    this.#listed = [];
     for (const { registration } of this.#registered.values()) registration.dispose();
     this.#registered.clear();
   }
@@ -58,6 +65,7 @@ export class Tools {
   async refresh() {
     const { server } = this;
     const listed = server.offers.tools ? await server.list("tools/list", "tools") : [];
+    this.#listed = listed;
     const visible = listed.filter((tool) => tool._meta?.ui?.visibility?.includes("model") ?? true);
     const current = new Map(visible.map((tool) => [toolName(server.name, tool.name), tool]));
     for (const [name, { spec, registration }] of this.#registered) {

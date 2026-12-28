@@ -21,6 +21,7 @@ macro_rules! embedded {
 
 /// Files that built-in plugins import, at the paths their entry modules have.
 const EMBEDDED: &[(&str, &str)] = embedded![
+    "mcp/apps.ts",
     "mcp/content.ts",
     "mcp/elicitation.ts",
     "mcp/events.ts",
