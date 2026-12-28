@@ -144,8 +144,10 @@ export type McpServer = {
 export type McpAuth =
   | {
       type: "oauth";
+      /** A client registered with the authorization server ahead of time. Signing in needs this or `client_metadata_url`. */
       client_id?: string;
       client_secret?: string;
+      /** HTTPS address of a client ID metadata document, for authorization servers that read them. */
       client_metadata_url?: string;
       issuer?: string;
       scopes?: string[];
