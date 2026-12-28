@@ -102,10 +102,19 @@ export interface Rholet {
     request(request: { title: string; detail?: string; reason?: string }, options?: CallOptions): Promise<Decision>;
   };
   readonly elicitations: {
-    /** Shows a structured input form and waits until a client answers. Form mode is never for credentials. */
+    /**
+     * Shows an input form, or a page to open in the browser, and waits until a client answers.
+     * A form is never for credentials. Accepting a page means the user agreed to open it, not that they finished there.
+     */
     request(request: ElicitationRequest, options?: CallOptions): Promise<ElicitationResult>;
   };
   readonly sessions: Sessions;
+  /** Connections to Model Context Protocol servers. */
+  readonly mcp: Mcp;
+  readonly schema: {
+    /** Explains the first mismatch with a JSON Schema (2020-12 by default). `what` names the value in the text. */
+    validate(schema: unknown, value: unknown, what?: string): string | undefined;
+  };
   /** Accounts the user signed in to with `rh login <provider>`. */
   readonly accounts: { get(name: string, options?: CallOptions): Promise<Account> };
   readonly fs: FileSystem;
@@ -120,6 +129,153 @@ export interface Rholet {
   updateSession(patch: { title?: string; model?: string; effort?: string }): void;
   env(name: string): string | undefined;
   sleep(ms: number, options?: CallOptions): Promise<void>;
+}
+
+export type McpServer = {
+  /** How long to wait for an answer that shows no progress. */
+  timeout_seconds?: number;
+  /** Skips the probe for the current protocol and starts with this version. */
+  protocol_version?: string;
+} & (
+  | { command: string; args?: string[]; env?: Record<string, string>; cwd?: string }
+  | { url: string; headers?: Record<string, string>; auth?: McpAuth; allow_private_addresses?: boolean }
+);
+
+export type McpAuth =
+  | {
+      type: "oauth";
+      /** A client registered with the authorization server ahead of time. Signing in needs this or `client_metadata_url`. */
+      client_id?: string;
+      client_secret?: string;
+      /** HTTPS address of a client ID metadata document, for authorization servers that read them. */
+      client_metadata_url?: string;
+      issuer?: string;
+      scopes?: string[];
+      redirect_port?: number;
+    }
+  | {
+      type: "client_credentials";
+      client_id: string;
+      client_secret?: string;
+      private_key_pem?: string;
+      signing_algorithm?: string;
+      issuer?: string;
+      scopes?: string[];
+    }
+  | {
+      type: "enterprise";
+      client_id: string;
+      client_secret?: string;
+      issuer?: string;
+      scopes?: string[];
+      idp: {
+        issuer: string;
+        client_id: string;
+        client_secret?: string;
+        token_endpoint?: string;
+        redirect_port?: number;
+        id_token?: string;
+        refresh_token?: string;
+      };
+    };
+
+export interface Mcp {
+  /** `unauthorized` carries the server's `WWW-Authenticate` header, or nothing when it sent none. */
+  connect(
+    request: { name: string; server: McpServer; client: { name: string; version: string; capabilities: object } },
+    options?: CallOptions,
+  ): Promise<McpConnection | { unauthorized: string }>;
+  signIn(request: { server: McpServer; challenge?: string }, options?: CallOptions): Promise<McpSignIn>;
+  /** Forgets the sign-in. `false` means there was none. */
+  signOut(server: McpServer): Promise<boolean>;
+  /** Serves a browser page, on this machine only, that shows the user interfaces of tools (MCP Apps). */
+  openApps(): Promise<McpApps>;
+  /**
+   * Explains how a file, as `resources/read` returned it, differs from what the entry of its skill says.
+   * For SKILL.md that includes the frontmatter.
+   */
+  verifySkillFile(skill: McpSkill, contents: { uri: string; text?: string; blob?: string }): string | undefined;
+}
+
+/** Origins that an MCP App may use, as its server declares them. */
+export interface McpAppCsp {
+  connectDomains: string[];
+  resourceDomains: string[];
+  frameDomains: string[];
+  baseUriDomains: string[];
+}
+
+export type McpAppEvent =
+  /** A page connected and shows nothing yet. It takes the place of an earlier one. */
+  { type: "opened" } | { type: "closed" } | { type: "message"; message: any };
+
+export interface McpApps {
+  /** The address holds a secret: whoever knows it can act for the user on the page. */
+  readonly url: string;
+  /** Prepares the frame of one app. `csp` is what the frame may reach; `refused` are the entries that name no origin. */
+  sandbox(csp: Partial<McpAppCsp>): Promise<{ url: string; csp: McpAppCsp; refused: string[] }>;
+  closeSandbox(url: string): Promise<void>;
+  /** `false` means that no page is open. */
+  send(message: object): Promise<boolean>;
+  events(options?: CallOptions): AsyncIterable<McpAppEvent>;
+  close(): Promise<void>;
+}
+
+export interface McpSkill {
+  /** Address of its SKILL.md. */
+  uri: string;
+  frontmatter: { name: string; description: string; [key: string]: unknown };
+  resources: { uri: string; digest: string; size: number }[] | "dynamic";
+}
+
+export interface McpError {
+  code: number;
+  message: string;
+  data?: any;
+}
+
+export type McpOutcome = { result: any } | { error: McpError } | { unauthorized: string };
+
+export type McpEvent =
+  /** The server waits for `respond`. Only servers before 2026-07-28 ask this way. */
+  | { type: "elicitation"; id: number; params: any }
+  | { type: "withdrawn"; id: number }
+  | { type: "progress"; key: string; params: any }
+  /** `key` names the request whose stream carried it. */
+  | { type: "notification"; method: string; params: any; key?: string | null }
+  | { type: "closed"; reason: string };
+
+export interface McpConnection {
+  readonly server: {
+    protocolVersion: string;
+    capabilities: Record<string, any>;
+    serverInfo?: { name: string; title?: string; version: string };
+    instructions?: string;
+  };
+  request(method: string, params?: object, options?: McpRequestOptions): Promise<McpOutcome>;
+  events(options?: CallOptions): AsyncIterable<McpEvent>;
+  respond(id: number, result: object): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface McpRequestOptions extends CallOptions {
+  /** Names the request in `progress` and `notification` events. */
+  key?: string;
+  /** Zero waits for as long as the connection lasts. */
+  timeoutMs?: number;
+  /** Asks the server even when an earlier answer is still valid. */
+  fresh?: boolean;
+  /** Headers for the parameters that an extension exposes to HTTP intermediaries. */
+  headers?: Record<string, string>;
+}
+
+export interface McpSignIn {
+  /** The page where the user signs in. */
+  readonly url: string;
+  finished(options?: CallOptions): Promise<void>;
+  /** Takes the address the browser ended up at, for a browser on another machine. */
+  paste(address: string): Promise<void>;
+  close(): Promise<void>;
 }
 
 export interface Account {
@@ -232,13 +388,20 @@ export interface PermissionPolicy {
 export type PermissionDecision = { action: "allow" } | { action: "ask" | "deny"; reason?: string };
 export type Decision = "allow" | "allow_always" | "deny";
 
-export interface ElicitationRequest {
+export type ElicitationRequest = {
   message: string;
-  /** Restricted JSON Schema shared by ACP v1 and v2 form mode. `pattern` is intentionally unsupported. */
-  requested_schema: ElicitationSchema;
-  /** Tool call the form belongs to, when the request is made while one runs. */
+  /** Tool call the request belongs to, when it is made while one runs. */
   call_id?: string;
-}
+} & (
+  | {
+      /** Restricted JSON Schema shared by ACP v1 and v2 form mode. `pattern` is intentionally unsupported. */
+      requested_schema: ElicitationSchema;
+    }
+  | {
+      /** An `http` or `https` address. It is opened only after the user agreed to the full address. */
+      url: string;
+    }
+);
 
 export interface ElicitationSchema {
   type: "object";
@@ -453,6 +616,11 @@ export interface Hooks {
   "tool.before": {
     payload: { call_id: string; name: string; input: any };
     patch: { input?: any; deny?: string };
+  };
+  /** Runs once it is known what a call would touch, before the permission policy decides. */
+  "tool.access": {
+    payload: { call_id: string; name: string; input: any; access: Access };
+    patch: { deny?: string };
   };
   "tool.after": {
     payload: { call_id: string; name: string; input: any; content: Block[]; is_error: boolean };

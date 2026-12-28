@@ -204,6 +204,7 @@ impl Session {
             let _ = self.hub.commit(Event::CommandsChanged);
         }
         self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
+        self.mcp.lock().unwrap().retain(|_, handle| handle.plugin != name);
         let prefix = format!("{name}:");
         let mut lanes = self.event_lanes.lock().unwrap();
         let removed: Vec<_> = lanes
@@ -515,7 +516,7 @@ impl Session {
                     }
                 }
                 Ok(_) => {}
-                Err(e) if matches!(name, "prompt.submit" | "tool.before") => {
+                Err(e) if matches!(name, "prompt.submit" | "tool.before" | "tool.access") => {
                     return Err(format!("a {name} hook of {} failed: {e}", hook.plugin));
                 }
                 Err(e) if e.is_abort() => {}

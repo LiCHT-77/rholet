@@ -1,12 +1,12 @@
-use crate::{exec::ExecProcess, hub::Hub, telemetry::Span};
+use crate::{exec::ExecProcess, hub::Hub, mcp::McpHandle, telemetry::Span};
 use anyhow::Result;
 use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::registry::Registry;
 use rholet_plugin::{PluginHost, PluginSpec};
 use rholet_protocol::{
     Approval, ApprovalId, CallId, ChatMessage, Decision, Elicitation, ElicitationAction, ElicitationId,
-    ErrorObject, Event, EventEnvelope, MessageId, Notice, NoticeId, NoticeLevel, PromptId, QueuedPrompt,
-    RpcResult, TurnId,
+    ElicitationMode, ErrorObject, Event, EventEnvelope, MessageId, Notice, NoticeId, NoticeLevel, PromptId,
+    QueuedPrompt, RpcResult, TurnId,
     method::{ApprovalParams, CommandInfo, ElicitationParams, PromptParams, PromptResult, UpdateParams},
     now_ms,
     state::Block,
@@ -43,6 +43,7 @@ pub struct Session {
     pub outputs: Mutex<HashMap<CallId, String>>,
     pub flushes: mpsc::UnboundedSender<CallId>,
     pub connections: Mutex<HashMap<u32, Connection>>,
+    pub mcp: Mutex<HashMap<u32, McpHandle>>,
     pub execs: Mutex<HashMap<rholet_protocol::ExecId, Arc<ExecProcess>>>,
     pub event_lanes: Mutex<HashMap<String, Arc<EventLane>>>,
     pub context_cover: Mutex<Option<(u32, MessageId)>>,
@@ -497,7 +498,17 @@ impl Session {
         if let ElicitationAction::Accept { content } = &params.action {
             let content =
                 serde_json::to_value(content.clone().unwrap_or_default()).map_err(ErrorObject::internal)?;
-            validate_content(&pending.requested_schema, &content).map_err(ErrorObject::invalid_params)?;
+            match &pending.mode {
+                ElicitationMode::Form { requested_schema } => {
+                    validate_content(requested_schema, &content).map_err(ErrorObject::invalid_params)?
+                }
+                ElicitationMode::Url { .. } if content != json!({}) => {
+                    return Err(ErrorObject::invalid_params(
+                        "content: a page opened in the browser has no form content",
+                    ));
+                }
+                ElicitationMode::Url { .. } => {}
+            }
         }
         let resolved = Event::ElicitationResolved {
             elicitation_id: params.elicitation_id.clone(),

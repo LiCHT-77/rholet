@@ -10,8 +10,10 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
+jsonschema.workspace = true
 rholet-auth.workspace = true
 rholet-client.workspace = true
+rholet-mcp.workspace = true
 rholet-plugin.workspace = true
 rholet-protocol.workspace = true
 rholet-store.workspace = true

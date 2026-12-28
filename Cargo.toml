@@ -12,6 +12,7 @@ repository = "https://github.com/LiCHT-77/rholet"
 [workspace.dependencies]
 rholet-auth = { path = "crates/rholet-auth" }
 rholet-client = { path = "crates/rholet-client" }
+rholet-mcp = { path = "crates/rholet-mcp" }
 rholet-plugin = { path = "crates/rholet-plugin" }
 rholet-protocol = { path = "crates/rholet-protocol" }
 rholet-session = { path = "crates/rholet-session" }
@@ -29,17 +30,33 @@ comrak = { version = "1.1", default-features = false }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 globset = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 ignore = "0.4"
+jsonschema = { version = "0.68", default-features = false }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+oauth2 = { version = "5", default-features = false }
 oxc = { version = "0.164", features = ["codegen", "semantic", "transformer"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "rustls", "system-proxy"] }
+rmcp = { version = "3.17", default-features = false, features = [
+    "auth",
+    "auth-client-credentials-jwt",
+    "auth-enterprise-managed",
+    "client",
+    "elicitation",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
 rquickjs = { version = "0.15", default-features = false, features = ["loader", "std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sse-stream = "0.2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.55", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
@@ -51,6 +68,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "3"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+url = "2.5"
+yaml_serde = "0.10"
 uuid = { version = "1", features = ["v4"] }
 
 [workspace.lints.rust]

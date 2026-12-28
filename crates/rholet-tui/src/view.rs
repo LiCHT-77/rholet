@@ -14,8 +14,8 @@ use ratatui::{
     widgets::{Block as Border, Clear, Paragraph},
 };
 use rholet_protocol::{
-    Approval, Block, CallId, ChatMessage, Elicitation, MessageId, Notice, NoticeLevel, Role, SessionState,
-    SessionStatus, ToolRun, ToolStatus, TurnOutcome,
+    Approval, Block, CallId, ChatMessage, Elicitation, ElicitationMode, MessageId, Notice, NoticeLevel, Role,
+    SessionState, SessionStatus, ToolRun, ToolStatus, TurnOutcome,
 };
 use std::{
     collections::HashMap,
@@ -24,6 +24,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use url::{Host, Url};
 
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 const MAX_INPUT_ROWS: usize = 10;
@@ -423,6 +424,29 @@ fn horizontal_options(options: Vec<Vec<Span<'static>>>) -> Line<'static> {
     Line::from(keys)
 }
 
+fn packed_options(options: Vec<Vec<Span<'static>>>, width: usize) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut current_width = 0;
+    for spans in options {
+        let option_width = spans_width(&spans);
+        if !current.is_empty() && current_width + 3 + option_width > width {
+            rows.push(Line::from(std::mem::take(&mut current)).into());
+            current_width = 0;
+        }
+        if !current.is_empty() {
+            current.push("   ".into());
+            current_width += 3;
+        }
+        current_width += option_width;
+        current.extend(spans);
+    }
+    if !current.is_empty() {
+        rows.push(Line::from(current).into());
+    }
+    rows
+}
+
 fn approval_option_rows(width: usize, selected: usize) -> Vec<Row> {
     let options: Vec<_> = APPROVAL_OPTIONS
         .iter()
@@ -628,15 +652,17 @@ struct FullFormRows {
     focus_start: usize,
     focus_end: usize,
     tail_start: usize,
+    action_start: usize,
+    address: Option<(usize, usize)>,
 }
 
-fn form_action_row(form: &Form, _width: usize) -> Row {
+fn form_action_rows(form: &Form, width: usize) -> Vec<Row> {
     let focused = form.focus == form.fields.len();
-    let actions = ["Submit", "Decline", "Cancel"];
-    let options: Vec<_> = actions
+    let options: Vec<_> = form
+        .actions()
         .iter()
         .enumerate()
-        .map(|(index, label)| {
+        .map(|(index, (label, _))| {
             let chosen = focused && form.action == index;
             let style = if chosen {
                 Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -646,13 +672,57 @@ fn form_action_row(form: &Form, _width: usize) -> Row {
             vec![Span::styled(format!("[ {label} ]"), style)]
         })
         .collect();
-    horizontal_options(options).into()
+    if options_width(&options) <= width {
+        return vec![horizontal_options(options).into()];
+    }
+    packed_options(options, width)
+}
+
+fn address_rows(address: &str, width: usize) -> Vec<Row> {
+    let Ok(url) = Url::parse(address) else {
+        return styled(address, Style::new(), width, "", "");
+    };
+    let host = &url[url::Position::BeforeHost..url::Position::AfterHost];
+    let spans = vec![
+        Span::styled(url[..url::Position::BeforeHost].to_owned(), DIM),
+        Span::styled(host.to_owned(), Style::new().fg(Color::Cyan).bold()),
+        Span::raw(url[url::Position::AfterHost..].to_owned()),
+    ];
+    let mut rows: Vec<Row> = wrap_mapped(spans, width, "", "")
+        .into_iter()
+        .map(Row::from)
+        .collect();
+    let warning = Style::new().fg(Color::Yellow);
+    if host.split('.').any(|label| label.starts_with("xn--")) {
+        rows.extend(styled(
+            "This host name can imitate another site. Check who runs it.",
+            warning,
+            width,
+            "",
+            "",
+        ));
+    }
+    let local = match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
+    if url.scheme() == "http" && !local {
+        rows.extend(styled("This address is not encrypted.", warning, width, "", ""));
+    }
+    rows
 }
 
 fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: usize) -> FullFormRows {
     let mut rows = styled(&elicitation.message, Style::new().bold(), width, "", "  ");
     rows.push(Line::default().into());
     let mut focus_start = rows.len();
+    let mut address = None;
+    if let ElicitationMode::Url { url } = &elicitation.mode {
+        rows.extend(address_rows(url, width));
+        address = Some((focus_start, rows.len()));
+        rows.push(Line::default().into());
+    }
     let mut focus_end = rows.len();
     for (index, field) in form.fields.iter().enumerate() {
         let focused = form.focus == index;
@@ -743,28 +813,38 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
             (focus_start, focus_end) = control_focus.unwrap_or((start, rows.len()));
         }
     }
-    if form.focus == form.fields.len() {
-        focus_start = rows.len();
-        focus_end = rows.len() + 1;
-    }
-    let tail_start = rows.len();
-    rows.push(form_action_row(form, width));
-    if let Some(error) = &form.error {
-        rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
+    let action_focused = form.focus == form.fields.len();
+    if let Some(address) = address {
+        (focus_start, focus_end) = address;
     }
     if more > 0 {
         rows.push(Line::styled(format!("  {more} more waiting"), DIM).into());
+    }
+    let tail_start = rows.len();
+    if let Some(error) = &form.error {
+        rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
+    }
+    let action_start = rows.len();
+    if action_focused && address.is_none() {
+        focus_start = action_start;
+    }
+    rows.extend(form_action_rows(form, width));
+    if action_focused && address.is_none() {
+        focus_end = rows.len();
     }
     FullFormRows {
         rows,
         focus_start,
         focus_end,
         tail_start,
+        action_start,
+        address,
     }
 }
 
 struct ElicitationLines {
     rows: Vec<Row>,
+    actions_visible: bool,
     critical_visible: bool,
 }
 
@@ -783,19 +863,30 @@ fn elicitation_lines(
     if full.rows.len() <= max_rows {
         return ElicitationLines {
             rows: full.rows,
+            actions_visible: max_rows > 0,
             critical_visible: max_rows > 0,
         };
     }
     if max_rows == 0 {
         return ElicitationLines {
             rows: Vec::new(),
+            actions_visible: false,
             critical_visible: false,
         };
     }
     let tail_len = full.rows.len() - full.tail_start;
+    let action_len = full.rows.len() - full.action_start;
     if max_rows <= tail_len + 1 {
+        let rows = if max_rows > tail_len {
+            let mut rows = vec![Line::styled("  …", DIM).into()];
+            rows.extend(full.rows[full.tail_start..].iter().cloned());
+            rows
+        } else {
+            full.rows[full.tail_start + tail_len - max_rows..].to_vec()
+        };
         return ElicitationLines {
-            rows: full.rows.into_iter().take(max_rows).collect(),
+            rows,
+            actions_visible: max_rows >= action_len,
             critical_visible: false,
         };
     }
@@ -806,12 +897,17 @@ fn elicitation_lines(
         .focus_start
         .saturating_sub(body_capacity.saturating_sub(focus_len) / 2);
     start = start.min(body_end.saturating_sub(body_capacity));
-    let mut rows: Vec<Row> = full.rows[start..(start + body_capacity).min(body_end)].to_vec();
+    let shown_end = (start + body_capacity).min(body_end);
+    let mut rows: Vec<Row> = full.rows[start..shown_end].to_vec();
     rows.push(Line::styled("  …", DIM).into());
     rows.extend(full.rows[full.tail_start..].iter().cloned());
+    let address_cut = full
+        .address
+        .is_some_and(|(address_start, address_end)| address_start < start || address_end > shown_end);
     ElicitationLines {
         rows,
-        critical_visible: true,
+        actions_visible: true,
+        critical_visible: !address_cut,
     }
 }
 
@@ -1160,7 +1256,11 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     app.form_interactive = has_form
         && !has_approval
         && panel_rows > 0
-        && form_layout.as_ref().is_some_and(|layout| layout.critical_visible);
+        && form_layout.as_ref().is_some_and(|layout| layout.actions_visible);
+    app.form_incomplete = has_form
+        && form_layout
+            .as_ref()
+            .is_some_and(|layout| !layout.critical_visible);
     let [body, panel_area, input, hints, status] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(panel_rows as u16),
@@ -2568,6 +2668,169 @@ mod tests {
         assert_eq!(request["params"]["action"], "accept");
         assert_eq!(request["params"]["content"]["choice"], "first");
         assert_eq!(request["params"]["content"]["choice_custom"], "custom");
+    }
+
+    fn url_event(url: &str) -> serde_json::Value {
+        json!({
+            "type": "elicitation.requested",
+            "elicitation": {"id": "e", "message": "[files] Enter your API key", "url": url, "created_at": 1}
+        })
+    }
+
+    #[tokio::test]
+    async fn a_page_is_opened_only_when_the_user_chooses_to() {
+        static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut f = Fixture::new(60, 18).await;
+        f.app.open_browser = |url| {
+            OPENED.lock().unwrap().push(url.to_owned());
+            true
+        };
+        f.event(url_event("https://mcp.example.com/set-key?id=1"));
+        let screen = f.screen();
+        assert!(screen.contains("[files] Enter your API key"), "{screen}");
+        assert!(
+            screen.contains("https://mcp.example.com/set-key?id=1"),
+            "{screen}"
+        );
+        assert!(OPENED.lock().unwrap().is_empty());
+
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "accept");
+        assert!(request["params"].get("content").is_none(), "{request}");
+        assert_eq!(*OPENED.lock().unwrap(), ["https://mcp.example.com/set-key?id=1"]);
+    }
+
+    #[tokio::test]
+    async fn a_page_can_be_opened_by_hand_when_no_browser_starts() {
+        let mut f = Fixture::new(70, 18).await;
+        f.app.open_browser = |_| false;
+        f.event(url_event("https://mcp.example.com/"));
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.screen().contains("Open the address yourself"));
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(f.request().await["params"]["action"], "accept");
+    }
+
+    #[tokio::test]
+    async fn a_page_with_a_lookalike_host_is_flagged() {
+        let mut f = Fixture::new(70, 18).await;
+        f.event(url_event("https://xn--pple-43d.com/"));
+        assert!(f.screen().contains("can imitate another site"));
+    }
+
+    #[tokio::test]
+    async fn only_a_page_on_another_machine_is_flagged_as_unencrypted() {
+        for (address, flagged) in [
+            ("http://mcp.example.com/", true),
+            ("http://127.0.0.1:4000/", false),
+            ("http://[::1]:4000/", false),
+            ("https://mcp.example.com/", false),
+        ] {
+            let mut f = Fixture::new(70, 18).await;
+            f.event(url_event(address));
+            assert_eq!(f.screen().contains("not encrypted"), flagged, "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_address_does_not_fit_can_still_be_declined() {
+        let mut f = Fixture::new(30, 10).await;
+        f.app.open_browser = |_| panic!("opened without showing the address");
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
+        let screen = f.screen();
+        assert!(screen.contains("[ Decline ]"), "{screen}");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+        f.screen();
+
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "decline");
+    }
+
+    #[tokio::test]
+    async fn a_taller_but_still_truncated_page_cannot_be_opened() {
+        let mut f = Fixture::new(30, 16).await;
+        f.app.open_browser = |_| panic!("opened without showing the address");
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_page_error_does_not_disable_visible_refusal_actions() {
+        let mut f = Fixture::new(30, 8).await;
+        f.app.open_browser = |_| panic!("opened without showing the address");
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+        let screen = f.screen();
+        assert!(screen.contains("[ Decline ]"), "{screen}");
+
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "decline");
+    }
+
+    #[tokio::test]
+    async fn a_browser_error_can_be_dismissed_to_confirm_a_seen_page_by_hand() {
+        let mut f = Fixture::new(30, 10).await;
+        f.app.open_browser = |_| false;
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(20))));
+        f.screen();
+        assert!(!f.app.form_incomplete);
+
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "accept");
+    }
+
+    fn required_text_event() -> serde_json::Value {
+        json!({
+            "type": "elicitation.requested",
+            "elicitation": {
+                "id": "e",
+                "message": "Need input",
+                "requested_schema": {
+                    "type": "object",
+                    "properties": {
+                        "api_key": {"type": "string", "title": "API key"}
+                    },
+                    "required": ["api_key"]
+                },
+                "created_at": 1
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_short_form_keeps_a_validation_error_visible() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(required_text_event());
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+        let screen = f.screen();
+        assert!(screen.contains("api_key is required"), "{screen}");
+        assert!(screen.contains("[ Decline ]"), "{screen}");
     }
 
     #[test]

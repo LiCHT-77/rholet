@@ -4,8 +4,8 @@ use agent_client_protocol::{Agent, Client, Error as AcpError, ErrorCode, Stdio};
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient};
 use rholet_protocol::{
-    Approval, Block, Decision, DeltaKind, Elicitation, ElicitationAction, ErrorObject, Event, EventEnvelope,
-    NoticeLevel, Role, SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
+    Approval, Block, Decision, DeltaKind, Elicitation, ElicitationAction, ElicitationMode, ErrorObject,
+    Event, EventEnvelope, NoticeLevel, Role, SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
     method::{self, CommandInfo, notification, session},
 };
 use serde::de::DeserializeOwned;
@@ -764,13 +764,32 @@ fn spawn_permission(
     });
 }
 
-fn client_supports_form(client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>) -> bool {
-    client_capabilities
+/// The request in the client's terms, or `None` when the client cannot show this kind.
+fn acp_elicitation_mode(
+    elicitation: &Elicitation,
+    session_id: &str,
+    client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>,
+) -> Option<acp::ElicitationMode> {
+    let supported = client_capabilities
         .lock()
         .expect("client capabilities mutex poisoned")
         .elicitation
-        .as_ref()
-        .is_some_and(|elicitation| elicitation.form.is_some())
+        .clone()?;
+    let mut scope = acp::ElicitationSessionScope::new(session_id.to_owned());
+    if let Some(call_id) = &elicitation.call_id {
+        scope = scope.tool_call_id(acp::ToolCallId::new(call_id.to_string()));
+    }
+    match &elicitation.mode {
+        ElicitationMode::Form { requested_schema } => {
+            supported.form?;
+            let schema: acp::ElicitationSchema = serde_json::from_value(requested_schema.clone()).ok()?;
+            Some(acp::ElicitationFormMode::new(scope, schema).into())
+        }
+        ElicitationMode::Url { url } => {
+            supported.url?;
+            Some(acp::ElicitationUrlMode::new(scope, elicitation.id.to_string(), url).into())
+        }
+    }
 }
 
 fn acp_content_value(value: acp::ElicitationContentValue) -> Value {
@@ -843,18 +862,16 @@ fn spawn_elicitation(
     client_capabilities: Arc<Mutex<acp::ClientCapabilities>>,
 ) {
     tokio::spawn(async move {
-        let supported = client_supports_form(&client_capabilities);
-        let schema = supported
-            .then(|| {
-                serde_json::from_value::<acp::ElicitationSchema>(elicitation.requested_schema.clone()).ok()
-            })
-            .flatten();
-        let Some(mut requested_schema) = schema else {
+        let Some(mut mode) = acp_elicitation_mode(&elicitation, &session_id, &client_capabilities) else {
+            let reason = match &elicitation.mode {
+                ElicitationMode::Form { .. } => "this client cannot display the input form",
+                ElicitationMode::Url { .. } => "this client cannot ask to open a web page",
+            };
             let _ = send_message_chunk(
                 &connection,
                 &session_id,
                 Role::Assistant,
-                "this client cannot display the input form, so the request was cancelled",
+                &format!("{reason}, so the request was cancelled"),
             );
             if let Ok(params) = serde_json::to_value(method::ElicitationParams {
                 elicitation_id: elicitation.id,
@@ -867,12 +884,7 @@ fn spawn_elicitation(
 
         let mut message = elicitation.message.clone();
         for _ in 0..3 {
-            let mut scope = acp::ElicitationSessionScope::new(session_id.clone());
-            if let Some(call_id) = &elicitation.call_id {
-                scope = scope.tool_call_id(acp::ToolCallId::new(call_id.to_string()));
-            }
-            let mode = acp::ElicitationFormMode::new(scope, requested_schema.clone());
-            let request = acp::CreateElicitationRequest::new(mode, message.clone());
+            let request = acp::CreateElicitationRequest::new(mode.clone(), message.clone());
             let action = match connection.send_request(request).block_task().await {
                 Ok(response) => acp_action(response.action),
                 Err(_) => ElicitationAction::Cancel,
@@ -889,11 +901,14 @@ fn spawn_elicitation(
                     if error.code == ErrorObject::INVALID_PARAMS
                         && matches!(action, ElicitationAction::Accept { .. }) =>
                 {
-                    if let ElicitationAction::Accept {
-                        content: Some(content),
-                    } = &action
+                    if let (
+                        ElicitationAction::Accept {
+                            content: Some(content),
+                        },
+                        acp::ElicitationMode::Form(form),
+                    ) = (&action, &mut mode)
                     {
-                        remember_form_content(&mut requested_schema, content);
+                        remember_form_content(&mut form.requested_schema, content);
                     }
                     message = format!("{}\n\n{}", elicitation.message, error.message);
                 }

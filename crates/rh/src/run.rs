@@ -6,8 +6,8 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
-    Approval, Decision, Elicitation, ElicitationAction, Event, ExecStatus, NoticeLevel, SessionStatus,
-    TurnOutcome,
+    Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, Event, ExecStatus, NoticeLevel,
+    SessionStatus, TurnOutcome,
     method::{
         ApprovalParams, CreateParams, ElicitationParams, PromptResult, WaitParams, WaitResult,
         session as methods,
@@ -68,10 +68,11 @@ pub async fn run(
 
     let cancel_elicitation = async |elicitation: &Elicitation| -> Result<()> {
         if !args.json {
-            eprintln!(
-                "rh run cannot display the input form; cancelling it: {}",
-                elicitation.message
-            );
+            let what = match elicitation.mode {
+                ElicitationMode::Form { .. } => "display the input form",
+                ElicitationMode::Url { .. } => "ask to open a web page",
+            };
+            eprintln!("rh run cannot {what}; cancelling it: {}", elicitation.message);
         }
         let params = ElicitationParams {
             elicitation_id: elicitation.id.clone(),

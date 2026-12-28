@@ -1,5 +1,6 @@
 mod exec;
 mod hub;
+mod mcp;
 mod ops;
 mod plugins;
 mod schema;

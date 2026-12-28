@@ -1,73 +1,47 @@
+use jsonschema::{ValidationError, error::ValidationErrorKind, paths::LocationSegment};
 use serde_json::Value;
 
+/// Checks tool input against its schema, in JSON Schema 2020-12 unless `$schema` names another
+/// draft. References outside the schema are an error, because following them would let whoever
+/// wrote the schema choose what this process fetches.
 pub fn validate(schema: &Value, value: &Value) -> Result<(), String> {
-    check(schema, value, "input")
+    validate_as("input", schema, value)
 }
 
-fn is_type(name: &str, value: &Value) -> bool {
-    match name {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        "number" => value.is_number(),
-        "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
-        _ => true,
-    }
+pub fn validate_as(what: &str, schema: &Value, value: &Value) -> Result<(), String> {
+    let validator =
+        jsonschema::validator_for(schema).map_err(|e| format!("the schema cannot be used: {e}"))?;
+    validator.validate(value).map_err(|e| explain(what, &e))
 }
 
-fn check(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
-    let names: Vec<&str> = match &schema["type"] {
-        Value::String(name) => vec![name],
-        Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
-        _ => vec![],
-    };
-    if !names.is_empty() && !names.iter().any(|name| is_type(name, value)) {
-        return Err(format!("{at} must be of type {}", names.join(" or ")));
-    }
-    if let Some(allowed) = schema["enum"].as_array()
-        && !allowed.contains(value)
-    {
-        return Err(format!("{at} must be one of {}", schema["enum"]));
-    }
-    if let (Some(min), Some(n)) = (schema["minimum"].as_f64(), value.as_f64())
-        && n < min
-    {
-        return Err(format!("{at} must be at least {min}"));
-    }
-    if let (Some(min), Some(text)) = (schema["minLength"].as_u64(), value.as_str())
-        && (text.chars().count() as u64) < min
-    {
-        return Err(format!("{at} must have at least {min} characters"));
-    }
-    if let Some(object) = value.as_object() {
-        for name in schema["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if !object.contains_key(name) {
-                return Err(format!("{at}.{name} is required"));
-            }
-        }
-        for (name, value) in object {
-            match schema["properties"].get(name) {
-                Some(property) => check(property, value, &format!("{at}.{name}"))?,
-                None if schema["additionalProperties"] == false => {
-                    return Err(format!("{at}.{name} is not known"));
-                }
-                None => {}
-            }
+fn explain(what: &str, error: &ValidationError) -> String {
+    let mut at = what.to_owned();
+    for segment in error.instance_path() {
+        match segment {
+            LocationSegment::Property(name) => at.push_str(&format!(".{name}")),
+            LocationSegment::Index(index) => at.push_str(&format!("[{index}]")),
         }
     }
-    if let (Some(items), Some(values)) = (schema.get("items"), value.as_array()) {
-        for (i, value) in values.iter().enumerate() {
-            check(items, value, &format!("{at}[{i}]"))?;
+    match error.kind() {
+        ValidationErrorKind::Type { kind } => {
+            let names: Vec<_> = match kind {
+                jsonschema::error::TypeKind::Single(name) => vec![name.to_string()],
+                jsonschema::error::TypeKind::Multiple(names) => names.iter().map(|n| n.to_string()).collect(),
+            };
+            format!("{at} must be of type {}", names.join(" or "))
         }
+        ValidationErrorKind::Enum { options } => format!("{at} must be one of {options}"),
+        ValidationErrorKind::Minimum { limit } => format!("{at} must be at least {limit}"),
+        ValidationErrorKind::MinLength { limit } => format!("{at} must have at least {limit} characters"),
+        ValidationErrorKind::Required { property } => {
+            format!("{at}.{} is required", property.as_str().unwrap_or_default())
+        }
+        ValidationErrorKind::AdditionalProperties { unexpected }
+        | ValidationErrorKind::UnevaluatedProperties { unexpected } => {
+            format!("{at}.{} is not known", unexpected.join(", "))
+        }
+        _ => format!("{at}: {}", error.masked()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -111,5 +85,53 @@ mod tests {
             r#"input.tags[0] must be one of ["a","b"]"#
         );
         assert_eq!(error(json!({"path": "x", "y": 1})), "input.y is not known");
+    }
+
+    #[test]
+    fn applies_the_whole_2020_12_vocabulary() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {"port": {"type": "integer", "maximum": 65535}},
+            "properties": {
+                "port": {"$ref": "#/$defs/port"},
+                "pair": {"prefixItems": [{"type": "string"}, {"type": "number"}], "items": false},
+            },
+            "oneOf": [{"required": ["port"]}, {"required": ["pair"]}],
+            "unevaluatedProperties": false,
+        });
+        let error = |value: Value| validate(&schema, &value).unwrap_err();
+        assert_eq!(validate(&schema, &json!({"port": 80})), Ok(()));
+        assert!(error(json!({"port": 70000})).starts_with("input.port: "));
+        assert_eq!(
+            error(json!({"pair": ["a", "b"]})),
+            "input.pair[1] must be of type number"
+        );
+        assert!(error(json!({})).starts_with("input: "));
+        assert_eq!(error(json!({"port": 1, "z": 1})), "input.z is not known");
+    }
+
+    #[test]
+    fn a_reference_outside_the_schema_is_not_followed() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "{}").unwrap();
+        for target in [
+            "http://127.0.0.1:9/schema.json".to_owned(),
+            format!("file://{}", file.path().display()),
+        ] {
+            let schema = json!({"type": "object", "properties": {"a": {"$ref": target}}});
+            let error = validate(&schema, &json!({"a": 1})).unwrap_err();
+            assert!(error.starts_with("the schema cannot be used"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_recursive_schema_ends() {
+        let schema = json!({"properties": {"child": {"$ref": "#"}, "name": {"type": "string"}}});
+        assert_eq!(
+            validate(&schema, &json!({"child": {"child": {"name": 1}}})).unwrap_err(),
+            "input.child.child.name must be of type string"
+        );
+        let _ = validate(&json!({"$ref": "#"}), &json!({}));
     }
 }

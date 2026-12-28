@@ -13,6 +13,35 @@ const SDK: &str = "@rholet/sdk";
 const SDK_CODE: &str = include_str!("../../../sdk/index.js");
 const EXTENSIONS: [&str; 4] = ["ts", "mts", "js", "mjs"];
 
+macro_rules! embedded {
+    ($($path:literal),+ $(,)?) => {
+        &[$((concat!("/builtin/", $path), include_str!(concat!("../../../plugins/", $path)))),+]
+    };
+}
+
+/// Files that built-in plugins import, at the paths their entry modules have.
+const EMBEDDED: &[(&str, &str)] = embedded![
+    "mcp/apps.ts",
+    "mcp/content.ts",
+    "mcp/elicitation.ts",
+    "mcp/events.ts",
+    "mcp/headers.ts",
+    "mcp/inbox.ts",
+    "mcp/prompts.ts",
+    "mcp/resources.ts",
+    "mcp/server.ts",
+    "mcp/skills.ts",
+    "mcp/tasks.ts",
+    "mcp/tools.ts",
+];
+
+fn embedded(path: &str) -> Option<&'static str> {
+    EMBEDDED
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map(|(_, code)| *code)
+}
+
 pub struct PluginModules;
 
 impl Resolver for PluginModules {
@@ -35,7 +64,7 @@ impl Resolver for PluginModules {
         let target = normalize(&Path::new(base).parent().unwrap_or(Path::new("/")).join(name));
         candidates(&target)
             .into_iter()
-            .find(|p| p.is_file())
+            .find(|p| p.to_str().and_then(embedded).is_some() || p.is_file())
             .map(|p| p.to_string_lossy().into_owned())
             .ok_or_else(|| fail(format!("{} does not exist", target.display())))
     }
@@ -81,7 +110,10 @@ impl Loader for PluginModules {
             return Module::declare(ctx.clone(), name, SDK_CODE);
         }
         let fail = |e: anyhow::Error| Error::new_loading_message(name, format!("{e:#}"));
-        let source = fs::read_to_string(name).map_err(|e| fail(e.into()))?;
+        let source = match embedded(name) {
+            Some(code) => code.to_owned(),
+            None => fs::read_to_string(name).map_err(|e| fail(e.into()))?,
+        };
         let code = if name.ends_with(".json") {
             format!("export default {source}")
         } else {

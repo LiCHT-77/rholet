@@ -1,8 +1,11 @@
 use crate::editor::Editor;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rholet_protocol::{Elicitation, ElicitationId, REQUIRED_ALTERNATIVE_META, validate_content};
+use rholet_protocol::{
+    Elicitation, ElicitationAction, ElicitationId, ElicitationMode, REQUIRED_ALTERNATIVE_META,
+    validate_content,
+};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone)]
 pub struct Choice {
@@ -48,20 +51,34 @@ pub struct Field {
 
 pub struct Form {
     pub id: ElicitationId,
-    pub schema: Value,
+    pub mode: ElicitationMode,
     pub fields: Vec<Field>,
     pub focus: usize,
     pub action: usize,
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 pub enum FormKey {
     Ignored,
     Handled,
     Submit,
+    Open,
     Decline,
     Cancel,
 }
+
+const FORM_ACTIONS: &[(&str, FormKey)] = &[
+    ("Submit", FormKey::Submit),
+    ("Decline", FormKey::Decline),
+    ("Cancel", FormKey::Cancel),
+];
+const URL_ACTIONS: &[(&str, FormKey)] = &[
+    ("Open in browser", FormKey::Open),
+    ("I opened it myself", FormKey::Submit),
+    ("Decline", FormKey::Decline),
+    ("Cancel", FormKey::Cancel),
+];
 
 fn choices(object: &Map<String, Value>) -> Vec<Choice> {
     if let Some(values) = object.get("enum").and_then(Value::as_array) {
@@ -130,7 +147,10 @@ fn array_choices(object: &Map<String, Value>) -> Vec<Choice> {
 
 impl Form {
     pub fn new(elicitation: &Elicitation) -> Self {
-        let schema = &elicitation.requested_schema;
+        let schema = match &elicitation.mode {
+            ElicitationMode::Form { requested_schema } => requested_schema,
+            ElicitationMode::Url { .. } => &Value::Null,
+        };
         let required: BTreeSet<&str> = schema
             .get("required")
             .and_then(Value::as_array)
@@ -217,11 +237,18 @@ impl Form {
         }
         Self {
             id: elicitation.id.clone(),
-            schema: schema.clone(),
+            mode: elicitation.mode.clone(),
             fields,
             focus: 0,
             action: 0,
             error: None,
+        }
+    }
+
+    pub fn actions(&self) -> &'static [(&'static str, FormKey)] {
+        match self.mode {
+            ElicitationMode::Form { .. } => FORM_ACTIONS,
+            ElicitationMode::Url { .. } => URL_ACTIONS,
         }
     }
 
@@ -254,15 +281,15 @@ impl Form {
         }
         if self.focus == self.fields.len() {
             match key.code {
-                KeyCode::Left => self.action = self.action.saturating_sub(1),
-                KeyCode::Right => self.action = (self.action + 1).min(2),
-                KeyCode::Enter => {
-                    return match self.action {
-                        0 => FormKey::Submit,
-                        1 => FormKey::Decline,
-                        _ => FormKey::Cancel,
-                    };
+                KeyCode::Left => {
+                    self.action = self.action.saturating_sub(1);
+                    self.error = None;
                 }
+                KeyCode::Right => {
+                    self.action = (self.action + 1).min(self.actions().len() - 1);
+                    self.error = None;
+                }
+                KeyCode::Enter => return self.actions()[self.action].1,
                 _ => return FormKey::Ignored,
             }
             return FormKey::Handled;
@@ -409,7 +436,10 @@ impl Form {
         }
     }
 
-    pub fn submission(&mut self) -> Result<BTreeMap<String, Value>, String> {
+    pub fn submission(&self) -> Result<ElicitationAction, String> {
+        let ElicitationMode::Form { requested_schema } = &self.mode else {
+            return Ok(ElicitationAction::Accept { content: None });
+        };
         let mut content = Map::new();
         for field in &self.fields {
             match &field.control {
@@ -463,11 +493,12 @@ impl Form {
             }
         }
         let value = Value::Object(content);
-        validate_content(&self.schema, &value).map_err(|error| error.replace("content.", ""))?;
+        validate_content(requested_schema, &value)
+            .map_err(|error| error.replace("content.", "").replace("content: ", ""))?;
         let Value::Object(content) = value else {
             unreachable!("content is built as an object")
         };
-        Ok(content.into_iter().collect())
+        Ok(ElicitationAction::accept(content.into_iter().collect()))
     }
 }
 

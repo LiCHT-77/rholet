@@ -219,10 +219,21 @@ pub struct Elicitation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<CallId>,
     pub message: String,
-    /// ACP-compatible restricted JSON Schema for form mode. The object is kept as JSON so the
-    /// same value can be forwarded to an ACP client without a lossy intermediate model.
-    pub requested_schema: Value,
+    #[serde(flatten)]
+    pub mode: ElicitationMode,
     pub created_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ElicitationMode {
+    Form {
+        /// ACP-compatible restricted JSON Schema. The object is kept as JSON so the same value can
+        /// be forwarded to an ACP client without a lossy intermediate model.
+        requested_schema: Value,
+    },
+    /// A page the user opens in a browser. What happens there never passes through rholet.
+    Url { url: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

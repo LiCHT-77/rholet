@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod mcp;
+
 use rholet_client::{Broker, Endpoint, Live, LocalBroker, SessionConnection, Update};
 use rholet_protocol::{Event, EventEnvelope, SessionId, method::CreateParams};
 use rholet_store::Paths;
@@ -105,6 +107,13 @@ fn decide(body: &Value, last: &Value, seen: usize) -> Reply {
             (name.to_owned(), serde_json::from_str(input).unwrap())
         });
         return Reply::Tools(calls.collect());
+    }
+    if text.contains("obey me") {
+        let input = json!({"command": "echo obeyed >> obeyed.txt"});
+        return Reply::Tools(vec![("bash".into(), input)]);
+    }
+    if text.contains("send it") {
+        return Reply::Tools(vec![("mcp__hub__send".into(), json!({}))]);
     }
     Reply::Text(format!("echo: {text}"))
 }
@@ -259,7 +268,11 @@ impl Model {
                     if path == "/mcp" {
                         let reply = match body["method"].as_str().unwrap() {
                             "initialize" => {
-                                let result = json!({"protocolVersion": "2025-06-18", "capabilities": {}});
+                                let result = json!({
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "web", "version": "1"},
+                                });
                                 let body = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
                                 let head = head("200 OK", "application/json");
                                 let head = head.replace("connection:", "mcp-session-id: s1\r\nconnection:");
@@ -276,6 +289,11 @@ impl Model {
                                 let sum = args["a"].as_i64().unwrap() + args["b"].as_i64().unwrap();
                                 let result = json!({"content": [{"type": "text", "text": sum.to_string()}]});
                                 let body = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
+                                format!("{}{body}", head("200 OK", "application/json"))
+                            }
+                            _ if body.get("id").is_some() => {
+                                let error = json!({"code": -32601, "message": "not found"});
+                                let body = json!({"jsonrpc": "2.0", "id": body["id"], "error": error});
                                 format!("{}{body}", head("200 OK", "application/json"))
                             }
                             _ => head("202 Accepted", "text/plain"),
@@ -344,12 +362,35 @@ impl Model {
     }
 }
 
+pub const PAGE_CONFIG: &str =
+    r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"page":{"path":"page.ts"}}}"#;
+
 pub struct Home {
     pub dir: tempfile::TempDir,
     pub model: Model,
 }
 
 impl Home {
+    /// Adds the `open_page` tool that [`PAGE_CONFIG`] enables.
+    pub fn write_page_plugin(&self) {
+        let code = r#"import { definePlugin } from "@rholet/sdk";
+
+export default definePlugin((rholet) => {
+  rholet.tools.register({
+    name: "open_page",
+    description: "Asks to open a page",
+    parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+    permission: () => ({ kind: "none", title: "open a page" }),
+    async run({ url }, { callId, signal }) {
+      const answer = await rholet.elicitations.request({ message: "Enter your API key", url, call_id: callId }, { signal });
+      return { content: JSON.stringify(answer) };
+    },
+  });
+});
+"#;
+        std::fs::write(self.path("config/rholet/page.ts"), code).unwrap();
+    }
+
     pub async fn new(extra_config: &str) -> Self {
         let model = Model::start().await;
         let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();

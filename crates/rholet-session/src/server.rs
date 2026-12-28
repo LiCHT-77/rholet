@@ -87,6 +87,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         streams: Default::default(),
         outputs: Default::default(),
         connections: Default::default(),
+        mcp: Default::default(),
         execs: Default::default(),
         event_lanes: Default::default(),
         context_cover: Default::default(),
@@ -203,6 +204,7 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     }
     shutdown.cancel();
     turns.abort();
+    session.close_mcp().await;
     session.unload_all().await;
     session.stop_children().await;
     session.stop_execs().await;

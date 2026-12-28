@@ -1,4 +1,5 @@
 mod app;
+mod browser;
 mod connection;
 mod editor;
 mod form;
@@ -11,6 +12,7 @@ mod view;
 
 use anyhow::Result;
 use app::{App, Link};
+pub use browser::open_browser;
 use connection::Connection;
 use crossterm::{
     event::{

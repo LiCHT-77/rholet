@@ -215,7 +215,9 @@ mod tests {
             id: "elicitation".into(),
             call_id: None,
             message: "which branch?".into(),
-            requested_schema: serde_json::json!({}),
+            mode: rholet_protocol::ElicitationMode::Form {
+                requested_schema: serde_json::json!({}),
+            },
             created_at: 0,
         });
         let body = report_body(&snapshot);

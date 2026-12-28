@@ -16,6 +16,7 @@ const HOOKS: (keyof Hooks)[] = [
   "turn.after",
   "model.before",
   "tool.before",
+  "tool.access",
   "tool.after",
 ];
 const DENIED = 2;
