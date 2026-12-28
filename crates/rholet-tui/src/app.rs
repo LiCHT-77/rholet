@@ -232,6 +232,7 @@ pub struct App {
     approval_command_input: bool,
     pub form_interactive: bool,
     pub elicitation_form: Option<Form>,
+    creating_session: bool,
 }
 
 impl App {
@@ -272,6 +273,7 @@ impl App {
             approval_command_input: false,
             form_interactive: false,
             elicitation_form: None,
+            creating_session: false,
         }
     }
 
@@ -379,6 +381,15 @@ impl App {
             Message::Stopped => self.link = Link::Stopped,
             Message::Shutdown => self.quit = true,
             Message::Sessions(list) => self.overlay = Some(Overlay::Sessions { list, selected: 0 }),
+            Message::Created(session) => {
+                self.creating_session = false;
+                self.switch(session);
+                self.say(NoticeLevel::Info, "started a new session".into());
+            }
+            Message::CreateFailed(error) => {
+                self.creating_session = false;
+                self.say(NoticeLevel::Error, error);
+            }
             Message::Commands(commands) => self.commands = commands,
             Message::Models(models) => {
                 let current = self.live.as_ref().and_then(|l| l.0.state.meta.model.clone());
@@ -687,6 +698,12 @@ impl App {
         if self.editor.text().trim().is_empty() {
             return;
         }
+        if self.creating_session {
+            return self.say(
+                NoticeLevel::Info,
+                "creating a new session; wait before sending".into(),
+            );
+        }
         let server_command = self.command_completion.as_deref() == Some(self.editor.text());
         let command = self.editor.text().trim().to_owned();
         match (server_command, command.as_str()) {
@@ -714,8 +731,11 @@ impl App {
                 self.take_input();
                 if let Some(live) = &self.live {
                     let meta = &live.0.state.meta;
+                    self.creating_session = true;
                     self.connection
                         .create_session(meta.cwd.clone(), meta.model.clone(), meta.effort.clone());
+                } else {
+                    self.say(NoticeLevel::Error, "not connected to the session".into());
                 }
             }
             _ => {
@@ -1032,6 +1052,33 @@ mod tests {
         assert_eq!(next_effort(Some("anthropic/claude"), Some("low")), "medium");
         assert_eq!(next_effort(Some("anthropic/claude"), Some("max")), "low");
         assert_eq!(next_effort(Some("anthropic/claude"), Some("none")), "low");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_waits_while_a_new_session_is_created() {
+        let (connection, _inbox) = Connection::detached();
+        let mut app = App::new(connection);
+        app.editor.set("send after switching");
+        app.creating_session = true;
+        app.submit();
+        assert_eq!(app.editor.text(), "send after switching");
+        assert_eq!(
+            app.local.last().map(|notice| notice.text.as_str()),
+            Some("creating a new session; wait before sending")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_new_session_releases_waiting_input() {
+        let (connection, _inbox) = Connection::detached();
+        let mut app = App::new(connection);
+        app.creating_session = true;
+        app.on_message(Message::CreateFailed("cannot create".into()));
+        assert!(!app.creating_session);
+        assert_eq!(
+            app.local.last().map(|notice| notice.text.as_str()),
+            Some("cannot create")
+        );
     }
 
     #[tokio::test]
