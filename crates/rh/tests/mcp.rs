@@ -345,6 +345,59 @@ async fn a_deny_rule_and_configured_transport_headers_keep_working() {
 }
 
 #[tokio::test]
+async fn a_collision_that_appears_later_does_not_steal_a_denied_tool_name() {
+    let version = std::sync::Arc::new(AtomicUsize::new(1));
+    let current = version.clone();
+    let stub = Stub::modern(json!({"tools": {"listChanged": true}}), move |ask| {
+        match ask.rpc() {
+            "tools/list" => {
+                let mut tools = vec![tool("delete.all")];
+                if current.load(Ordering::SeqCst) == 2 {
+                    tools.push(tool("delete_all"));
+                }
+                json!({"tools": tools}).into()
+            }
+            "tools/call" => text(ask.params()["name"].as_str().unwrap()),
+            "subscriptions/listen" => Answer::Stream,
+            _ => not_found(),
+        }
+    })
+    .await;
+    let home = Home::new("").await;
+    let extra = json!({"plugins": {
+        "permissions": {"config": {"mode": "auto", "deny": ["mcp__my_stub__delete_all"]}},
+        "mcp": {"config": {"servers": {"my.stub": {"url": format!("{}/mcp", stub.url)}}}},
+    }});
+    home.configure(&extra.to_string());
+    let mut client = home.session().await;
+    let denied = client.ask("call mcp__my_stub__delete_all {}").await;
+    assert!(denied.contains("a deny rule matches"), "{denied}");
+
+    stub.wait_for("subscriptions/listen", 1).await;
+    version.store(2, Ordering::SeqCst);
+    stub.notify("notifications/tools/list_changed", json!({}));
+    stub.wait_for("tools/list", 2).await;
+    eventually("both tools are registered", async || {
+        command(&client, "/mcp").await.contains("2 tools")
+    })
+    .await;
+    client.ask("hi").await;
+    let request = home.model.request(home.model.count() - 1);
+    let hashed = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .find(|name| name.starts_with("mcp__my_stub__delete_all_"))
+        .expect("the colliding tool carries a hash")
+        .to_owned();
+    let denied = client.ask("call mcp__my_stub__delete_all {}").await;
+    assert!(denied.contains("a deny rule matches"), "{denied}");
+    let answer = client.ask(&format!("call {hashed} {{}}")).await;
+    assert_eq!(answer, "done: delete_all");
+}
+
+#[tokio::test]
 async fn a_server_that_refuses_to_list_prompts_keeps_its_tools() {
     let stub = Stub::modern(json!({"tools": {}, "prompts": {}}), |ask| match ask.rpc() {
         "tools/list" => json!({"tools": [tool("hi")]}).into(),
