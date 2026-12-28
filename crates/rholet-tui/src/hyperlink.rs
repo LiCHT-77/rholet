@@ -3,7 +3,7 @@ use ratatui::{
     buffer::Cell,
     layout::{Position, Size},
 };
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) const OSC8_END: &str = "\x1b]8;;\x07";
@@ -12,8 +12,20 @@ const TAG_BASE: u32 = 0xe0000;
 const MARKER_DIGITS: usize = 8;
 const MARKER_BYTES: usize = (MARKER_DIGITS + 1) * 4;
 
+// Hyperlink state is a terminal side effect that Ratatui's cell equality cannot see. IDs
+// therefore follow their target across frames; assigning the same ID to a different target
+// could leave an unchanged cell opening the old URL. Slots are reused only after a frame in
+// which the old target was absent and its cells were overwritten.
+#[derive(Default)]
+struct HyperlinkRegistry {
+    entries: Vec<Option<Arc<str>>>,
+    ids: HashMap<Arc<str>, u32>,
+    free: Vec<u32>,
+    used: Vec<bool>,
+}
+
 thread_local! {
-    static HYPERLINKS: RefCell<Vec<Arc<str>>> = const { RefCell::new(Vec::new()) };
+    static HYPERLINKS: RefCell<HyperlinkRegistry> = RefCell::new(HyperlinkRegistry::default());
 }
 
 pub(crate) fn osc8_start(url: &str) -> String {
@@ -21,20 +33,49 @@ pub(crate) fn osc8_start(url: &str) -> String {
 }
 
 pub(crate) fn begin_hyperlink_frame() {
-    HYPERLINKS.with(|links| links.borrow_mut().clear());
+    HYPERLINKS.with(|links| {
+        links.borrow_mut().used.fill(false);
+    });
 }
 
 pub(crate) fn register_hyperlink(url: Arc<str>) -> u32 {
     HYPERLINKS.with(|links| {
         let mut links = links.borrow_mut();
-        let id = links.len() as u32;
-        links.push(url);
+        if let Some(id) = links.ids.get(url.as_ref()).copied() {
+            links.used[id as usize] = true;
+            return id;
+        }
+        let id = links.free.pop().unwrap_or_else(|| {
+            let id = links.entries.len() as u32;
+            links.entries.push(None);
+            links.used.push(false);
+            id
+        });
+        let index = id as usize;
+        links.entries[index] = Some(url.clone());
+        links.ids.insert(url, id);
+        links.used[index] = true;
         id
     })
 }
 
+fn finish_hyperlink_frame() {
+    HYPERLINKS.with(|links| {
+        let mut links = links.borrow_mut();
+        for index in 0..links.entries.len() {
+            if links.used.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(url) = links.entries[index].take() {
+                links.ids.remove(url.as_ref());
+                links.free.push(index as u32);
+            }
+        }
+    });
+}
+
 fn hyperlink(id: u32) -> Option<Arc<str>> {
-    HYPERLINKS.with(|links| links.borrow().get(id as usize).cloned())
+    HYPERLINKS.with(|links| links.borrow().entries.get(id as usize)?.clone())
 }
 
 pub(crate) fn hyperlink_marker(id: u32) -> String {
@@ -183,7 +224,9 @@ impl<B: Backend> Backend for HyperlinkBackend<B> {
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
         let cells = coalesce_cells(content);
-        self.inner.draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)))
+        let result = self.inner.draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)));
+        finish_hyperlink_frame();
+        result
     }
 
     fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
@@ -245,6 +288,37 @@ mod tests {
         let symbol = format!("é{}", "a".repeat(35));
         assert_eq!(split_marker(&symbol), None);
         assert_eq!(split_marker("👨‍👩‍👧‍👦"), None);
+    }
+
+    #[test]
+    fn ids_follow_their_targets_across_frames() {
+        let first: Arc<str> = "https://example.com/first".into();
+        let second: Arc<str> = "https://example.com/second".into();
+        begin_hyperlink_frame();
+        let first_id = register_hyperlink(first.clone());
+        let second_id = register_hyperlink(second.clone());
+        finish_hyperlink_frame();
+
+        begin_hyperlink_frame();
+        assert_eq!(register_hyperlink(second), second_id);
+        let third_id = register_hyperlink("https://example.com/third".into());
+        finish_hyperlink_frame();
+
+        assert_ne!(second_id, third_id);
+        assert_ne!(first_id, second_id);
+    }
+
+    #[test]
+    fn a_replacement_target_gets_a_different_id_in_the_next_frame() {
+        begin_hyperlink_frame();
+        let first_id = register_hyperlink("https://example.com/first".into());
+        finish_hyperlink_frame();
+
+        begin_hyperlink_frame();
+        let second_id = register_hyperlink("https://example.com/second".into());
+        finish_hyperlink_frame();
+
+        assert_ne!(first_id, second_id);
     }
 
     #[test]
