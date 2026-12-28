@@ -55,6 +55,14 @@ fn report_body(snapshot: &Snapshot) -> String {
                 .unwrap_or("approval required");
             body("blocked", Some(("kind", "permission")), Some(message))
         }
+        SessionStatus::WaitingInput => {
+            let message = state
+                .elicitations
+                .first()
+                .map(|elicitation| elicitation.message.as_str())
+                .unwrap_or("input required");
+            body("blocked", Some(("kind", "question")), Some(message))
+        }
         SessionStatus::Running => body("working", None, Some(&working_message(state))),
         SessionStatus::Failed => body(
             "error",
@@ -132,7 +140,7 @@ fn single_line(text: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rholet_protocol::{Approval, ChatMessage, MessageId, Role, SessionMeta};
+    use rholet_protocol::{Approval, ChatMessage, Elicitation, MessageId, Role, SessionMeta};
 
     fn snapshot(status: SessionStatus) -> Snapshot {
         Snapshot {
@@ -190,6 +198,21 @@ mod tests {
         let body = report_body(&snapshot);
         assert!(body.starts_with("state=blocked:app=rholet:kind=permission:msg="));
         assert_eq!(decode_message(&body), "run cargo test");
+    }
+
+    #[test]
+    fn elicitation_reports_blocked_question() {
+        let mut snapshot = snapshot(SessionStatus::WaitingInput);
+        snapshot.state.elicitations.push(Elicitation {
+            id: "elicitation".into(),
+            call_id: None,
+            message: "which branch?".into(),
+            requested_schema: serde_json::json!({}),
+            created_at: 0,
+        });
+        let body = report_body(&snapshot);
+        assert!(body.starts_with("state=blocked:app=rholet:kind=question:msg="));
+        assert_eq!(decode_message(&body), "which branch?");
     }
 
     #[test]
