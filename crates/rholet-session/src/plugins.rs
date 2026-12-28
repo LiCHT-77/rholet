@@ -79,6 +79,11 @@ impl Session {
         });
     }
 
+    fn set_plugin_info_state(&self, mut plugin: PluginInfo, state: PluginState) {
+        plugin.state = state;
+        let _ = self.hub.commit(Event::PluginUpdated { plugin });
+    }
+
     pub fn available(&self) -> Vec<PluginSpec> {
         let config = self.config();
         let configured = |name: &str| {
@@ -94,9 +99,9 @@ impl Session {
             .collect()
     }
 
-    fn host(self: &Arc<Self>) -> OpResult<&PluginHost> {
-        if let Some(host) = self.host.get() {
-            return Ok(host);
+    fn host(self: &Arc<Self>) -> OpResult<PluginHost> {
+        if let Some(host) = self.host.lock().unwrap().as_ref() {
+            return Ok(host.clone());
         }
         let limits = self.config().limits.clone();
         let limits = Limits {
@@ -105,10 +110,20 @@ impl Session {
         };
         let cwd = self.hub.read(|s| s.meta.cwd.clone());
         let host = PluginHost::spawn(cwd.into(), limits, self.clone())?;
-        Ok(self.host.get_or_init(|| host))
+        let mut current = self.host.lock().unwrap();
+        if let Some(existing) = current.as_ref() {
+            return Ok(existing.clone());
+        }
+        *current = Some(host.clone());
+        Ok(host)
     }
 
     pub async fn activate(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
+        let _reload = self.reload_lock.read().await;
+        self.activate_loads(wanted).await;
+    }
+
+    async fn activate_loads(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
         let missing = || {
             let mut specs = self.available();
             specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
@@ -118,6 +133,15 @@ impl Session {
             return;
         }
         let _loading = self.loading.lock().await;
+        self.activate_locked(wanted).await;
+    }
+
+    async fn activate_locked(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
+        let missing = || {
+            let mut specs = self.available();
+            specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
+            specs
+        };
         futures_util::future::join_all(missing().into_iter().map(|spec| self.load(spec))).await;
     }
 
@@ -239,12 +263,128 @@ impl Session {
 
     async fn unload(&self, name: &str) {
         self.forget(name);
-        if let Some(host) = self.host.get() {
+        let host = self.host.lock().unwrap().as_ref().cloned();
+        if let Some(host) = host {
             let _ = host.unload(name).await;
         }
     }
 
+    pub fn apply_config_defaults(&self) -> Result<(), String> {
+        fn default_update(
+            current: &Option<String>,
+            from_config: Option<bool>,
+            configured: &Option<String>,
+        ) -> Option<Option<String>> {
+            match configured {
+                Some(configured) => {
+                    if current.as_ref() == Some(configured) {
+                        return None;
+                    }
+                    let take = match from_config {
+                        Some(from_config) => from_config,
+                        // Journals written before provenance was recorded cannot distinguish an
+                        // explicit value equal to the old default from a default. Preserve them.
+                        None => current.is_none(),
+                    };
+                    take.then(|| Some(configured.clone()))
+                }
+                // Absence clears only values known to have come from configuration. Unknown
+                // legacy values are still preserved because they may have been explicit.
+                None => (current.is_some() && from_config == Some(true)).then_some(None),
+            }
+        }
+
+        let config = self.config();
+        self.hub.commit_if(|s| {
+            let model = default_update(&s.meta.model, s.meta.model_from_config, &config.model);
+            let effort = default_update(&s.meta.effort, s.meta.effort_from_config, &config.effort);
+            let model_updated = model.is_some();
+            let clear_model = matches!(model, Some(None));
+            let model = model.flatten();
+            let effort_updated = effort.is_some();
+            let clear_effort = matches!(effort, Some(None));
+            let effort = effort.flatten();
+            (model_updated || effort_updated).then_some(Event::SessionUpdated {
+                model_from_config: model_updated.then_some(true),
+                effort_from_config: effort_updated.then_some(true),
+                clear_model,
+                clear_effort,
+                title: None,
+                model,
+                effort,
+            })
+        })?;
+        Ok(())
+    }
+
+    pub async fn reload_config(self: &Arc<Self>) -> RpcResult<()> {
+        let busy = || {
+            self.submissions.lock().unwrap().1 > 0
+                || self.turn.lock().unwrap().is_some()
+                || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty())
+        };
+        if busy() {
+            return Err(ErrorObject::new(
+                ErrorObject::CONFLICT,
+                "wait for the current turn to finish before reloading the configuration",
+            ));
+        }
+        let _reload = self.reload_lock.write().await;
+        if busy() {
+            return Err(ErrorObject::new(
+                ErrorObject::CONFLICT,
+                "wait for the current turn to finish before reloading the configuration",
+            ));
+        }
+        let was_active = {
+            let before = self.hub.read(|s| s.plugins.clone());
+            let was_active: Vec<String> = before
+                .iter()
+                .filter(|plugin| plugin.state == PluginState::Active)
+                .map(|plugin| plugin.name.clone())
+                .collect();
+            self.refresh_catalog()
+                .map_err(|e| ErrorObject::internal(format!("{e:#}")))?;
+            for name in &was_active {
+                self.unload(name).await;
+            }
+            let config = self.config();
+            let specs: Vec<_> = self.specs.lock().unwrap().values().cloned().collect();
+            let catalog: std::collections::HashSet<_> =
+                specs.iter().map(|spec| spec.manifest.name.clone()).collect();
+            for spec in &specs {
+                let enabled = config
+                    .plugins
+                    .get(&spec.manifest.name)
+                    .is_none_or(|plugin| plugin.enabled);
+                self.set_plugin_state(
+                    spec,
+                    if enabled {
+                        PluginState::Inactive
+                    } else {
+                        PluginState::Disabled
+                    },
+                );
+            }
+            for plugin in before
+                .into_iter()
+                .filter(|plugin| was_active.contains(&plugin.name) && !catalog.contains(&plugin.name))
+            {
+                self.set_plugin_info_state(plugin, PluginState::Disabled);
+            }
+            self.host.lock().unwrap().take();
+            was_active
+        };
+        self.activate_locked(|spec| {
+            spec.manifest.activate == Activate::Startup || was_active.contains(&spec.manifest.name)
+        })
+        .await;
+        self.apply_config_defaults().map_err(ErrorObject::internal)?;
+        Ok(())
+    }
+
     pub async fn restart_plugin(self: &Arc<Self>, name: &str, enabled: bool) -> RpcResult<PluginInfo> {
+        let _reload = self.reload_lock.read().await;
         {
             let _loading = self.loading.lock().await;
             self.refresh_catalog()
@@ -262,7 +402,7 @@ impl Session {
             );
         }
         if enabled {
-            self.activate(|spec| spec.manifest.name == name).await;
+            self.activate_loads(|spec| spec.manifest.name == name).await;
         }
         self.hub
             .read(|s| s.plugins.iter().find(|p| p.name == name).cloned())
@@ -299,8 +439,8 @@ impl Session {
             .handlers
             .get(handler)
             .ok_or_else(|| PluginError::new(format!("{} has no {handler} handler", entry.offer.name)))?;
-        self.host()?
-            .invoke_serialized(&entry.plugin, *id, args, cancel.child_token())
+        let host = self.host()?;
+        host.invoke_serialized(&entry.plugin, *id, args, cancel.child_token())
             .await
     }
 

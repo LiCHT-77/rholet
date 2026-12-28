@@ -91,7 +91,6 @@ impl Session {
             Err(e) => TurnOutcome::Failed { error: e.message },
         };
         self.settle_recent_calls(ToolStatus::Cancelled, "the turn ended before this call ran", &id);
-        *self.turn.lock().unwrap() = None;
         let journal_error = match self.hub.commit(Event::TurnFinished {
             turn_id: id.clone(),
             outcome: outcome.clone(),
@@ -111,6 +110,7 @@ impl Session {
                 )
                 .await;
         }
+        *self.turn.lock().unwrap() = None;
         finish_turn(telemetry, &outcome, journal_error.as_deref());
         self.telemetry.end_turn(&id);
     }

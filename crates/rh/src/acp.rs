@@ -247,6 +247,8 @@ impl Bridge {
                 cwd: Some(cwd),
                 model: initial_model,
                 effort: None,
+                model_from_config: None,
+                effort_from_config: None,
                 title: None,
                 parent: None,
             })
@@ -443,15 +445,7 @@ impl Bridge {
                 return Err(invalid("a model is written as provider/model"));
             }
             send_model_options(&handle, connection);
-            let unset = vec![
-                acp::SessionConfigOption::select(
-                    "model",
-                    "Model",
-                    "",
-                    vec![acp::SessionConfigSelectOption::new("", "Unset")],
-                )
-                .category(acp::SessionConfigOptionCategory::Model),
-            ];
+            let unset = vec![unset_model_config_option()];
             return Ok(acp::SetSessionConfigOptionResponse::new(unset));
         }
         rpc_call::<Value>(&handle.rpc, session::UPDATE, json!({"model": model}), id).await?;
@@ -976,7 +970,12 @@ fn forward_event(
             send_commands(handle, connection.clone());
             Ok(())
         }
-        Event::SessionUpdated { title, model, .. } => {
+        Event::SessionUpdated {
+            title,
+            model,
+            clear_model,
+            ..
+        } => {
             if let Some(title) = title {
                 notify(
                     connection,
@@ -985,6 +984,7 @@ fn forward_event(
                 )?;
             }
             if let Some(model) = model {
+                handle.set_model(Some(model.clone()));
                 let immediate = build_model_config_options(Some(model), Vec::new());
                 if !immediate.is_empty() {
                     notify(
@@ -993,6 +993,17 @@ fn forward_event(
                         acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(immediate)),
                     )?;
                 }
+                send_model_options(handle, connection.clone());
+            }
+            if *clear_model {
+                handle.set_model(None);
+                notify(
+                    connection,
+                    id,
+                    acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(vec![
+                        unset_model_config_option(),
+                    ])),
+                )?;
                 send_model_options(handle, connection.clone());
             }
             Ok(())
@@ -1236,6 +1247,16 @@ fn notify_tool_update(
         id,
         acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(run.call_id.to_string(), fields)),
     )
+}
+
+fn unset_model_config_option() -> acp::SessionConfigOption {
+    acp::SessionConfigOption::select(
+        "model",
+        "Model",
+        "",
+        vec![acp::SessionConfigSelectOption::new("", "Unset")],
+    )
+    .category(acp::SessionConfigOptionCategory::Model)
 }
 
 fn build_model_config_options(current: Option<&str>, fetched: Vec<String>) -> Vec<acp::SessionConfigOption> {

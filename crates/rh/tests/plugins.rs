@@ -637,6 +637,288 @@ async fn external_plugins_replace_tools_providers_and_the_loop() {
 }
 
 #[tokio::test]
+async fn config_reload_restarts_plugins_with_the_new_configuration() {
+    let home = Home::new(r#"{"plugins":{"probe":{"path":"probe.ts","config":{"value":"before"}}}}"#).await;
+    fs::write(
+        home.path("config/rholet/probe.ts"),
+        r#"export default (rholet) => {
+          rholet.state.set("value", rholet.config.value);
+        }"#,
+    )
+    .unwrap();
+    let client = home.session().await;
+    let value = async || {
+        client.call("session.get", json!({})).await["state"]["plugin_state"]["probe"]["value"].clone()
+    };
+    eventually("the probe loads with the initial configuration", async || {
+        value().await == json!("before")
+    })
+    .await;
+
+    home.configure(r#"{"plugins":{"probe":{"path":"probe.ts","config":{"value":"after"}}}}"#);
+    client.call("config.reload", json!({})).await;
+
+    assert_eq!(value().await, json!("after"));
+    let probe = client
+        .call("plugin.list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["name"] == "probe")
+        .cloned()
+        .unwrap();
+    assert_eq!(probe["state"], json!("active"));
+
+    home.configure(
+        r#"{"plugins":{"probe":{"enabled":false,"path":"probe.ts","config":{"value":"disabled"}}}}"#,
+    );
+    client.call("config.reload", json!({})).await;
+    let probe = client
+        .call("plugin.list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["name"] == "probe")
+        .cloned()
+        .unwrap();
+    assert_eq!(probe["state"], json!("disabled"));
+    assert_eq!(value().await, json!("after"));
+}
+
+#[tokio::test]
+async fn config_reload_unloads_plugins_activated_while_it_waits() {
+    let home = Home::new(r#"{"plugins":{"slow":{"path":"slow.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/slow.ts"),
+        r#"export default async (rholet) => {
+          rholet.tools.register({
+            name: "slow_tool", description: "", parameters: { type: "object" },
+            permission: () => ({ kind: "none" }), run: () => "slow",
+          });
+          await rholet.fs.writeText("loading-started", "");
+          while ((await rholet.fs.stat("release")) === null) await rholet.sleep(10);
+        }"#,
+    )
+    .unwrap();
+    let client = home.session().await;
+    eventually("the startup plugin starts loading", async || {
+        home.read("loading-started").is_some()
+    })
+    .await;
+
+    home.configure(r#"{"plugins":{"slow":{"enabled":false,"path":"slow.ts"}}}"#);
+    let rpc = client.session.rpc.clone();
+    let reload = tokio::spawn(async move { rpc.call::<Value>("config.reload", json!({})).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!reload.is_finished(), "reload must wait for the plugin to load");
+    home.write("release", "");
+    reload.await.unwrap().unwrap();
+
+    let tools = client.call("tool.list", json!({})).await;
+    assert!(
+        !tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "slow_tool"),
+        "{tools}"
+    );
+    let slow = client
+        .call("plugin.list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["name"] == "slow")
+        .cloned()
+        .unwrap();
+    assert_eq!(slow["state"], json!("disabled"));
+}
+
+#[tokio::test]
+async fn config_reload_blocks_prompts_until_plugins_are_reloaded() {
+    let home = Home::new(r#"{"plugins":{"slow":{"path":"slow.ts","config":{"pause":false}}}}"#).await;
+    fs::write(
+        home.path("config/rholet/slow.ts"),
+        r#"export default async (rholet) => {
+          if (!rholet.config.pause) return;
+          await rholet.fs.writeText("loading-started", "");
+          while ((await rholet.fs.stat("release")) === null) await rholet.sleep(10);
+        }"#,
+    )
+    .unwrap();
+    let client = home.session().await;
+    eventually("the startup plugin finishes its initial load", async || {
+        client
+            .call("plugin.list", json!({}))
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|plugin| plugin["name"] == "slow" && plugin["state"] == "active")
+    })
+    .await;
+
+    home.configure(r#"{"plugins":{"slow":{"path":"slow.ts","config":{"pause":true}}}}"#);
+    let rpc = client.session.rpc.clone();
+    let reload = tokio::spawn(async move { rpc.call::<Value>("config.reload", json!({})).await });
+    eventually("the replacement plugin starts loading", async || {
+        home.read("loading-started").is_some()
+    })
+    .await;
+
+    let rpc = client.session.rpc.clone();
+    let prompt = tokio::spawn(async move { rpc.call::<Value>("session.prompt", json!({"text":"hi"})).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!prompt.is_finished(), "prompt must wait for the plugin reload");
+    client.call("session.cancel", json!({"clear_queue": false})).await;
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(1), prompt)
+        .await
+        .expect("a waiting prompt can be cancelled")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(cancelled.message, "the prompt was cancelled");
+    home.write("release", "");
+    reload.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn config_reload_waits_for_turn_after_hooks() {
+    let home = Home::new(
+        r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"hooks":{"config":{"hooks":[{"on":"turn.after","command":"sleep 1; touch after-done"}]}}}}"#,
+    )
+    .await;
+    let mut client = home.session().await;
+    client.prompt("hi").await;
+    client.until_idle().await;
+
+    let error = client.error("config.reload", json!({})).await;
+    assert_eq!(error.code, -32002);
+    eventually("the turn.after hook finishes", async || {
+        home.read("after-done").is_some()
+    })
+    .await;
+    client.call("config.reload", json!({})).await;
+}
+
+#[tokio::test]
+async fn config_reload_updates_defaults_without_replacing_session_choices() {
+    let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
+    let client = home.session().await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+    assert_eq!(meta().await["model"], json!("bench/one"));
+    assert_eq!(meta().await["effort"], json!("low"));
+
+    home.configure(r#"{"model":"bench/two","effort":"medium"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/two"));
+    assert_eq!(meta().await["effort"], json!("medium"));
+
+    client.call("session.update", json!({"model": "bench/two"})).await;
+    home.configure(r#"{"model":"bench/three","effort":"high"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/two"));
+    assert_eq!(meta().await["effort"], json!("high"));
+}
+
+#[tokio::test]
+async fn config_reload_clears_only_config_derived_defaults_when_removed() {
+    let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
+    let client = home.session().await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+
+    home.configure(r#"{"model":"bench/two"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/two"));
+    assert!(meta().await["effort"].is_null());
+
+    let id = client.session.id.clone();
+    home.ok(&["stop", id.as_str()]).await;
+    drop(client);
+    let client = home.attach(&id).await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+    assert!(meta().await["effort"].is_null());
+
+    client.call("session.update", json!({"effort": "medium"})).await;
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["effort"], json!("medium"));
+}
+
+#[tokio::test]
+async fn inherited_config_defaults_stay_reloadable_in_created_sessions() {
+    let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
+    let broker = home.broker().await;
+    let id = broker
+        .create(rholet_protocol::method::CreateParams {
+            cwd: Some(home.project().to_str().unwrap().to_owned()),
+            model: Some("bench/one".into()),
+            effort: Some("low".into()),
+            model_from_config: Some(true),
+            effort_from_config: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let client = home.attach(&id).await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+
+    let config_path = home.path("config/rholet/config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("model");
+    fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    client.call("config.reload", json!({})).await;
+    assert!(meta().await["model"].is_null());
+
+    home.configure(r#"{"model":"bench/two","effort":"medium"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/two"));
+    assert_eq!(meta().await["effort"], json!("medium"));
+}
+
+#[tokio::test]
+async fn config_reload_preserves_legacy_values_with_unknown_provenance() {
+    let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
+    let id = home.create().await;
+    home.ok(&["stop", id.as_str()]).await;
+
+    fn strip_provenance(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                object.remove("model_from_config");
+                object.remove("effort_from_config");
+                for value in object.values_mut() {
+                    strip_provenance(value);
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(strip_provenance),
+            _ => {}
+        }
+    }
+    let journal = home.paths().journal_file(&id);
+    let stripped = fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            strip_provenance(&mut value);
+            serde_json::to_string(&value).unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&journal, format!("{stripped}\n")).unwrap();
+
+    let client = home.attach(&id).await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+    assert_eq!(meta().await["model"], json!("bench/one"));
+    home.configure(r#"{"model":"bench/two","effort":"medium"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/one"));
+    assert_eq!(meta().await["effort"], json!("low"));
+}
+
+#[tokio::test]
 async fn exhausting_the_loop_step_limit_is_incomplete_instead_of_successful() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"agent-loop":{"config":{"max_steps":1}}}}"#,

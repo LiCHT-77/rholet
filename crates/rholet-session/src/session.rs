@@ -17,7 +17,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -31,10 +31,11 @@ pub struct Session {
     pub config: Mutex<Arc<Config>>,
     pub specs: Mutex<BTreeMap<String, PluginSpec>>,
     pub registry: Mutex<Registry>,
-    pub host: OnceLock<PluginHost>,
+    pub host: Mutex<Option<PluginHost>>,
     pub loading: tokio::sync::Mutex<()>,
+    pub reload_lock: tokio::sync::RwLock<()>,
     pub turn: Mutex<Option<ActiveTurn>>,
-    pub submissions: Mutex<(usize, CancellationToken)>,
+    pub submissions: Mutex<(usize, usize, CancellationToken)>,
     pub work: Notify,
     pub approvals: Mutex<HashMap<ApprovalId, ApprovalSlot>>,
     pub elicitations: Mutex<HashMap<ElicitationId, ElicitationSlot>>,
@@ -161,12 +162,26 @@ impl EventLane {
 
 struct SubmissionGuard {
     session: Arc<Session>,
+    active: bool,
+}
+
+impl SubmissionGuard {
+    fn activate(&mut self) {
+        if self.active {
+            return;
+        }
+        self.session.submissions.lock().unwrap().1 += 1;
+        self.active = true;
+    }
 }
 
 impl Drop for SubmissionGuard {
     fn drop(&mut self) {
         let mut submissions = self.session.submissions.lock().unwrap();
         submissions.0 = submissions.0.saturating_sub(1);
+        if self.active {
+            submissions.1 = submissions.1.saturating_sub(1);
+        }
     }
 }
 
@@ -191,20 +206,27 @@ impl Session {
     fn begin_submission(self: &Arc<Self>) -> (CancellationToken, SubmissionGuard) {
         let mut submissions = self.submissions.lock().unwrap();
         if submissions.0 == 0 {
-            submissions.1 = self.shutdown.child_token();
+            submissions.2 = self.shutdown.child_token();
         }
         submissions.0 += 1;
         (
-            submissions.1.clone(),
+            submissions.2.clone(),
             SubmissionGuard {
                 session: self.clone(),
+                active: false,
             },
         )
     }
 
     pub async fn prompt(self: &Arc<Self>, params: PromptParams) -> RpcResult<PromptResult> {
-        let (submit, _submission) = self.begin_submission();
+        let (submit, mut submission) = self.begin_submission();
         let cancelled = || ErrorObject::new(ErrorObject::CONFLICT, "the prompt was cancelled");
+        let reload = tokio::select! {
+            () = submit.cancelled() => return Err(cancelled()),
+            reload = self.reload_lock.read() => reload,
+        };
+        submission.activate();
+        drop(reload);
         let mut text = params.text;
         if text.starts_with('/') {
             self.activate_startup().await;
@@ -299,7 +321,7 @@ impl Session {
         }
         let submitting = {
             let submissions = self.submissions.lock().unwrap();
-            submissions.1.cancel();
+            submissions.2.cancel();
             submissions.0 > 0
         };
         let turn = self.turn.lock().unwrap().clone();
@@ -330,9 +352,17 @@ impl Session {
         self.hub
             .commit_if(|state| {
                 let title = title.filter(|t| state.meta.title.as_ref() != Some(t));
-                let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
-                let effort = effort.filter(|e| state.meta.effort.as_ref() != Some(e));
+                let model = model.filter(|m| {
+                    state.meta.model.as_ref() != Some(m) || state.meta.model_from_config != Some(false)
+                });
+                let effort = effort.filter(|e| {
+                    state.meta.effort.as_ref() != Some(e) || state.meta.effort_from_config != Some(false)
+                });
                 (title.is_some() || model.is_some() || effort.is_some()).then_some(Event::SessionUpdated {
+                    model_from_config: model.as_ref().map(|_| false),
+                    effort_from_config: effort.as_ref().map(|_| false),
+                    clear_model: false,
+                    clear_effort: false,
                     title,
                     model,
                     effort,

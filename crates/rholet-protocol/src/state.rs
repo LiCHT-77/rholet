@@ -14,6 +14,13 @@ pub struct SessionMeta {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Whether `model` came from configuration rather than a session-specific choice.
+    /// Absent in journals written before the distinction was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_from_config: Option<bool>,
+    /// Whether `effort` came from configuration rather than a session-specific choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_from_config: Option<bool>,
     #[serde(default)]
     pub parent: Option<SessionId>,
     #[serde(default)]

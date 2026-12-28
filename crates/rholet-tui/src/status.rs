@@ -159,6 +159,8 @@ mod tests {
                 title: None,
                 model: None,
                 effort: None,
+                model_from_config: None,
+                effort_from_config: None,
                 parent: None,
                 depth: 0,
             }),

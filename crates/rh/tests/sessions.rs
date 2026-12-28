@@ -91,7 +91,13 @@ async fn an_approval_survives_a_crash_and_the_turn_continues_with_the_answer() {
 #[tokio::test]
 async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
-    let broker = home.endpoint_with_file_size_limit(1).connect().await.unwrap();
+    const LIMIT_BLOCKS: usize = 2;
+    const LIMIT_BYTES: usize = LIMIT_BLOCKS * 512;
+    let broker = home
+        .endpoint_with_file_size_limit(LIMIT_BLOCKS)
+        .connect()
+        .await
+        .unwrap();
     let id = broker
         .create(rholet_protocol::method::CreateParams {
             cwd: Some(home.project().to_str().unwrap().to_owned()),
@@ -100,6 +106,21 @@ async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
         .await
         .unwrap();
     let session = broker.attach(id.as_str()).await.unwrap();
+
+    // Pad the journal so the prompt itself fits, while the next turn-scoped write
+    // crosses the exact byte limit. This keeps the failure point independent of the
+    // small amount of startup history written before the test can interact.
+    let prompt_event_len = 183;
+    let empty_title_update_len = 66;
+    let target_prompt_end = LIMIT_BYTES - 54;
+    let current_len = std::fs::metadata(home.paths().journal_file(&id)).unwrap().len() as usize;
+    let padding = (target_prompt_end - prompt_event_len).saturating_sub(current_len + empty_title_update_len);
+    session
+        .rpc
+        .call::<Value>("session.update", json!({"title": "t".repeat(padding)}))
+        .await
+        .unwrap();
+
     session
         .rpc
         .call::<Value>(

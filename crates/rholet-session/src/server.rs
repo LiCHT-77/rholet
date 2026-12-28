@@ -78,8 +78,9 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         registry: Default::default(),
         host: Default::default(),
         loading: Default::default(),
+        reload_lock: Default::default(),
         turn: Default::default(),
-        submissions: Mutex::new((0, CancellationToken::new())),
+        submissions: Mutex::new((0, 0, CancellationToken::new())),
         work: Notify::new(),
         approvals: Default::default(),
         elicitations: Default::default(),
@@ -97,30 +98,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
     });
     tokio::spawn(session.clone().publish_outputs(due));
     session.refresh_catalog()?;
-    let (model, effort) = session.hub.read(|s| {
-        (
-            s.meta
-                .model
-                .is_none()
-                .then(|| session.config().model.clone())
-                .flatten(),
-            s.meta
-                .effort
-                .is_none()
-                .then(|| session.config().effort.clone())
-                .flatten(),
-        )
-    });
-    if model.is_some() || effort.is_some() {
-        session
-            .hub
-            .commit(Event::SessionUpdated {
-                title: None,
-                model,
-                effort,
-            })
-            .map_err(|e| anyhow::anyhow!(e))?;
-    }
+    session.apply_config_defaults().map_err(|e| anyhow::anyhow!(e))?;
     let resumed = recover(&session);
     session.recover_execs();
 
@@ -341,6 +319,7 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
             done(json!({"cancelled": session.cancel(params.clear_queue).map_err(ErrorObject::internal)?}))
         }
         methods::UPDATE => done(session.update(parse_params(params)?)?),
+        methods::CONFIG_RELOAD => done(session.reload_config().await?),
         methods::WAIT => {
             let params: WaitParams = parse_params(params)?;
             let persistence_failure = |error: &str| {

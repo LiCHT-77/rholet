@@ -137,7 +137,14 @@ impl Connection {
         });
     }
 
-    pub fn create_session(&self, cwd: String, model: Option<String>, effort: Option<String>) {
+    pub fn create_session(
+        &self,
+        cwd: String,
+        model: Option<String>,
+        effort: Option<String>,
+        model_from_config: Option<bool>,
+        effort_from_config: Option<bool>,
+    ) {
         let (endpoint, messages) = (self.endpoint.clone(), self.messages.clone());
         tokio::spawn(async move {
             let created = async {
@@ -149,6 +156,8 @@ impl Connection {
                             cwd: Some(cwd),
                             model,
                             effort,
+                            model_from_config,
+                            effort_from_config,
                             ..Default::default()
                         })
                         .await?,
@@ -216,6 +225,17 @@ impl Connection {
                 .await
             {
                 Ok(_) => Message::Output(format!("model set to {model}")),
+                Err(e) => Message::Error(e.message),
+            };
+            let _ = messages.send(message);
+        });
+    }
+
+    pub fn reload_config(&self, rpc: &RpcClient) {
+        let (rpc, messages) = (rpc.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            let message = match rpc.call::<Value>(methods::CONFIG_RELOAD, Empty {}).await {
+                Ok(_) => Message::Output("configuration reloaded".into()),
                 Err(e) => Message::Error(e.message),
             };
             let _ = messages.send(message);
