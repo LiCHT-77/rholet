@@ -275,21 +275,17 @@ impl Session {
         }
 
         let config = self.config();
-        let (model, effort) = self.hub.read(|s| {
-            (
-                default_update(&s.meta.model, s.meta.model_from_config, &config.model),
-                default_update(&s.meta.effort, s.meta.effort_from_config, &config.effort),
-            )
-        });
-        if model.is_some() || effort.is_some() {
-            self.hub.commit(Event::SessionUpdated {
+        self.hub.commit_if(|s| {
+            let model = default_update(&s.meta.model, s.meta.model_from_config, &config.model);
+            let effort = default_update(&s.meta.effort, s.meta.effort_from_config, &config.effort);
+            (model.is_some() || effort.is_some()).then_some(Event::SessionUpdated {
                 model_from_config: model.as_ref().map(|_| true),
                 effort_from_config: effort.as_ref().map(|_| true),
                 title: None,
                 model,
                 effort,
-            })?;
-        }
+            })
+        })?;
         Ok(())
     }
 
