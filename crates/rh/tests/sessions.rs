@@ -425,6 +425,26 @@ async fn a_prompt_wakes_a_long_execution_without_stopping_it() {
 }
 
 #[tokio::test]
+async fn every_waiter_is_woken_when_an_execution_finishes() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client.prompt(r#"call bash {"command": "sleep 0.5"}"#).await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    let exec_id = client.state().execs[0].id.as_str().to_owned();
+    let other = home.attach(&id).await;
+
+    let params = || json!({"exec_id": exec_id, "timeout_ms": 2000});
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(client.call("exec.wait", params()), other.call("exec.wait", params()))
+    })
+    .await
+    .expect("both waiters finish before their timeout");
+    assert_eq!(first["reason"], "exited");
+    assert_eq!(second["reason"], "exited");
+}
+
+#[tokio::test]
 async fn a_timed_out_command_keeps_running_and_can_be_waited_for_later() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;

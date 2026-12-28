@@ -126,13 +126,13 @@ fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: s
             break;
         }
         process.output_bytes.fetch_add(read as u64, Ordering::Relaxed);
-        process.notify.notify_one();
+        process.notify.notify_waiters();
     }
     if process.active_pumps.fetch_sub(1, Ordering::AcqRel) == 1 {
         process.log.lock().unwrap().take();
     }
     let _ = done.send(());
-    process.notify.notify_one();
+    process.notify.notify_waiters();
 }
 
 fn group_alive(group: i32) -> bool {
@@ -371,7 +371,7 @@ impl Session {
             info.exit_signal = exit_signal;
             info.finished_at = Some(finished_at);
         }
-        process.notify.notify_one();
+        process.notify.notify_waiters();
     }
 
     pub async fn wait_exec(self: &Arc<Self>, params: ExecWaitParams) -> OpResult<ExecWaitResult> {
