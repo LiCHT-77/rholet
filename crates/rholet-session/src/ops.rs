@@ -1,4 +1,5 @@
 use crate::{
+    exec::ExecStart,
     session::{Connection, Session},
     telemetry::attrs,
 };
@@ -90,6 +91,14 @@ impl HostOps for Session {
                         _ => Ok(json!(self.run_tool(parse(args["call"].clone())?, &cancel).await?)),
                     }
                 }
+                "exec.start" => Ok(json!(self.start_exec(parse::<ExecStart>(args)?)?)),
+                "exec.wait" => Ok(json!(self.wait_exec(parse(args)?).await?)),
+                "exec.read" => Ok(json!(self.read_exec(parse(args)?)?)),
+                "exec.stop" => {
+                    let id = rholet_protocol::ExecId(text(&args, "exec_id")?);
+                    Ok(json!(self.stop_exec(&id)?))
+                }
+                "exec.list" => Ok(self.list_execs()),
                 "model.complete" => {
                     let mut args = args;
                     let turn_id = args

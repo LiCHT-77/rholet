@@ -1,3 +1,4 @@
+mod exec;
 mod hub;
 mod ops;
 mod plugins;

@@ -137,7 +137,16 @@ impl Session {
             },
         };
         let (status, content) = if cancel.is_cancelled() {
-            message(ToolStatus::Cancelled, "cancelled by the user")
+            // A tool that notices cancellation may still return the output it captured while
+            // stopping its work. Keep that result instead of discarding the evidence of what ran.
+            let empty_or_aborted = content
+                .iter()
+                .all(|block| matches!(block, Block::Text { text } if text.is_empty() || text == "aborted"));
+            if empty_or_aborted {
+                message(ToolStatus::Cancelled, "cancelled by the user")
+            } else {
+                (ToolStatus::Cancelled, content)
+            }
         } else {
             (status, content)
         };

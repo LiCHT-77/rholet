@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rholet_protocol::SessionId;
+use rholet_protocol::{ExecId, SessionId};
 use std::{
     env, fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -66,6 +66,12 @@ impl Paths {
     }
     pub fn telemetry_file(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join("telemetry.jsonl")
+    }
+    pub fn execs_dir(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join("execs")
+    }
+    pub fn exec_log_file(&self, id: &SessionId, exec_id: &ExecId) -> PathBuf {
+        self.execs_dir(id).join(format!("{}.log", exec_id.as_str()))
     }
     pub fn lock_file(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join("lock")

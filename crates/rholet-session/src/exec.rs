@@ -1,0 +1,513 @@
+use crate::session::Session;
+use rholet_plugin::{PluginError, host::OpResult};
+use rholet_protocol::{
+    Event, Exec, ExecId, ExecStatus,
+    method::{ExecOutput, ExecReadParams, ExecWaitParams, ExecWaitReason, ExecWaitResult},
+    now_ms,
+};
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::OpenOptionsExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+const TERM_GRACE: Duration = Duration::from_secs(2);
+const PIPE_GRACE: Duration = Duration::from_millis(300);
+const DEFAULT_WAIT_MS: u64 = 30_000;
+const DEFAULT_READ_BYTES: usize = 64 * 1024;
+const MAX_READ_BYTES: usize = 1024 * 1024;
+
+pub struct ExecProcess {
+    info: Mutex<Exec>,
+    log: Mutex<Option<File>>,
+    output_bytes: AtomicU64,
+    notify: Notify,
+    stop_requested: AtomicBool,
+    active_pumps: AtomicUsize,
+    group: i32,
+}
+
+impl ExecProcess {
+    fn new(info: Exec, log: File) -> Self {
+        Self {
+            info: Mutex::new(info),
+            log: Mutex::new(Some(log)),
+            output_bytes: AtomicU64::new(0),
+            notify: Notify::new(),
+            stop_requested: AtomicBool::new(false),
+            active_pumps: AtomicUsize::new(2),
+            group: 0,
+        }
+    }
+
+    fn recovered(info: Exec) -> Self {
+        let output_bytes = std::fs::metadata(&info.log_path).map_or(0, |meta| meta.len());
+        let group = info.pid as i32;
+        Self {
+            info: Mutex::new(info),
+            log: Mutex::new(None),
+            output_bytes: AtomicU64::new(output_bytes),
+            notify: Notify::new(),
+            stop_requested: AtomicBool::new(false),
+            active_pumps: AtomicUsize::new(0),
+            group,
+        }
+    }
+
+    fn info(&self) -> Exec {
+        self.info.lock().unwrap().clone()
+    }
+
+    fn running(&self) -> bool {
+        self.info.lock().unwrap().status == ExecStatus::Running
+    }
+
+    fn output_len(&self) -> u64 {
+        self.output_bytes.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ExecStart {
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    shell: Option<String>,
+    cwd: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+fn display_command(start: &ExecStart) -> String {
+    match (&start.command, &start.shell) {
+        (Some(command), None) => std::iter::once(command.clone())
+            .chain(start.args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" "),
+        (None, Some(shell)) => shell.clone(),
+        _ => String::new(),
+    }
+}
+
+fn resolve_cwd(base: &Path, cwd: Option<&str>) -> PathBuf {
+    match cwd {
+        Some(cwd) => {
+            let path = PathBuf::from(cwd);
+            if path.is_absolute() { path } else { base.join(path) }
+        }
+        None => base.to_owned(),
+    }
+}
+
+fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: std::sync::mpsc::Sender<()>) {
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let read = pipe.read(&mut buffer).unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        if let Some(log) = process.log.lock().unwrap().as_mut()
+            && log.write_all(&buffer[..read]).is_err()
+        {
+            break;
+        }
+        process.output_bytes.fetch_add(read as u64, Ordering::Relaxed);
+        process.notify.notify_one();
+    }
+    if process.active_pumps.fetch_sub(1, Ordering::AcqRel) == 1 {
+        process.log.lock().unwrap().take();
+    }
+    let _ = done.send(());
+    process.notify.notify_one();
+}
+
+fn group_alive(group: i32) -> bool {
+    Pid::from_raw(group).is_some_and(|pid| test_kill_process_group(pid).is_ok())
+}
+
+fn monitor(
+    mut child: Child,
+    process: Arc<ExecProcess>,
+    session: Weak<Session>,
+    exec_id: ExecId,
+    done: std::sync::mpsc::Receiver<()>,
+) {
+    let status = child.wait();
+    // The execution owns the whole process group, not just the shell or command that started it.
+    // A command can therefore put work in the background without losing logging or cleanup.
+    while group_alive(process.group) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Once the group is empty its pipes are closed too. Give the pump threads a brief chance to
+    // flush what they already read.
+    for _ in 0..2 {
+        if done.recv_timeout(PIPE_GRACE).is_err() {
+            break;
+        }
+    }
+    let stop = process.stop_requested.load(Ordering::Relaxed);
+    let (code, signal) = match status {
+        Ok(status) => (status.code(), status.signal()),
+        Err(_) => (None, None),
+    };
+    if let Some(session) = session.upgrade() {
+        session.finish_exec(
+            &exec_id,
+            if stop {
+                ExecStatus::Stopped
+            } else {
+                ExecStatus::Exited
+            },
+            code,
+            signal,
+        );
+    }
+}
+
+fn kill_group(group: i32, signal: Signal) {
+    if let Some(pid) = Pid::from_raw(group) {
+        let _ = kill_process_group(pid, signal);
+    }
+}
+
+fn finish_reason(exec: &Exec) -> Option<ExecWaitReason> {
+    match exec.status {
+        ExecStatus::Running => None,
+        ExecStatus::Exited => Some(ExecWaitReason::Exited),
+        ExecStatus::Stopped => Some(ExecWaitReason::Stopped),
+        ExecStatus::Interrupted => Some(ExecWaitReason::Interrupted),
+    }
+}
+
+fn read_exact_at(file: &mut File, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    file.seek(SeekFrom::Start(offset))?;
+    let mut read = 0;
+    while read < len {
+        let n = file.read(&mut bytes[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    bytes.truncate(read);
+    Ok(bytes)
+}
+
+impl Session {
+    pub fn recover_execs(self: &Arc<Self>) {
+        let execs = self.hub.read(|state| state.execs.clone());
+        for exec in execs {
+            let running = exec.status == ExecStatus::Running;
+            let id = exec.id.clone();
+            self.execs
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Arc::new(ExecProcess::recovered(exec)));
+            if running {
+                // The output pump stopped with the previous session process. Whether the command
+                // itself still runs is unknown, so the durable record ends here instead of pretending
+                // that later output is being captured.
+                self.finish_exec(&id, ExecStatus::Interrupted, None, None);
+            }
+        }
+    }
+
+    pub fn exec_process(&self, id: &ExecId) -> OpResult<Arc<ExecProcess>> {
+        self.execs
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| PluginError::new(format!("there is no exec {id}")))
+    }
+
+    pub fn start_exec(self: &Arc<Self>, start: ExecStart) -> OpResult<Exec> {
+        if start.command.is_some() == start.shell.is_some() {
+            return Err(PluginError::new("pass either `command` or `shell`"));
+        }
+        let session_id = self.hub.read(|s| s.meta.id.clone());
+        let exec_id = ExecId::generate();
+        let dir = self.paths.execs_dir(&session_id);
+        std::fs::create_dir_all(&dir).map_err(PluginError::from)?;
+        let log_path = self.paths.exec_log_file(&session_id, &exec_id);
+        let log = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&log_path)
+            .map_err(PluginError::from)?;
+        let base = PathBuf::from(self.hub.read(|s| s.meta.cwd.clone()));
+        let cwd = resolve_cwd(&base, start.cwd.as_deref());
+        let display = display_command(&start);
+        let mut command = match (&start.command, &start.shell) {
+            (Some(program), None) => {
+                let mut command = Command::new(program);
+                command.args(&start.args);
+                command
+            }
+            (None, Some(script)) => {
+                let mut command = Command::new("/bin/sh");
+                command.arg("-c").arg(script);
+                command
+            }
+            _ => unreachable!(),
+        };
+        let mut child = command
+            .current_dir(&cwd)
+            .envs(&start.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| PluginError::new(format!("cannot start {display}: {e}")))?;
+        let pid = child.id();
+        let info = Exec {
+            id: exec_id.clone(),
+            pid,
+            command: display,
+            cwd: cwd.to_string_lossy().into_owned(),
+            log_path: log_path.to_string_lossy().into_owned(),
+            status: ExecStatus::Running,
+            exit_code: None,
+            exit_signal: None,
+            started_at: now_ms(),
+            finished_at: None,
+        };
+        let mut process = ExecProcess::new(info.clone(), log);
+        process.group = pid as i32;
+        let process = Arc::new(process);
+        self.execs
+            .lock()
+            .unwrap()
+            .insert(exec_id.clone(), process.clone());
+        if let Err(error) = self.hub.commit(Event::ExecStarted { exec: info.clone() }) {
+            self.execs.lock().unwrap().remove(&exec_id);
+            if let Some(pid) = Pid::from_raw(pid as i32) {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PluginError::new(error));
+        }
+
+        let (done, finished) = std::sync::mpsc::channel();
+        for pipe in [
+            child
+                .stdout
+                .take()
+                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            thread::spawn({
+                let (process, done) = (process.clone(), done.clone());
+                move || pump(pipe, process, done)
+            });
+        }
+        drop(done);
+        thread::spawn({
+            let (process, session, exec_id) = (process.clone(), Arc::downgrade(self), exec_id.clone());
+            move || monitor(child, process, session, exec_id, finished)
+        });
+        Ok(info)
+    }
+
+    pub fn finish_exec(
+        &self,
+        id: &ExecId,
+        status: ExecStatus,
+        exit_code: Option<i32>,
+        exit_signal: Option<i32>,
+    ) {
+        let Some(process) = self.execs.lock().unwrap().get(id).cloned() else {
+            return;
+        };
+        let finished_at = now_ms();
+        if process.info.lock().unwrap().status.is_finished() {
+            return;
+        }
+        if self
+            .hub
+            .commit(Event::ExecFinished {
+                exec_id: id.clone(),
+                status,
+                exit_code,
+                exit_signal,
+                finished_at,
+            })
+            .is_err()
+        {
+            return;
+        }
+        {
+            let mut info = process.info.lock().unwrap();
+            if info.status.is_finished() {
+                return;
+            }
+            info.status = status;
+            info.exit_code = exit_code;
+            info.exit_signal = exit_signal;
+            info.finished_at = Some(finished_at);
+        }
+        process.notify.notify_one();
+    }
+
+    pub async fn wait_exec(self: &Arc<Self>, params: ExecWaitParams) -> OpResult<ExecWaitResult> {
+        let process = self.exec_process(&params.exec_id)?;
+        let prompt = self.hub.wait_for(|state| (!state.queue.is_empty()).then_some(()));
+        tokio::pin!(prompt);
+        let timeout = tokio::time::sleep(Duration::from_millis(
+            params.timeout_ms.unwrap_or(DEFAULT_WAIT_MS),
+        ));
+        tokio::pin!(timeout);
+        let result = loop {
+            let info = process.info();
+            if let Some(reason) = finish_reason(&info) {
+                break (info, reason);
+            }
+            if params.offset.is_some_and(|offset| process.output_len() > offset) {
+                break (info, ExecWaitReason::Output);
+            }
+            tokio::select! {
+                _ = process.notify.notified() => continue,
+                _ = &mut prompt => break (process.info(), ExecWaitReason::Prompt),
+                _ = &mut timeout => break (process.info(), ExecWaitReason::Timeout),
+            }
+        };
+        let (info, reason) = result;
+        let (info, reason) = if matches!(reason, ExecWaitReason::Prompt | ExecWaitReason::Timeout) {
+            let current = process.info();
+            finish_reason(&current).map_or((info, reason), |finished| (current, finished))
+        } else {
+            (info, reason)
+        };
+        Ok(ExecWaitResult { exec: info, reason })
+    }
+
+    pub fn read_exec(&self, params: ExecReadParams) -> OpResult<ExecOutput> {
+        let process = self.exec_process(&params.exec_id)?;
+        let info = process.info();
+        let path = PathBuf::from(&info.log_path);
+        let total = std::fs::metadata(&path).map_or_else(
+            |_| process.output_len(),
+            |meta| meta.len().max(process.output_len()),
+        );
+        let start = params.offset.unwrap_or(0).min(total);
+        let end = total;
+        let max = params
+            .max_output
+            .unwrap_or(DEFAULT_READ_BYTES)
+            .clamp(1, MAX_READ_BYTES);
+        let pending = end - start;
+        let mut file = File::open(&path).map_err(PluginError::from)?;
+        let (text, truncated) = if pending <= max as u64 {
+            let bytes = read_exact_at(&mut file, start, pending as usize).map_err(PluginError::from)?;
+            (String::from_utf8_lossy(&bytes).into_owned(), false)
+        } else {
+            let head_len = max / 2;
+            let tail_len = max - head_len;
+            let head = read_exact_at(&mut file, start, head_len).map_err(PluginError::from)?;
+            let tail_start = end.saturating_sub(tail_len as u64);
+            let tail = read_exact_at(&mut file, tail_start, tail_len).map_err(PluginError::from)?;
+            let omitted = pending - head_len as u64 - tail_len as u64;
+            let marker = format!(
+                "\n(... {omitted} bytes omitted; the full output is in {} ...)\n",
+                info.log_path
+            );
+            (
+                format!(
+                    "{}{}{}",
+                    String::from_utf8_lossy(&head),
+                    marker,
+                    String::from_utf8_lossy(&tail)
+                ),
+                true,
+            )
+        };
+        Ok(ExecOutput {
+            text,
+            offset: start,
+            next_offset: end,
+            total_bytes: total,
+            truncated,
+        })
+    }
+
+    pub fn stop_exec(&self, id: &ExecId) -> OpResult<Exec> {
+        let process = self.exec_process(id)?;
+        if !process.running() {
+            return Ok(process.info());
+        }
+        process.stop_requested.store(true, Ordering::Relaxed);
+        kill_group(process.group, Signal::TERM);
+        let delayed = process.clone();
+        thread::spawn(move || {
+            thread::sleep(TERM_GRACE);
+            if delayed.running() {
+                kill_group(delayed.group, Signal::KILL);
+            }
+        });
+        Ok(process.info())
+    }
+
+    pub async fn stop_execs(&self) {
+        let ids: Vec<_> = self
+            .execs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, process)| process.running())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.stop_exec(&id);
+        }
+        for _ in 0..30 {
+            if !self
+                .execs
+                .lock()
+                .unwrap()
+                .values()
+                .any(|process| process.running())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tracing::warn!("some execs did not stop before the session ended");
+    }
+
+    pub fn list_execs(&self) -> serde_json::Value {
+        let mut execs: Vec<_> = self
+            .execs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|process| process.info())
+            .collect();
+        execs.sort_by_key(|exec| exec.started_at);
+        json!(execs)
+    }
+}

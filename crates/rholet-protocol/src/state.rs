@@ -1,4 +1,4 @@
-use crate::{ApprovalId, CallId, ElicitationId, MessageId, NoticeId, PromptId, SessionId, TurnId};
+use crate::{ApprovalId, CallId, ElicitationId, ExecId, MessageId, NoticeId, PromptId, SessionId, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -146,6 +146,42 @@ pub struct ToolRun {
     pub content: Vec<Block>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecStatus {
+    Running,
+    Exited,
+    Stopped,
+    /// The session process lost the execution before it could observe its end, usually because
+    /// the session itself stopped unexpectedly. The log up to that point remains on disk.
+    Interrupted,
+}
+
+impl ExecStatus {
+    pub fn is_finished(self) -> bool {
+        self != Self::Running
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Exec {
+    pub id: ExecId,
+    pub pid: u32,
+    /// The command or shell script shown to users. Environment variables are deliberately not
+    /// recorded because they commonly contain secrets.
+    pub command: String,
+    pub cwd: String,
+    pub log_path: String,
+    pub status: ExecStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_signal: Option<i32>,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub id: ApprovalId,
@@ -280,6 +316,8 @@ pub struct SessionState {
     pub persistence_error: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolRun>,
+    #[serde(default)]
+    pub execs: Vec<Exec>,
     pub approvals: Vec<Approval>,
     #[serde(default)]
     pub elicitations: Vec<Elicitation>,

@@ -55,6 +55,14 @@ fn report_body(snapshot: &Snapshot) -> String {
                 .unwrap_or("approval required");
             body("blocked", Some(("kind", "permission")), Some(message))
         }
+        SessionStatus::WaitingInput => {
+            let message = state
+                .elicitations
+                .first()
+                .map(|elicitation| elicitation.message.as_str())
+                .unwrap_or("input required");
+            body("blocked", Some(("kind", "input")), Some(message))
+        }
         SessionStatus::Running => body("working", None, Some(&working_message(state))),
         SessionStatus::Failed => body(
             "error",

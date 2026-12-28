@@ -330,6 +330,17 @@
     connect: async (id) => new SessionConnection(await op("sessions.connect", { session_id: id })),
   };
 
+
+  const exec = {
+    start: (options) => op("exec.start", options),
+    wait: (execId, { timeoutMs, offset, signal } = {}) =>
+      op("exec.wait", { exec_id: execId, timeout_ms: timeoutMs, offset }, signal),
+    read: (execId, { offset, maxOutput, signal } = {}) =>
+      op("exec.read", { exec_id: execId, offset, max_output: maxOutput }, signal),
+    stop: (execId) => op("exec.stop", { exec_id: execId }),
+    list: () => op("exec.list"),
+  };
+
   const createApi = (info) => {
     const session = Object.freeze({
       ...info.session,
@@ -362,6 +373,7 @@
       model,
       fs,
       process,
+      exec,
       http,
       sessions,
       accounts: {

@@ -86,6 +86,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         streams: Default::default(),
         outputs: Default::default(),
         connections: Default::default(),
+        execs: Default::default(),
         event_lanes: Default::default(),
         context_cover: Default::default(),
         flushes,
@@ -121,6 +122,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
             .map_err(|e| anyhow::anyhow!(e))?;
     }
     let resumed = recover(&session);
+    session.recover_execs();
 
     create_runtime_dir(&session.paths.runtime_dir)?;
     let socket = session.paths.socket_file(id);
@@ -221,11 +223,12 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
             () = shutdown.cancelled() => break,
         }
     }
-    session.hub.freeze();
     shutdown.cancel();
-    session.unload_all().await;
     turns.abort();
+    session.unload_all().await;
     session.stop_children().await;
+    session.stop_execs().await;
+    session.hub.freeze();
     let _ = fs::remove_file(
         session
             .paths
@@ -451,6 +454,27 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
         methods::TOOL_LIST => {
             session.activate_for_turn().await;
             done(session.tool_definitions())
+        }
+        methods::EXEC_LIST => done(session.list_execs()),
+        methods::EXEC_WAIT => {
+            let result = session
+                .wait_exec(parse_params(params)?)
+                .await
+                .map_err(|e| ErrorObject::internal(e.message))?;
+            done(result)
+        }
+        methods::EXEC_READ => {
+            let result = session
+                .read_exec(parse_params(params)?)
+                .map_err(|e| ErrorObject::internal(e.message))?;
+            done(result)
+        }
+        methods::EXEC_STOP => {
+            let params: rholet_protocol::method::ExecParams = parse_params(params)?;
+            let result = session
+                .stop_exec(&params.exec_id)
+                .map_err(|e| ErrorObject::internal(e.message))?;
+            done(result)
         }
         methods::MODEL_LIST => done(session.models().await),
         methods::PLUGIN_LIST => done(session.hub.read(|s| s.plugins.clone())),

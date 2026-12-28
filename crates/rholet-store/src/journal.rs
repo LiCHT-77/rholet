@@ -227,6 +227,13 @@ pub fn compact_events(state: &SessionState, seq: u64, at: u64) -> Vec<EventEnvel
     events.extend(state.tools.iter().cloned().map(|run| Event::ToolStarted { run }));
     events.extend(
         state
+            .execs
+            .iter()
+            .cloned()
+            .map(|exec| Event::ExecStarted { exec }),
+    );
+    events.extend(
+        state
             .approvals
             .iter()
             .cloned()

@@ -487,7 +487,7 @@ async fn the_file_tools_edit_search_and_explain_mistakes() {
     assert!(
         call(r#"call bash {"command": "sleep 9", "timeout_seconds": 1}"#)
             .await
-            .contains("timed out after 1s")
+            .contains("still running as exec")
     );
 }
 
@@ -880,7 +880,9 @@ async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() 
     let tools = names(client.call("tool.list", json!({})).await);
     assert_eq!(
         tools,
-        ["ask_user", "bash", "edit", "glob", "grep", "ls", "read", "write"]
+        [
+            "ask_user", "bash", "edit", "exec", "glob", "grep", "ls", "read", "write"
+        ]
     );
     client.call("plugin.disable", json!({"name": "tools"})).await;
     client.call("plugin.enable", json!({"name": "subagent"})).await;
@@ -949,7 +951,7 @@ async fn shell_hooks_refuse_rewrite_and_observe() {
     );
     assert_eq!(
         client.ask(r#"call bash {"command": "echo fine"}"#).await,
-        "done: fine\n"
+        "done: fine\n(exit code 0)"
     );
     assert_eq!(client.ask("shout").await, "echo: SHOUT");
     eventually("the hook saw every turn", async || {
