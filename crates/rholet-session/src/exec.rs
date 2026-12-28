@@ -320,15 +320,26 @@ impl Session {
         let base = PathBuf::from(self.hub.read(|s| s.meta.cwd.clone()));
         let cwd = resolve_cwd(&base, start.cwd.as_deref());
         let display = display_command(&start);
+        // Keep the real command behind a one-byte stdin gate. The session can then commit
+        // ExecStarted before any user code runs, rather than spawning a crash window first.
         let mut command = match (&start.command, &start.shell) {
             (Some(program), None) => {
-                let mut command = Command::new(program);
-                command.args(&start.args);
+                let mut command = Command::new("/bin/sh");
+                command
+                    .arg("-c")
+                    .arg("IFS= read -r _; exec \"$@\"")
+                    .arg("rholet-exec")
+                    .arg(program)
+                    .args(&start.args);
                 command
             }
             (None, Some(script)) => {
                 let mut command = Command::new("/bin/sh");
-                command.arg("-c").arg(script);
+                command
+                    .arg("-c")
+                    .arg("IFS= read -r _; exec /bin/sh -c \"$1\"")
+                    .arg("rholet-exec")
+                    .arg(script);
                 command
             }
             _ => unreachable!(),
@@ -336,7 +347,7 @@ impl Session {
         let mut child = command
             .current_dir(&cwd)
             .envs(&start.env)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
@@ -371,6 +382,11 @@ impl Session {
             let _ = child.kill();
             let _ = child.wait();
             return Err(PluginError::new(error));
+        }
+        if let Some(mut gate) = child.stdin.take() {
+            // A write error means the wrapper died before it could start the command; the monitor
+            // records that exit normally. Dropping the gate closes the pipe either way.
+            let _ = gate.write_all(b"\n");
         }
 
         let (done, finished) = std::sync::mpsc::channel();
