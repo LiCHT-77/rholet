@@ -45,8 +45,8 @@ export class Prompts {
 
   async refresh() {
     const { server } = this;
-    const prompts = server.offers.prompts ? await server.list("prompts/list", "prompts") : [];
     this.clear();
+    const prompts = server.offers.prompts ? await server.list("prompts/list", "prompts") : [];
     const taken = new Set(server.rholet.commands.list().map((command) => command.name));
     for (const prompt of prompts) {
       const name = `${server.name}:${prompt.name}`.replace(/\s+/g, "_");

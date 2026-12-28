@@ -6,7 +6,7 @@ import { Watch, registerResourceTools } from "./resources";
 import { Server, SignInRequired } from "./server";
 import { SKILLS, Skills, registerSkillTools } from "./skills";
 import { TASKS, Tasks } from "./tasks";
-import { Tools, safeNames } from "./tools";
+import { ToolNames, Tools, safeNames } from "./tools";
 
 const MAX_INSTRUCTIONS = 4000;
 
@@ -43,6 +43,7 @@ const CAPABILITIES = { elicitation: { form: {}, url: {} }, extensions: { [TASKS]
 export default definePlugin((rholet) => {
   const servers = new Map<string, Server>();
   const tools = new Map<string, Tools>();
+  const toolNames = new ToolNames();
   const prompts = new Map<string, Prompts>();
   const watches = new Map<string, Watch>();
   const changed = new Set<string>();
@@ -80,6 +81,7 @@ export default definePlugin((rholet) => {
           return result.resultType === "task" ? tasks.follow(server, watch, tool, result, options) : result;
         },
         labels.get(name)!,
+        toolNames,
       ),
       prompts: new Prompts(server),
       watch,
