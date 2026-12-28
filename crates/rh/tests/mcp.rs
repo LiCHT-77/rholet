@@ -345,6 +345,111 @@ async fn a_deny_rule_and_configured_transport_headers_keep_working() {
 }
 
 #[tokio::test]
+async fn a_collision_that_appears_later_does_not_steal_a_denied_tool_name() {
+    let version = std::sync::Arc::new(AtomicUsize::new(1));
+    let current = version.clone();
+    let stub = Stub::modern(json!({"tools": {"listChanged": true}}), move |ask| {
+        match ask.rpc() {
+            "tools/list" => {
+                let mut tools = vec![tool("delete.all")];
+                if current.load(Ordering::SeqCst) == 2 {
+                    tools.push(tool("delete_all"));
+                }
+                json!({"tools": tools}).into()
+            }
+            "tools/call" => text(ask.params()["name"].as_str().unwrap()),
+            "subscriptions/listen" => Answer::Stream,
+            _ => not_found(),
+        }
+    })
+    .await;
+    let home = Home::new("").await;
+    let extra = json!({"plugins": {
+        "permissions": {"config": {"mode": "auto", "deny": ["mcp__my_stub__delete_all"]}},
+        "mcp": {"config": {"servers": {"my.stub": {"url": format!("{}/mcp", stub.url)}}}},
+    }});
+    home.configure(&extra.to_string());
+    let mut client = home.session().await;
+    let denied = client.ask("call mcp__my_stub__delete_all {}").await;
+    assert!(denied.contains("a deny rule matches"), "{denied}");
+
+    stub.wait_for("subscriptions/listen", 1).await;
+    version.store(2, Ordering::SeqCst);
+    stub.notify("notifications/tools/list_changed", json!({}));
+    stub.wait_for("tools/list", 2).await;
+    eventually("both tools are registered", async || {
+        command(&client, "/mcp").await.contains("2 tools")
+    })
+    .await;
+    client.ask("hi").await;
+    let request = home.model.request(home.model.count() - 1);
+    let hashed = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .find(|name| name.starts_with("mcp__my_stub__delete_all_"))
+        .expect("the colliding tool carries a hash")
+        .to_owned();
+    let denied = client.ask("call mcp__my_stub__delete_all {}").await;
+    assert!(denied.contains("a deny rule matches"), "{denied}");
+    let answer = client.ask(&format!("call {hashed} {{}}")).await;
+    assert_eq!(answer, "done: delete_all");
+}
+
+#[tokio::test]
+async fn colliding_names_from_two_servers_keep_their_own_targets() {
+    let one = Stub::modern(json!({"tools": {}}), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("act")]}).into(),
+        "tools/call" => text("one"),
+        _ => not_found(),
+    })
+    .await;
+    let two = Stub::modern(json!({"tools": {}}), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("act")]}).into(),
+        "tools/call" => text("two"),
+        _ => not_found(),
+    })
+    .await;
+    let prefix = "a".repeat(70);
+    let first = format!("{prefix}x");
+    let second = format!("{prefix}y");
+    let mut servers = serde_json::Map::new();
+    servers.insert(first.clone(), json!({"url": format!("{}/mcp", one.url)}));
+    servers.insert(second.clone(), json!({"url": format!("{}/mcp", two.url)}));
+    let home = home(Value::Object(servers)).await;
+    let mut client = home.session().await;
+    client.ask("hi").await;
+    let names = |home: &Home| {
+        let mut names: Vec<String> = home.model.request(0)["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .filter(|name| name.starts_with("mcp__"))
+            .collect();
+        names.sort();
+        names
+    };
+    let names = names(&home);
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_ne!(names[0], names[1], "{names:?}");
+
+    let mut answers = Vec::new();
+    for name in &names {
+        answers.push((name.clone(), client.ask(&format!("call {name} {{}}")).await));
+    }
+    let mut targets: Vec<_> = answers.iter().map(|(_, answer)| answer.as_str()).collect();
+    targets.sort();
+    assert_eq!(targets, ["done: one", "done: two"]);
+
+    command(&client, &format!("/mcp reconnect {first}")).await;
+    for (name, answer) in answers {
+        assert_eq!(client.ask(&format!("call {name} {{}}")).await, answer);
+    }
+}
+
+#[tokio::test]
 async fn a_server_that_refuses_to_list_prompts_keeps_its_tools() {
     let stub = Stub::modern(json!({"tools": {}, "prompts": {}}), |ask| match ask.rpc() {
         "tools/list" => json!({"tools": [tool("hi")]}).into(),
@@ -435,6 +540,44 @@ async fn prompts_become_commands_that_ask_for_what_is_missing() {
     );
     let completion = &stub.asked("completion/complete")[0];
     assert_eq!(completion.params()["context"]["arguments"]["file"], "a b.rs");
+}
+
+#[tokio::test]
+async fn a_failed_prompt_list_after_reconnect_removes_the_old_commands() {
+    let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed = failing.clone();
+    let stub = Stub::modern(json!({"prompts": {}}), move |ask| match ask.rpc() {
+        "prompts/list" if failed.load(Ordering::SeqCst) => {
+            Answer::Error(json!({"code": -32000, "message": "not now"}))
+        }
+        "prompts/list" => json!({"prompts": [{"name": "review"}]}).into(),
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    let has_review = async |client: &Client| {
+        client
+            .call("command.list", json!({}))
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "stub:review")
+    };
+    eventually("the prompt is a command", async || has_review(&client).await).await;
+
+    failing.store(true, Ordering::SeqCst);
+    command(&client, "/mcp reconnect stub").await;
+    eventually("the stale command is removed", async || {
+        !has_review(&client).await
+    })
+    .await;
+    client
+        .until(|event| {
+            matches!(event, Event::Notice { notice } if notice.text.contains("does not list its prompts: not now"))
+        })
+        .await;
 }
 
 #[tokio::test]

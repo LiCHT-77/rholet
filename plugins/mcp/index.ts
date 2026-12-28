@@ -7,7 +7,7 @@ import { Watch, registerResourceTools } from "./resources";
 import { type RequestOptions, Server, SignInRequired } from "./server";
 import { SKILLS, Skills, registerSkillTools } from "./skills";
 import { TASKS, Tasks } from "./tasks";
-import { Tools, safeNames } from "./tools";
+import { ToolNames, Tools, safeNames } from "./tools";
 
 const MAX_INSTRUCTIONS = 4000;
 
@@ -43,6 +43,7 @@ const readConfig = (rholet: Rholet, config: any): McpServer => ({
 export default definePlugin((rholet) => {
   const servers = new Map<string, Server>();
   const tools = new Map<string, Tools>();
+  const toolNames = new ToolNames();
   const prompts = new Map<string, Prompts>();
   const watches = new Map<string, Watch>();
   const changed = new Set<string>();
@@ -98,7 +99,7 @@ export default definePlugin((rholet) => {
     const server = new Server(rholet, name, config, capabilities);
     const watch = new Watch(server);
     const own = {
-      tools: new Tools(server, callForModel, labels.get(name)!),
+      tools: new Tools(server, callForModel, labels.get(name)!, toolNames),
       prompts: new Prompts(server),
       watch,
     };

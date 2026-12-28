@@ -10,24 +10,43 @@ const hash = (text: string) => {
   return (value >>> 0).toString(36);
 };
 
+const cleanName = (name: string, limit: number) => name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, limit);
+
 /**
- * Names that models accept, by the original ones. Permission rules and hooks use the result, so a name is only
- * cleaned up and cut. When that makes several the same, all but one carry a hash: the one that needed no change or
- * the first in alphabetical order.
+ * Gives original tool names model-safe public names. An assignment is never reused for another
+ * original during the session, so a collision that appears later cannot rename an existing tool
+ * out from under its permission rules or make one public name change servers.
  */
-export const safeNames = (names: string[], limit = Infinity) => {
-  const clean = (name: string) => name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, limit);
-  const isChanged = (name: string) => Number(clean(name) !== name);
-  const safe = new Map<string, string>();
-  const taken = new Set<string>();
-  for (const name of [...names].sort((a, b) => isChanged(a) - isChanged(b) || (a < b ? -1 : 1))) {
-    const suffix = `_${hash(name)}`;
-    const chosen = taken.has(clean(name)) ? `${clean(name).slice(0, limit - suffix.length)}${suffix}` : clean(name);
-    taken.add(chosen);
-    safe.set(name, chosen);
+export class ToolNames {
+  readonly #assigned = new Map<string, string>();
+  readonly #owners = new Map<string, string>();
+
+  names(names: string[], limit = Infinity) {
+    const isChanged = (name: string) => Number(cleanName(name, limit) !== name);
+    const safe = new Map<string, string>();
+    for (const name of [...names].sort((a, b) => isChanged(a) - isChanged(b) || (a < b ? -1 : 1))) {
+      const existing = this.#assigned.get(name);
+      if (existing !== undefined) {
+        safe.set(name, existing);
+        continue;
+      }
+      const base = cleanName(name, limit);
+      let chosen = base;
+      for (let attempt = 0; this.#owners.has(chosen); attempt++) {
+        const salt = attempt === 0 ? name : `${name}:${attempt}`;
+        const suffix = `_${hash(salt)}`;
+        chosen = `${base.slice(0, Math.max(0, limit - suffix.length))}${suffix}`;
+      }
+      this.#assigned.set(name, chosen);
+      this.#owners.set(chosen, name);
+      safe.set(name, chosen);
+    }
+    return safe;
   }
-  return safe;
-};
+}
+
+/** Names that models accept, by the original ones, for a fixed set that needs no stable identity. */
+export const safeNames = (names: string[], limit = Infinity) => new ToolNames().names(names, limit);
 
 export const toOutput = (rholet: Rholet, tool: any, result: any): ToolOutput => {
   const content = (result.content ?? []).map(toBlock);
@@ -60,6 +79,7 @@ export class Tools {
     readonly call: CallTool,
     /** The server's part of the tool names. */
     readonly label: string,
+    readonly names: ToolNames,
   ) {}
 
   #fullName = (tool: any) => `mcp__${this.label}__${tool.name}`;
@@ -84,7 +104,7 @@ export class Tools {
     const listed = server.offers.tools ? await server.list("tools/list", "tools") : [];
     this.#listed = listed;
     const visible = listed.filter((tool) => tool._meta?.ui?.visibility?.includes("model") ?? true);
-    const names = safeNames(visible.map(this.#fullName), MAX_NAME);
+    const names = this.names.names(visible.map(this.#fullName), MAX_NAME);
     const current = new Map(visible.map((tool) => [names.get(this.#fullName(tool))!, tool]));
     for (const [name, { spec, registration }] of this.#registered) {
       if (JSON.stringify(current.get(name)) === spec) continue;
