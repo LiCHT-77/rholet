@@ -45,8 +45,6 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
                 out.push('\n');
                 column = 0;
             }
-            // Invisible tag characters are reserved for rholet's internal hyperlink markers.
-            '\u{e0000}'..='\u{e007f}' => {}
             c if c.is_control() => {}
             c => {
                 out.push(c);
@@ -54,7 +52,7 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
             }
         }
     }
-    out
+    crate::hyperlink::strip_internal_markers(out)
 }
 
 pub(crate) fn url_pattern() -> &'static Regex {
@@ -310,6 +308,18 @@ pub fn wrap(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_preserves_regional_tags_in_flags() {
+        let scotland = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        assert_eq!(plain(scotland), scotland);
+    }
+
+    #[test]
+    fn plain_removes_internal_hyperlink_marker_sequences() {
+        let marker = crate::hyperlink::hyperlink_marker(3);
+        assert_eq!(plain(&format!("a{marker}b")), "ab");
+    }
 
     fn text(lines: &[Line]) -> Vec<String> {
         lines

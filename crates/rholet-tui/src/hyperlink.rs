@@ -52,6 +52,37 @@ pub(crate) fn hyperlink_marker(id: u32) -> String {
     marker
 }
 
+fn marker_digit(tag: char) -> Option<u8> {
+    let ascii = u8::try_from((tag as u32).checked_sub(TAG_BASE)?).ok()?;
+    match ascii {
+        b'0'..=b'9' => Some(ascii - b'0'),
+        b'A'..=b'F' => Some(ascii - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn strip_internal_markers(text: String) -> String {
+    if !text.contains(MARKER_START) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != MARKER_START {
+            out.push(c);
+            continue;
+        }
+        let mut rest = chars.clone();
+        let valid = (0..MARKER_DIGITS).all(|_| rest.next().is_some_and(|tag| marker_digit(tag).is_some()));
+        if valid {
+            chars = rest;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) fn is_hyperlink_marked(symbol: &str) -> bool {
     split_marker(symbol).is_some()
@@ -72,13 +103,7 @@ fn split_marker(symbol: &str) -> Option<(u32, &str)> {
     }
     let mut id = 0;
     for _ in 0..MARKER_DIGITS {
-        let tag = chars.next()? as u32;
-        let ascii = u8::try_from(tag.checked_sub(TAG_BASE)?).ok()?;
-        let digit = match ascii {
-            b'0'..=b'9' => ascii - b'0',
-            b'A'..=b'F' => ascii - b'A' + 10,
-            _ => return None,
-        };
+        let digit = marker_digit(chars.next()?)?;
         id = (id << 4) | u32::from(digit);
     }
     Some((id, visible))
