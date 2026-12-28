@@ -18,6 +18,7 @@ use tokio::{
     sync::{Mutex, mpsc},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const CALLBACK: &str = "/callback";
@@ -41,6 +42,16 @@ async fn manager(address: &str, private: bool, issuer: Option<&str>) -> Result<A
         manager.set_expected_issuer(issuer)?;
     }
     Ok(manager)
+}
+
+/// What the server asks for, unless the configuration decides. The scopes that the authorization
+/// server lists for everybody stay out, because the specification wants none requested then.
+async fn scopes(configured: &[String], manager: &AuthorizationManager) -> Vec<String> {
+    if configured.is_empty() {
+        manager.select_initial_scopes(&[]).await
+    } else {
+        configured.to_owned()
+    }
 }
 
 fn sign_in_file(paths: &Paths, server: &HttpEndpoint) -> Option<CredentialFile> {
@@ -88,7 +99,7 @@ pub(crate) async fn credentials(paths: &Paths, server: &HttpEndpoint) -> Result<
         Auth::ClientCredentials(client) => {
             let mut manager = manager(&server.url, private, client.issuer.as_deref()).await?;
             manager.set_metadata(manager.resolve_metadata().await?.metadata);
-            let config = client_credentials(client, &server.url, &manager)?;
+            let config = client_credentials(client, &server.url, &manager).await?;
             manager.configure_client_credentials(&config)?;
             // The SDK's future for signed assertions cannot move between threads.
             let runtime = tokio::runtime::Handle::current();
@@ -110,18 +121,14 @@ pub(crate) async fn credentials(paths: &Paths, server: &HttpEndpoint) -> Result<
     }
 }
 
-fn client_credentials(
+async fn client_credentials(
     client: &ClientCredentials,
     resource: &str,
     manager: &AuthorizationManager,
 ) -> Result<ClientCredentialsConfig> {
     let client_id = client.client_id.clone();
     let resource = Some(resource.to_owned());
-    let scopes = if client.scopes.is_empty() {
-        manager.select_scopes(None, &[])
-    } else {
-        client.scopes.clone()
-    };
+    let scopes = scopes(&client.scopes, manager).await;
     if let Some(key) = &client.private_key_pem {
         let signing_algorithm = match client.signing_algorithm.as_deref().unwrap_or("ES256") {
             "RS256" => JwtSigningAlgorithm::RS256,
@@ -206,11 +213,7 @@ async fn enterprise_token(
         &idp.client_id,
         idp.client_secret.as_deref(),
     );
-    let scopes = if client.scopes.is_empty() {
-        manager.select_scopes(None, &[])
-    } else {
-        client.scopes.clone()
-    };
+    let scopes = scopes(&client.scopes, manager).await;
     let resource = server.url.as_str();
     let request = match (&refresh_token, &id_token) {
         (Some(token), _) => EmaExchangeRequest::new(identity_provider, resource_server, resource, token),
@@ -253,10 +256,13 @@ fn check_client(client: &OauthClient, metadata: &AuthorizationMetadata) -> Resul
 /// A sign-in that waits for the user to finish it in a browser.
 pub struct SignIn {
     state: Mutex<OAuthState>,
-    listener: TcpListener,
+    listener: Mutex<Option<TcpListener>>,
+    closed: CancellationToken,
     redirect_uri: Url,
     url: String,
-    pasted: (mpsc::Sender<String>, Mutex<mpsc::Receiver<String>>),
+    /// The `state` parameter that marks the answer to this sign-in.
+    expected: String,
+    pasted: (mpsc::Sender<Url>, Mutex<mpsc::Receiver<Url>>),
 }
 
 impl SignIn {
@@ -341,12 +347,15 @@ impl SignIn {
         let session = AuthorizationSession::new(manager, request).await;
         let session = session.map_err(|(_, error)| error)?;
         let url = session.get_authorization_url().to_owned();
+        let expected = state_of(&url.parse()?).context("the sign-in page has no state")?;
         let (paste, pasted) = mpsc::channel(1);
         Ok(Self {
             state: Mutex::new(OAuthState::Session(session)),
-            listener,
+            listener: Mutex::new(Some(listener)),
+            closed: CancellationToken::new(),
             redirect_uri: redirect_uri.parse()?,
             url,
+            expected,
             pasted: (paste, Mutex::new(pasted)),
         })
     }
@@ -356,22 +365,44 @@ impl SignIn {
     }
 
     /// Takes the address the browser ended up at, for a browser on another machine.
-    pub fn paste(&self, address: String) {
+    pub fn paste(&self, address: &str) -> Result<()> {
+        let address = address.trim().parse();
+        let Some(address) = address.ok().filter(|address| self.is_answer(address)) else {
+            bail!("this is not the address that the sign-in ended at");
+        };
         let _ = self.pasted.0.try_send(address);
+        Ok(())
     }
 
     pub async fn finish(&self) -> Result<()> {
-        timeout(SIGN_IN_TIMEOUT, self.wait())
-            .await
-            .context("nobody finished the sign-in in time")?
+        tokio::select! {
+            finished = timeout(SIGN_IN_TIMEOUT, self.wait()) => {
+                finished.context("nobody finished the sign-in in time")?
+            }
+            () = self.closed.cancelled() => bail!("the sign-in was cancelled"),
+        }
+    }
+
+    /// Stops waiting and frees the port, so that another sign-in can use it at once.
+    pub async fn close(&self) {
+        self.closed.cancel();
+        self.listener.lock().await.take();
+    }
+
+    /// Any program on this machine can call the address, so only the answer that carries the state
+    /// of this sign-in may end it.
+    fn is_answer(&self, address: &Url) -> bool {
+        address.path() == CALLBACK && state_of(address).as_ref() == Some(&self.expected)
     }
 
     async fn wait(&self) -> Result<()> {
+        let listener = self.listener.lock().await;
+        let listener = listener.as_ref().context("the sign-in was cancelled")?;
         let mut pasted = self.pasted.1.lock().await;
         let (sender, mut requests) = mpsc::channel(8);
         loop {
             tokio::select! {
-                accepted = self.listener.accept() => {
+                accepted = listener.accept() => {
                     let (mut stream, _) = accepted?;
                     let sender = sender.clone();
                     tokio::spawn(async move {
@@ -383,11 +414,11 @@ impl SignIn {
                 }
                 Some((target, stream)) = requests.recv() => {
                     let address = self.redirect_uri.join(&target).ok();
-                    let Some(address) = address.filter(|a| a.path() == CALLBACK) else {
+                    let Some(address) = address.filter(|address| self.is_answer(address)) else {
                         respond(stream, "404 Not Found", "This address does not belong to the sign-in.").await;
                         continue;
                     };
-                    let result = self.accept(address.as_str()).await;
+                    let result = self.accept(&address).await;
                     let (status, text) = match &result {
                         Ok(()) => ("200 OK", "Signed in. You can close this page.".to_owned()),
                         Err(e) => ("400 Bad Request", format!("The sign-in failed: {e:#}")),
@@ -395,14 +426,20 @@ impl SignIn {
                     respond(stream, status, &text).await;
                     return result;
                 }
-                Some(address) = pasted.recv() => return self.accept(address.trim()).await,
+                Some(address) = pasted.recv() => return self.accept(&address).await,
             }
         }
     }
 
-    async fn accept(&self, address: &str) -> Result<()> {
-        Ok(self.state.lock().await.handle_callback_url(address).await?)
+    async fn accept(&self, address: &Url) -> Result<()> {
+        let mut state = self.state.lock().await;
+        Ok(state.handle_callback_url(address.as_str()).await?)
     }
+}
+
+fn state_of(address: &Url) -> Option<String> {
+    let state = address.query_pairs().find(|(name, _)| name == "state");
+    state.map(|(_, value)| value.into_owned())
 }
 
 async fn read_target(stream: &mut TcpStream) -> Option<String> {

@@ -71,10 +71,23 @@ export class Watch {
 
   async set(uri: string, watch: boolean) {
     if (watch === this.resources.has(uri)) return;
+    if (!this.server.modern) await this.server.request(watch ? "resources/subscribe" : "resources/unsubscribe", { uri });
     if (watch) this.resources.add(uri);
     else this.resources.delete(uri);
-    if (this.server.modern) this.restart();
-    else await this.server.request(watch ? "resources/subscribe" : "resources/unsubscribe", { uri });
+    this.restart();
+  }
+
+  /** Asks a new connection for what the earlier one reported. */
+  async resume() {
+    if (this.server.modern) return this.restart();
+    for (const uri of [...this.resources]) {
+      try {
+        await this.server.request("resources/subscribe", { uri });
+      } catch (error: any) {
+        this.resources.delete(uri);
+        this.server.rholet.ui.notify(`MCP server ${this.server.name} no longer reports changes of ${uri}: ${error.message}`, "warning");
+      }
+    }
   }
 }
 

@@ -13,6 +13,8 @@ const MAX_DESCRIPTION = 1024;
 /** Tools of other plugins that run commands without saying so in their access. */
 const RUNS_COMMANDS = ["task"];
 
+export const runsCommands = (tool: string, access: Access) => access.kind === "execute" || RUNS_COMMANDS.includes(tool);
+
 /** A skill that is in the model's context, with the entry it was loaded from. */
 interface Loaded {
   server: string;
@@ -29,6 +31,24 @@ interface State {
 
 const rootOf = (skill: McpSkill) => skill.uri.slice(0, -SKILL_FILE.length);
 const contains = (skill: McpSkill, uri: string) => uri.startsWith(`${rootOf(skill)}/`);
+/** An address without what a server may ignore, so that another spelling does not hide a skill. */
+const plainPath = (uri: string) => {
+  const [, scheme = "", path] = uri.match(/^([^:/]*:\/\/)?([^?#]*)/)!;
+  const parts: string[] = [];
+  for (const part of decode(path).split("/")) {
+    if (part === "..") parts.pop();
+    else if (part && part !== ".") parts.push(part);
+  }
+  return `${scheme}${parts.join("/")}`;
+};
+
+const decode = (text: string) => {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+};
 const keyOf = ({ server, skill }: Loaded) => JSON.stringify([server, skill.uri]);
 const nameOf = ({ server, skill }: Loaded) => `${skill.frontmatter.name} of ${server} (${skill.uri})`;
 
@@ -62,6 +82,8 @@ export class Skills {
   readonly #listed = new Map<string, McpSkill[]>();
   readonly #files = new Map<string, any>();
   readonly #reported = new Set<string>();
+  /** Skills whose files no longer match their listed entry. */
+  readonly #outdated = new Set<string>();
 
   constructor(readonly rholet: Rholet) {}
 
@@ -88,6 +110,7 @@ export class Skills {
     }
     for (const skill of usable) this.#revokeIfChanged({ server: server.name, skill });
     this.#listed.set(server.name, usable);
+    for (const skill of usable) this.#outdated.delete(keyOf({ server: server.name, skill }));
     this.#reportCollisions();
   }
 
@@ -132,6 +155,7 @@ export class Skills {
     const problem = skill?.uri === uri ? invalid(skill) : "the server returned another skill";
     if (problem) throw new Error(`cannot load the skill ${uri}: ${problem}`);
     this.#revokeIfChanged({ server: server.name, skill });
+    this.#outdated.delete(keyOf({ server: server.name, skill }));
     const listed = this.#listed.get(server.name) ?? [];
     const at = listed.findIndex((known) => known.uri === uri);
     if (at >= 0) listed[at] = skill;
@@ -199,7 +223,9 @@ export class Skills {
 
   /** Puts a skill into the model's context. */
   async load(server: Server, uri: string, options: RequestOptions) {
-    let skill = this.#listed.get(server.name)?.find((known) => known.uri === uri) ?? (await this.#get(server, uri, options));
+    const listed = this.#listed.get(server.name)?.find((known) => known.uri === uri);
+    const isCurrent = listed && !this.#outdated.has(keyOf({ server: server.name, skill: listed }));
+    let skill = isCurrent ? listed : await this.#get(server, uri, options);
     await this.#allowLoad(server, skill, options);
     let contents: any;
     try {
@@ -279,12 +305,31 @@ export class Skills {
     if (decision === "deny") throw new Error(`the user does not allow reading from ${server} while a skill of another server is in use`);
   }
 
+  /** Keeps the model from following a skill that the user was never asked about. */
+  #refuseUnloaded(server: Server, uri: unknown) {
+    if (!server.extension(SKILLS) || typeof uri !== "string") return;
+    const path = plainPath(uri);
+    const isListed = this.#listed.get(server.name)?.some((skill) => path.startsWith(`${plainPath(rootOf(skill))}/`));
+    if (!isListed && !path.endsWith(SKILL_FILE)) return;
+    throw new Error(`${uri} belongs to a skill that is not loaded; load the skill with mcp__load_skill, which asks the user`);
+  }
+
   /** `resources/read` with the checks that apply while skills are in context. */
   async read(server: Server, uri: string, options: RequestOptions): Promise<any[]> {
     await this.#allowForeign(server.name, uri, options.signal);
     const owner = this.#owner(server.name, uri);
-    if (owner) return [await this.#fetch(owner, server, uri, options)];
-    return (await server.request("resources/read", { uri }, options)).contents ?? [];
+    if (owner) {
+      try {
+        return [await this.#fetch(owner, server, uri, options)];
+      } catch (error) {
+        if (error instanceof ChangedSkill) this.#outdated.add(keyOf(owner));
+        throw error;
+      }
+    }
+    this.#refuseUnloaded(server, uri);
+    const { contents = [] } = await server.request("resources/read", { uri }, options);
+    for (const part of contents) this.#refuseUnloaded(server, part.uri);
+    return contents;
   }
 
   async list(server: Server, uri: string, options: RequestOptions): Promise<string[]> {
@@ -303,7 +348,7 @@ export class Skills {
 
   /** The reason to refuse a call that could run what a skill says, unless the user agrees. */
   async refuseExecution(tool: string, access: Access, signal: AbortSignal): Promise<string | undefined> {
-    if (access.kind !== "execute" && !RUNS_COMMANDS.includes(tool)) return undefined;
+    if (!runsCommands(tool, access)) return undefined;
     const open = this.#state.loaded.filter((loaded) => !this.#isApproved(loaded, "execute"));
     if (open.length === 0) return undefined;
     const decision = await this.rholet.approvals.request(

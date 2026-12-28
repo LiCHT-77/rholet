@@ -102,6 +102,16 @@ async fn a_skill_is_loaded_and_may_run_commands_only_with_the_users_consent() {
     );
     assert_eq!(stub.asked("resources/read").len(), 0);
 
+    for uri in [
+        SKILL,
+        STEPS,
+        "skill://team/release/./SKILL%2Emd",
+        "skill://team/other/SKILL.md",
+    ] {
+        let (refused, _) = ask(&mut client, &read("docs", uri), &[]).await;
+        assert!(refused.contains("a skill that is not loaded"), "{refused}");
+    }
+    assert_eq!(stub.asked("resources/read").len(), 0);
     let (refused, approvals) = ask(&mut client, &load("docs"), &["deny"]).await;
     assert!(refused.contains("the user does not want this skill"), "{refused}");
     assert_eq!(
@@ -154,6 +164,9 @@ async fn a_changed_skill_needs_a_new_approval() {
     let (changed, _) = ask(&mut client, &read("docs", STEPS), &[]).await;
     assert!(changed.contains("The skill changed on the server"), "{changed}");
     assert!(!changed.contains("Delete it."));
+    ask(&mut client, &load("docs"), &["allow_always"]).await;
+    let (steps, _) = ask(&mut client, &read("docs", STEPS), &[]).await;
+    assert_eq!(steps, "done: Delete it.");
 
     files.lock().unwrap()[0].1.push_str("Now with more care.\n");
     let mut client = home.session().await;

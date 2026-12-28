@@ -1,5 +1,5 @@
-import type { Rholet } from "@rholet/sdk";
-import { tell } from "./inbox";
+import type { Block, Rholet } from "@rholet/sdk";
+import { report } from "./inbox";
 import type { Watch } from "./resources";
 import { type RequestOptions, RequestFailure, type Server } from "./server";
 import { toOutput } from "./tools";
@@ -15,43 +15,74 @@ const INVALID_PARAMS = -32602;
 /** What is needed to go on with a task after a restart. */
 interface Pending {
   server: string;
+  taskId: string;
   tool: string;
 }
 
 /** Waits for the results of tool calls that a server finishes later. */
 export class Tasks {
+  /** Tasks that this process takes care of until their results are in the conversation. */
   readonly #following = new Set<string>();
-  constructor(readonly rholet: Rholet) {}
+  /** Tasks whose results went to a tool call that is not stored yet. */
+  readonly #handedOver = new Map<string, string>();
+
+  constructor(readonly rholet: Rholet) {
+    rholet.events.on("tool.finished", ({ call_id }) => {
+      const key = this.#handedOver.get(call_id);
+      if (key) this.#forget(key);
+      this.#handedOver.delete(call_id);
+    });
+  }
 
   #pending(): Record<string, Pending> {
     return this.rholet.state.get(STATE) ?? {};
   }
 
-  #forget(id: string) {
-    const { [id]: _, ...others } = this.#pending();
+  #forget(key: string) {
+    const { [key]: _, ...others } = this.#pending();
     this.rholet.state.set(STATE, others);
+    this.#following.delete(key);
   }
 
   /** Goes on with the tasks an earlier process of this session started, and tells the model how they end. */
-  resume(server: Server, watch: Watch) {
-    for (const [taskId, { server: owner, tool }] of Object.entries(this.#pending())) {
-      if (owner !== server.name || this.#following.has(taskId)) continue;
+  resume(server: Server, watch: Watch, find: (tool: string) => any) {
+    for (const [key, { server: owner, taskId, tool }] of Object.entries(this.#pending())) {
+      if (owner !== server.name || this.#following.has(key)) continue;
+      this.#following.add(key);
       const about = `[A tool call from before a restart ended: ${tool} of the MCP server ${owner}]`;
-      this.follow(server, watch, { name: tool }, { taskId, status: "working", pollIntervalMs: 0 }, {})
-        .then((result) => {
-          const { content } = toOutput(this.rholet, {}, result) as { content: { type: string; text?: string }[] };
-          return content.map((block) => block.text ?? `[${block.type}]`).join("\n");
+      this.#follow(server, watch, { taskId, status: "working", pollIntervalMs: 0 }, {})
+        .then((result) => (toOutput(this.rholet, find(tool) ?? {}, result) as { content: Block[] }).content)
+        .catch((error): Block[] => [{ type: "text", text: `It failed: ${error.message}` }])
+        .then(async (content) => {
+          const texts = content.map((block) => (block.type === "text" ? block.text : `[${block.type}]`));
+          const images = content.flatMap((block) =>
+            block.type === "image" ? [{ media_type: block.media_type, data: block.data }] : [],
+          );
+          await report(this.rholet, [about, ...texts].join("\n"), images);
+          this.#forget(key);
         })
-        .catch((error) => `It failed: ${error.message}`)
-        .then((text) => tell(this.rholet, `${about}\n${text}`))
-        .catch((error) => this.rholet.log.warn(`[${owner}] task ${taskId}:`, error));
+        .catch((error) => {
+          this.#following.delete(key);
+          this.rholet.log.warn(`[${owner}] task ${taskId}:`, error);
+        });
     }
   }
 
   async follow(server: Server, watch: Watch, tool: any, created: any, options: RequestOptions): Promise<any> {
     const { taskId } = created;
-    this.#following.add(taskId);
-    this.rholet.state.set(STATE, { ...this.#pending(), [taskId]: { server: server.name, tool: tool.name } });
+    const key = JSON.stringify([server.name, taskId]);
+    this.#following.add(key);
+    this.rholet.state.set(STATE, { ...this.#pending(), [key]: { server: server.name, taskId, tool: tool.name } });
+    try {
+      return await this.#follow(server, watch, created, options);
+    } finally {
+      if (options.callId && !options.signal?.aborted) this.#handedOver.set(options.callId, key);
+      else this.#forget(key);
+    }
+  }
+
+  async #follow(server: Server, watch: Watch, created: any, options: RequestOptions) {
+    const { taskId } = created;
     watch.setTask(taskId, true);
     try {
       return await this.#wait(server, created, options);
@@ -62,8 +93,6 @@ export class Tasks {
       throw error;
     } finally {
       watch.setTask(taskId, false);
-      this.#following.delete(taskId);
-      this.#forget(taskId);
     }
   }
 

@@ -14,6 +14,24 @@ export const resourceBlock = (contents: any): Block =>
     ? { type: "text", text: contents.text }
     : binary(contents.blob ?? "", contents.mimeType, contents.uri);
 
+/** JSON in which the order of keys does not matter. */
+const canonical = (value: any): string =>
+  JSON.stringify(value, (_, item) =>
+    item && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : item,
+  );
+
+/** Whether a block already shows this value as JSON, the way servers do for older clients. */
+export const shows = (block: Block, value: unknown) => {
+  if (block.type !== "text") return false;
+  try {
+    return canonical(JSON.parse(block.text)) === canonical(value);
+  } catch {
+    return false;
+  }
+};
+
 /** Content of a tool result or a prompt in the form models take. */
 export const toBlock = (content: any): Block => {
   switch (content.type) {

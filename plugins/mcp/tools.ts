@@ -1,5 +1,5 @@
-import type { Disposable, Rholet, ToolOutput } from "@rholet/sdk";
-import { toBlock } from "./content";
+import type { Block, Disposable, Rholet, ToolOutput } from "@rholet/sdk";
+import { shows, toBlock } from "./content";
 import type { RequestOptions, Server } from "./server";
 
 const MAX_NAME = 64;
@@ -10,13 +10,23 @@ const hash = (text: string) => {
   return (value >>> 0).toString(36);
 };
 
-/** Names that models accept. A name that had to be changed carries a hash, so that no two tools share one. */
-export const toolName = (server: string, tool: string) => {
-  const full = `mcp__${server}__${tool}`;
-  const plain = full.replace(/[^a-zA-Z0-9_-]/g, "_");
-  if (plain === full && plain.length <= MAX_NAME) return plain;
-  const suffix = `_${hash(full)}`;
-  return `${plain.slice(0, MAX_NAME - suffix.length)}${suffix}`;
+/**
+ * Names that models accept, by the original ones. Permission rules and hooks use the result, so a name is only
+ * cleaned up and cut. When that makes several the same, all but one carry a hash: the one that needed no change or
+ * the first in alphabetical order.
+ */
+export const safeNames = (names: string[], limit = Infinity) => {
+  const clean = (name: string) => name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, limit);
+  const isChanged = (name: string) => Number(clean(name) !== name);
+  const safe = new Map<string, string>();
+  const taken = new Set<string>();
+  for (const name of [...names].sort((a, b) => isChanged(a) - isChanged(b) || (a < b ? -1 : 1))) {
+    const suffix = `_${hash(name)}`;
+    const chosen = taken.has(clean(name)) ? `${clean(name).slice(0, limit - suffix.length)}${suffix}` : clean(name);
+    taken.add(chosen);
+    safe.set(name, chosen);
+  }
+  return safe;
 };
 
 export const toOutput = (rholet: Rholet, tool: any, result: any): ToolOutput => {
@@ -30,8 +40,11 @@ export const toOutput = (rholet: Rholet, tool: any, result: any): ToolOutput => 
     if (problem) content.unshift({ type: "text", text: `The server broke its own output schema: ${problem}` });
     if (problem) return { content, is_error: true };
   }
-  if (content.length === 0 && result.structuredContent !== undefined) {
-    content.push({ type: "text", text: JSON.stringify(result.structuredContent) });
+  const structured = result.structuredContent;
+  /** The specification of MCP Apps keeps this value for the app when there is content for the model. */
+  const isForApp = tool._meta?.ui?.resourceUri !== undefined && content.length > 0;
+  if (structured !== undefined && !isForApp && !content.some((block: Block) => shows(block, structured))) {
+    content.push({ type: "text", text: JSON.stringify(structured) });
   }
   return { content, is_error: isError };
 };
@@ -45,7 +58,11 @@ export class Tools {
   constructor(
     readonly server: Server,
     readonly call: CallTool,
+    /** The server's part of the tool names. */
+    readonly label: string,
   ) {}
+
+  #fullName = (tool: any) => `mcp__${this.label}__${tool.name}`;
 
   get count() {
     return this.#registered.size;
@@ -67,7 +84,8 @@ export class Tools {
     const listed = server.offers.tools ? await server.list("tools/list", "tools") : [];
     this.#listed = listed;
     const visible = listed.filter((tool) => tool._meta?.ui?.visibility?.includes("model") ?? true);
-    const current = new Map(visible.map((tool) => [toolName(server.name, tool.name), tool]));
+    const names = safeNames(visible.map(this.#fullName), MAX_NAME);
+    const current = new Map(visible.map((tool) => [names.get(this.#fullName(tool))!, tool]));
     for (const [name, { spec, registration }] of this.#registered) {
       if (JSON.stringify(current.get(name)) === spec) continue;
       registration.dispose();
