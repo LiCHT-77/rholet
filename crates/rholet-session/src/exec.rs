@@ -151,6 +151,42 @@ fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: s
     process.notify.notify_waiters();
 }
 
+#[cfg(target_os = "linux")]
+fn group_alive(group: i32) -> bool {
+    let mut saw_member = false;
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let numeric = entry
+                .file_name()
+                .to_string_lossy()
+                .chars()
+                .all(|c| c.is_ascii_digit());
+            if !numeric {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, fields)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = fields.split_whitespace();
+            let (Some(state), Some(_ppid), Some(pgrp)) = (fields.next(), fields.next(), fields.next()) else {
+                continue;
+            };
+            if pgrp.parse::<i32>() == Ok(group) {
+                saw_member = true;
+                if !state.starts_with('Z') {
+                    return true;
+                }
+            }
+        }
+    }
+    // If hidepid or a race kept us from inspecting members, fall back to the group probe.
+    !saw_member && Pid::from_raw(group).is_some_and(|pid| test_kill_process_group(pid).is_ok())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn group_alive(group: i32) -> bool {
     Pid::from_raw(group).is_some_and(|pid| test_kill_process_group(pid).is_ok())
 }
@@ -165,14 +201,27 @@ fn monitor(
     let status = child.wait();
     // The execution owns the whole process group, not just the shell or command that started it.
     // A command can therefore put work in the background without losing logging or cleanup.
+    // Pipe EOF usually proves liveness without scanning /proc; the slow timeout only detects a
+    // descendant that escaped its group while keeping a pipe open.
+    let mut pumps_done = 0;
     while group_alive(process.group) {
-        thread::sleep(Duration::from_millis(50));
+        let wait = if pumps_done == 2 {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(2)
+        };
+        match done.recv_timeout(wait) {
+            Ok(()) => pumps_done += 1,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => pumps_done = 2,
+        }
     }
     // Once the group is empty its pipes are closed too. Give the pump threads a brief chance to
     // flush what they already read.
-    for _ in 0..2 {
-        if done.recv_timeout(PIPE_GRACE).is_err() {
-            break;
+    while pumps_done < 2 {
+        match done.recv_timeout(PIPE_GRACE) {
+            Ok(()) => pumps_done += 1,
+            Err(_) => break,
         }
     }
     let stop = process.stop_requested.load(Ordering::Relaxed);

@@ -436,7 +436,10 @@ async fn every_waiter_is_woken_when_an_execution_finishes() {
 
     let params = || json!({"exec_id": exec_id, "timeout_ms": 2000});
     let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(client.call("exec.wait", params()), other.call("exec.wait", params()))
+        tokio::join!(
+            client.call("exec.wait", params()),
+            other.call("exec.wait", params())
+        )
     })
     .await
     .expect("both waiters finish before their timeout");
