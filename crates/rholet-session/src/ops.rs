@@ -230,7 +230,10 @@ impl HostOps for Session {
                         other => json!({"type": other}),
                     }))
                 }
-                _ => Err(PluginError::new(format!("unknown operation: {op}"))),
+                _ => match op.strip_prefix("mcp.") {
+                    Some(op) => self.call_mcp(plugin, op, args).await,
+                    None => Err(PluginError::new(format!("unknown operation: {op}"))),
+                },
             }
         })
     }
@@ -311,6 +314,15 @@ impl HostOps for Session {
                         })
                     })
                     .map_err(PluginError::new)?;
+            }
+            "schema.validate" => {
+                let result =
+                    crate::schema::validate_as(&text(&args, "what")?, &args["schema"], &args["value"]);
+                return Ok(json!(result.err()));
+            }
+            "mcp.verify_skill_file" => {
+                let result = rholet_mcp::verify_skill_file(&args["skill"], &args["contents"]);
+                return Ok(json!(result.err()));
             }
             "tools.list" => return Ok(self.tool_definitions()),
             "commands.list" => return Ok(json!(self.commands())),

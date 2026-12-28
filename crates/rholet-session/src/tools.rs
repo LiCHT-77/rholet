@@ -191,6 +191,11 @@ impl Session {
                 *access = described;
             }
         }
+        let payload =
+            || json!({"call_id": call.id, "name": call.name, "input": call.input, "access": access.clone()});
+        self.run_hooks_lazy("tool.access", payload, cancel)
+            .await
+            .map_err(|reason| message(ToolStatus::Denied, format!("denied: {reason}")))?;
         Ok(())
     }
 

@@ -1085,9 +1085,10 @@ async fn mcp_servers_contribute_tools_over_stdio_and_http() {
     let server = r#"while read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":"2025-06-18","capabilities":{}}}' ;;
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"local","version":"1"}}}' ;;
     *'"tools/list"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"tools":[{"name":"hi","description":"d","inputSchema":{"type":"object"}}]}}' ;;
     *'"tools/call"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"content":[{"type":"text","text":"hi from stdio"}]}}' ;;
+    *'"id"'*) echo '{"jsonrpc":"2.0","id":'$id',"error":{"code":-32601,"message":"not found"}}' ;;
   esac
 done"#;
     fs::write(home.path("server.sh"), server).unwrap();
@@ -1222,7 +1223,8 @@ async fn a_slow_mcp_server_does_not_hold_up_new_prompts() {
         started.elapsed()
     );
     client.until_idle().await;
-    assert!(client.state().final_text().unwrap().contains("echo: second"));
+    let text = client.state().final_text().unwrap();
+    assert!(text.contains("echo: second"), "{text}");
 }
 
 #[tokio::test]
