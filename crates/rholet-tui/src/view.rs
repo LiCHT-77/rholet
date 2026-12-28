@@ -2,7 +2,7 @@ use crate::{
     app::{APPROVAL_OPTIONS, App, Link, Overlay, filtered_models},
     form::{Control, Form},
     markdown::markdown_mapped,
-    text::{CopyText, MappedLine, plain, wrap_mapped},
+    text::{CopyText, MappedLine, TextLink, plain, wrap_mapped},
 };
 use ratatui::{
     Frame,
@@ -838,7 +838,7 @@ struct LogicalLine {
     text: String,
     segments: Vec<LogicalSegment>,
     truncated_below: bool,
-    urls: Vec<String>,
+    links: Vec<TextLink>,
 }
 
 fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
@@ -855,7 +855,7 @@ fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
                 text: String::new(),
                 segments: Vec::new(),
                 truncated_below: false,
-                urls: Vec::new(),
+                links: Vec::new(),
             });
         }
         let line = lines.last_mut().expect("a line was just started");
@@ -866,10 +866,12 @@ fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
         line.text.push_str(&copy.text);
         let end = line.text.width();
         line.truncated_below = copy.continues_below;
-        for url in &copy.urls {
-            if !line.urls.contains(url) {
-                line.urls.push(url.clone());
-            }
+        for link in &copy.links {
+            line.links.push(TextLink {
+                start: start + link.start,
+                end: start + link.end,
+                url: link.url.clone(),
+            });
         }
         line.segments.push(LogicalSegment {
             row,
@@ -888,18 +890,6 @@ fn visual_column(copy: &CopyText, logical_column: usize) -> usize {
     } else {
         logical_column + generated_width
     }
-}
-
-fn renderer_url(raw: &str, urls: &[String]) -> Option<String> {
-    urls.iter()
-        .filter(|url| raw.starts_with(url.as_str()))
-        .filter(|url| {
-            raw[url.len()..]
-                .chars()
-                .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}'))
-        })
-        .max_by_key(|url| url.len())
-        .cloned()
 }
 
 fn trim_url_end(mut url: &str) -> &str {
@@ -922,6 +912,41 @@ struct HyperlinkRange {
     url: String,
 }
 
+fn supported_link_target(url: &str) -> bool {
+    ["http://", "https://", "ftp://", "mailto:"].iter().any(|prefix| {
+        url.len() > prefix.len()
+            && url
+                .get(..prefix.len())
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(prefix))
+    })
+}
+
+fn append_link_ranges(
+    ranges: &mut Vec<HyperlinkRange>,
+    line: &LogicalLine,
+    start_column: usize,
+    end_column: usize,
+    url: &str,
+) {
+    for segment in &line.segments {
+        let start = start_column.max(segment.start);
+        let end = end_column.min(segment.end);
+        if start >= end {
+            continue;
+        }
+        let from = visual_column(&segment.copy, start - segment.start);
+        let to = visual_column(&segment.copy, end - segment.start);
+        if from < to {
+            ranges.push(HyperlinkRange {
+                row: segment.row,
+                from,
+                to,
+                url: url.to_owned(),
+            });
+        }
+    }
+}
+
 fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
     let mut ranges = Vec::new();
     for line in logical_lines(rows) {
@@ -929,30 +954,26 @@ fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
             if line.truncated_below && found.end() == line.text.len() {
                 continue;
             }
-            let raw = found.as_str();
-            let url = renderer_url(raw, &line.urls).unwrap_or_else(|| trim_url_end(raw).to_owned());
+            let raw_start = line.text[..found.start()].width();
+            let raw_end = raw_start + found.as_str().width();
+            let renderer_supplied = line
+                .links
+                .iter()
+                .any(|link| link.start < raw_end && raw_start < link.end);
+            if renderer_supplied {
+                continue;
+            }
+            let url = trim_url_end(found.as_str());
             if url.is_empty() || !url.is_ascii() {
                 continue;
             }
-            let url_start = line.text[..found.start()].width();
-            let url_end = url_start + url.width();
-            for segment in &line.segments {
-                let start = url_start.max(segment.start);
-                let end = url_end.min(segment.end);
-                if start >= end {
-                    continue;
-                }
-                let from = visual_column(&segment.copy, start - segment.start);
-                let to = visual_column(&segment.copy, end - segment.start);
-                if from < to {
-                    ranges.push(HyperlinkRange {
-                        row: segment.row,
-                        from,
-                        to,
-                        url: url.clone(),
-                    });
-                }
+            append_link_ranges(&mut ranges, &line, raw_start, raw_start + url.width(), url);
+        }
+        for link in &line.links {
+            if link.url.is_empty() || !link.url.is_ascii() || !supported_link_target(&link.url) {
+                continue;
             }
+            append_link_ranges(&mut ranges, &line, link.start, link.end, &link.url);
         }
     }
     ranges
@@ -1507,7 +1528,7 @@ mod tests {
             continues_below: false,
             leading: String::new(),
             text: "  https://example.com".into(),
-            urls: Vec::new(),
+            links: Vec::new(),
         })];
         let ranges = hyperlink_ranges(&rows);
         assert_eq!(ranges[0].from, 4);
@@ -1597,6 +1618,21 @@ mod tests {
     }
 
     #[test]
+    fn markdown_link_metadata_does_not_change_bare_urls_on_the_same_line() {
+        let rows: Vec<_> = markdown_mapped(
+            "bare https://example.com/a. [docs](https://example.com/a.)",
+            80,
+            Style::new(),
+        )
+        .into_iter()
+        .map(|mapped| Some(mapped.copy))
+        .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(ranges.iter().any(|range| range.url == "https://example.com/a"));
+        assert!(ranges.iter().any(|range| range.url == "https://example.com/a."));
+    }
+
+    #[test]
     fn markdown_table_links_keep_their_exact_destination() {
         let url = "https://example.com/a.";
         let rows: Vec<_> =
@@ -1647,7 +1683,7 @@ mod tests {
                 continues_below: false,
                 leading: String::new(),
                 text: "abc".into(),
-                urls: Vec::new(),
+                links: Vec::new(),
             }),
         };
         let line = highlight_row(row, 0, usize::MAX);

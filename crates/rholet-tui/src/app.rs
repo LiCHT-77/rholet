@@ -1092,7 +1092,7 @@ mod tests {
             continues_below: false,
             leading: String::new(),
             text: "copy me".into(),
-            urls: Vec::new(),
+            links: Vec::new(),
         })];
         app.selection = Some(Selection {
             anchor: (0, 0),

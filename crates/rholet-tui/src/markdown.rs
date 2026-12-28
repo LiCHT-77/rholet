@@ -1,4 +1,6 @@
-use crate::text::{CopyText, MappedLine, plain, plain_with_tab_stops, wrap_mapped_with_copy_prefix_and_urls};
+use crate::text::{
+    CopyText, MappedLine, TextLink, plain, plain_with_tab_stops, wrap_mapped_with_copy_prefix_and_links,
+};
 use comrak::{
     Arena, Node, Options,
     nodes::{ListDelimType, ListType, NodeList, NodeTable, NodeValue, TableAlignment},
@@ -17,7 +19,7 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 const CODE: Color = Color::Cyan;
 
 type Spans = Vec<Span<'static>>;
-type TableLine = (Spans, Vec<String>);
+type TableLine = (Spans, Vec<TextLink>);
 
 pub fn markdown_mapped(text: &str, width: usize, base: Style) -> Vec<MappedLine> {
     let source = plain_with_tab_stops(text);
@@ -52,7 +54,7 @@ struct Marker {
 struct InlineLine {
     indent: String,
     spans: Spans,
-    urls: Vec<String>,
+    links: Vec<TextLink>,
 }
 
 struct Renderer<'s> {
@@ -157,7 +159,7 @@ impl Renderer<'_> {
 
     fn inline_block(&mut self, node: Node<'_>, style: Style) {
         for line in self.inline_lines(node, style) {
-            self.emit_with_urls(line.spans, &line.indent, line.urls);
+            self.emit_with_links(line.spans, &line.indent, line.links);
         }
     }
 
@@ -165,7 +167,7 @@ impl Renderer<'_> {
         let mut lines = vec![InlineLine {
             indent: String::new(),
             spans: Vec::new(),
-            urls: Vec::new(),
+            links: Vec::new(),
         }];
         for child in node.children() {
             self.inline(child, style, 0, &mut lines);
@@ -199,7 +201,7 @@ impl Renderer<'_> {
                 return lines.push(InlineLine {
                     indent: indent.to_owned(),
                     spans: Vec::new(),
-                    urls: Vec::new(),
+                    links: Vec::new(),
                 });
             }
             NodeValue::Emph(_) => style.add_modifier(Modifier::ITALIC),
@@ -223,6 +225,7 @@ impl Renderer<'_> {
             return;
         }
         let (first_line, first_span) = (lines.len() - 1, lines.last().map_or(0, |line| line.spans.len()));
+        let first_width = lines.last().map_or(0, |line| spans_width(&line.spans));
         for child in node.children() {
             self.inline(child, style, depth + 1, lines);
         }
@@ -234,14 +237,30 @@ impl Renderer<'_> {
                 .map(|span| span.content.as_ref())
                 .collect();
             let url = plain(&link.url);
+            let line_index = lines.len() - 1;
             let line = lines.last_mut().expect("there is always a line");
-            if !url.is_empty() {
-                line.urls.push(url.clone());
+            if !url.is_empty() && first_line == line_index {
+                let end = spans_width(&line.spans);
+                if first_width < end {
+                    line.links.push(TextLink {
+                        start: first_width,
+                        end,
+                        url: url.clone(),
+                    });
+                }
             }
             if label.is_empty() {
-                line.spans.push(Span::styled(url, style));
+                let start = spans_width(&line.spans);
+                line.spans.push(Span::styled(url.clone(), style));
+                let end = spans_width(&line.spans);
+                if !url.is_empty() && start < end {
+                    line.links.push(TextLink { start, end, url });
+                }
             } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(&url) {
+                let start = spans_width(&line.spans) + 2;
+                let end = start + url.width();
                 line.spans.push(Span::styled(format!(" ({url})"), DIM));
+                line.links.push(TextLink { start, end, url });
             }
         }
     }
@@ -259,7 +278,7 @@ impl Renderer<'_> {
                 node.children()
                     .map(|cell| {
                         let lines = self.inline_lines(cell, style);
-                        lines.into_iter().map(|line| (line.spans, line.urls)).collect()
+                        lines.into_iter().map(|line| (line.spans, line.links)).collect()
                     })
                     .collect()
             })
@@ -287,10 +306,10 @@ impl Renderer<'_> {
                     .zip(&widths)
                     .map(|(cell, width)| {
                         cell.into_iter()
-                            .flat_map(|(spans, urls)| {
-                                wrap_mapped_with_copy_prefix_and_urls(spans, *width, "", "", "", &urls)
+                            .flat_map(|(spans, links)| {
+                                wrap_mapped_with_copy_prefix_and_links(spans, *width, "", "", "", &links)
                             })
-                            .map(|mapped| (mapped.line.spans, mapped.copy.urls))
+                            .map(|mapped| (mapped.line.spans, mapped.copy.links))
                             .collect()
                     })
                     .collect()
@@ -312,18 +331,13 @@ impl Renderer<'_> {
             }
             for line in 0..height {
                 let mut spans = Vec::new();
-                let mut urls = Vec::new();
+                let mut links = Vec::new();
                 for (column, width) in widths.iter().enumerate() {
                     if column > 0 {
                         spans.push(Span::styled(" │ ", DIM));
                     }
                     let content = row.get(column).and_then(|cell| cell.get(line));
-                    let (content, content_urls) = content.cloned().unwrap_or_default();
-                    for url in content_urls {
-                        if !urls.contains(&url) {
-                            urls.push(url);
-                        }
-                    }
+                    let (content, content_links) = content.cloned().unwrap_or_default();
                     let space = width.saturating_sub(spans_width(&content));
                     let left = match table.alignments[column] {
                         TableAlignment::Right => space,
@@ -331,13 +345,19 @@ impl Renderer<'_> {
                         TableAlignment::Left | TableAlignment::None => 0,
                     };
                     spans.push(Span::raw(" ".repeat(left)));
+                    let content_base = spans_width(&spans);
                     spans.extend(content);
+                    for mut link in content_links {
+                        link.start += content_base;
+                        link.end += content_base;
+                        links.push(link);
+                    }
                     if column + 1 < columns {
                         spans.push(Span::raw(" ".repeat(space - left)));
                     }
                 }
                 let copied = spans.iter().map(|span| span.content.as_ref()).collect();
-                self.push_verbatim_with_urls(spans, copied, urls);
+                self.push_verbatim_with_links(spans, copied, links);
             }
         }
     }
@@ -346,8 +366,8 @@ impl Renderer<'_> {
         let mut rows = rows.into_iter();
         let header = rows.next().unwrap_or_default();
         if rows.len() == 0 {
-            for (spans, urls) in header.into_iter().flatten() {
-                self.emit_with_urls(spans, "", urls);
+            for (spans, links) in header.into_iter().flatten() {
+                self.emit_with_links(spans, "", links);
             }
             return;
         }
@@ -356,16 +376,17 @@ impl Renderer<'_> {
                 self.emit(Vec::new(), "");
             }
             for (name, value) in header.iter().zip(row) {
-                let (mut spans, mut urls) = join_lines(name);
+                let (mut spans, mut links) = join_lines(name);
                 spans.push(Span::styled(": ", self.base));
-                let (value_spans, value_urls) = join_lines(&value);
+                let value_base = spans_width(&spans);
+                let (value_spans, value_links) = join_lines(&value);
                 spans.extend(value_spans);
-                for url in value_urls {
-                    if !urls.contains(&url) {
-                        urls.push(url);
-                    }
+                for mut link in value_links {
+                    link.start += value_base;
+                    link.end += value_base;
+                    links.push(link);
                 }
-                self.emit_with_urls(spans, "", urls);
+                self.emit_with_links(spans, "", links);
             }
         }
     }
@@ -392,22 +413,27 @@ impl Renderer<'_> {
     }
 
     fn emit(&mut self, spans: Spans, indent: &str) {
-        self.emit_with_urls(spans, indent, Vec::new());
+        self.emit_with_links(spans, indent, Vec::new());
     }
 
-    fn emit_with_urls(&mut self, mut spans: Spans, indent: &str, urls: Vec<String>) {
+    fn emit_with_links(&mut self, mut spans: Spans, indent: &str, mut links: Vec<TextLink>) {
         let rest = format!("{}{indent}", self.prefix);
         let (first, outer) = match self.marker.take() {
             Some(marker) => {
                 if !marker.label.is_empty() {
+                    let label_width = marker.label.width();
                     spans.insert(0, Span::styled(marker.label, self.base));
+                    for link in &mut links {
+                        link.start += label_width;
+                        link.end += label_width;
+                    }
                 }
                 (format!("{}{}", marker.prefix, marker.bullet), marker.prefix)
             }
             None => (rest.clone(), rest.clone()),
         };
         let copied = if self.quoted { "" } else { &outer };
-        self.push_wrapped_with_urls(spans, &first, &rest, copied, &urls);
+        self.push_wrapped_with_links(spans, &first, &rest, copied, &links);
     }
 
     fn emit_code(&mut self, text: &str) {
@@ -417,18 +443,18 @@ impl Renderer<'_> {
     }
 
     fn push_wrapped(&mut self, spans: Spans, first: &str, rest: &str, copied: &str) {
-        self.push_wrapped_with_urls(spans, first, rest, copied, &[]);
+        self.push_wrapped_with_links(spans, first, rest, copied, &[]);
     }
 
-    fn push_wrapped_with_urls(
+    fn push_wrapped_with_links(
         &mut self,
         spans: Spans,
         first: &str,
         rest: &str,
         copied: &str,
-        urls: &[String],
+        links: &[TextLink],
     ) {
-        let mut lines = wrap_mapped_with_copy_prefix_and_urls(spans, self.width, first, rest, copied, urls);
+        let mut lines = wrap_mapped_with_copy_prefix_and_links(spans, self.width, first, rest, copied, links);
         if self.quoted {
             for mapped in &mut lines {
                 mapped.line.spans[0].style = DIM;
@@ -438,10 +464,10 @@ impl Renderer<'_> {
     }
 
     fn push_verbatim(&mut self, spans: Spans, copied: String) {
-        self.push_verbatim_with_urls(spans, copied, Vec::new());
+        self.push_verbatim_with_links(spans, copied, Vec::new());
     }
 
-    fn push_verbatim_with_urls(&mut self, mut spans: Spans, copied: String, urls: Vec<String>) {
+    fn push_verbatim_with_links(&mut self, mut spans: Spans, copied: String, links: Vec<TextLink>) {
         let prefix_width = if copied.is_empty() {
             self.width
         } else {
@@ -458,27 +484,30 @@ impl Renderer<'_> {
                 continues_below: false,
                 leading: String::new(),
                 text: copied,
-                urls,
+                links,
             },
         });
     }
 }
 
-fn join_lines(lines: &[TableLine]) -> (Spans, Vec<String>) {
+fn join_lines(lines: &[TableLine]) -> (Spans, Vec<TextLink>) {
     let mut spans = Vec::new();
-    let mut urls = Vec::new();
-    for (index, (line, line_urls)) in lines.iter().enumerate() {
+    let mut links = Vec::new();
+    for (index, (line, line_links)) in lines.iter().enumerate() {
         if index > 0 {
             spans.push(Span::raw(" "));
         }
+        let base = spans_width(&spans);
         spans.extend(line.iter().cloned());
-        for url in line_urls {
-            if !urls.contains(url) {
-                urls.push(url.clone());
-            }
+        for link in line_links {
+            links.push(TextLink {
+                start: base + link.start,
+                end: base + link.end,
+                url: link.url.clone(),
+            });
         }
     }
-    (spans, urls)
+    (spans, links)
 }
 
 fn spans_width(spans: &[Span<'_>]) -> usize {
