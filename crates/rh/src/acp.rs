@@ -247,6 +247,8 @@ impl Bridge {
                 cwd: Some(cwd),
                 model: initial_model,
                 effort: None,
+                model_from_config: None,
+                effort_from_config: None,
                 title: None,
                 parent: None,
             })

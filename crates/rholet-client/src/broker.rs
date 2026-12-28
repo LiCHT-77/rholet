@@ -105,8 +105,14 @@ impl LocalBroker {
                 found.context("the parent session does not exist")?.meta.depth + 1
             }
         };
-        let model_from_config = params.model.as_ref().map(|_| false);
-        let effort_from_config = params.effort.as_ref().map(|_| false);
+        let model_from_config = params
+            .model
+            .as_ref()
+            .map(|_| params.model_from_config.unwrap_or(false));
+        let effort_from_config = params
+            .effort
+            .as_ref()
+            .map(|_| params.effort_from_config.unwrap_or(false));
         let meta = SessionMeta {
             id: SessionId::generate(),
             cwd: cwd

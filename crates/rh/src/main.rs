@@ -162,6 +162,8 @@ async fn dispatch(args: Args, resume_token: Option<String>) -> Result<ExitCode> 
             cwd: session_cwd(new.cwd, remote)?,
             model: new.model,
             effort: new.effort,
+            model_from_config: None,
+            effort_from_config: None,
             title: new.title,
             parent: None,
         })

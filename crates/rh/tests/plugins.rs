@@ -777,6 +777,37 @@ async fn config_reload_updates_defaults_without_replacing_session_choices() {
 }
 
 #[tokio::test]
+async fn inherited_config_defaults_stay_reloadable_in_created_sessions() {
+    let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
+    let broker = home.broker().await;
+    let id = broker
+        .create(rholet_protocol::method::CreateParams {
+            cwd: Some(home.project().to_str().unwrap().to_owned()),
+            model: Some("bench/one".into()),
+            effort: Some("low".into()),
+            model_from_config: Some(true),
+            effort_from_config: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let client = home.attach(&id).await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+
+    let config_path = home.path("config/rholet/config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("model");
+    fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/one"));
+
+    home.configure(r#"{"model":"bench/two","effort":"medium"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/two"));
+    assert_eq!(meta().await["effort"], json!("medium"));
+}
+
+#[tokio::test]
 async fn config_reload_preserves_legacy_values_with_unknown_provenance() {
     let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
     let id = home.create().await;

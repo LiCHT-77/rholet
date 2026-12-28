@@ -363,6 +363,12 @@ pub struct CreateParams {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Override whether the initial values came from configuration. Used when one session
+    /// inherits another session's effective values; omitted values are session-specific.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_from_config: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_from_config: Option<bool>,
     pub title: Option<String>,
     pub parent: Option<SessionId>,
 }

@@ -31,12 +31,6 @@ fn effort_rotation(model: Option<&str>) -> &'static [&'static str] {
     }
 }
 
-fn inherited_setting(value: &Option<String>, from_config: Option<bool>) -> Option<String> {
-    // Unknown provenance belongs to pre-upgrade journals; preserving the value is safer than
-    // discarding what may have been an explicit choice.
-    value.clone().filter(|_| from_config != Some(true))
-}
-
 fn next_effort(model: Option<&str>, current: Option<&str>) -> &'static str {
     let rotation = effort_rotation(model);
     let index = current
@@ -745,9 +739,13 @@ impl App {
                 if let Some(live) = &self.live {
                     let meta = &live.0.state.meta;
                     self.creating_session = true;
-                    let model = inherited_setting(&meta.model, meta.model_from_config);
-                    let effort = inherited_setting(&meta.effort, meta.effort_from_config);
-                    self.connection.create_session(meta.cwd.clone(), model, effort);
+                    self.connection.create_session(
+                        meta.cwd.clone(),
+                        meta.model.clone(),
+                        meta.effort.clone(),
+                        meta.model_from_config,
+                        meta.effort_from_config,
+                    );
                 } else {
                     self.say(NoticeLevel::Error, "not connected to the session".into());
                 }
@@ -1059,14 +1057,6 @@ mod tests {
         assert_eq!(next_effort(None, Some("xhigh")), "max");
         assert_eq!(next_effort(None, Some("max")), "none");
         assert_eq!(next_effort(None, Some("default")), "none");
-    }
-
-    #[test]
-    fn new_sessions_do_not_turn_config_defaults_into_explicit_choices() {
-        let value = Some("p/m".to_owned());
-        assert_eq!(inherited_setting(&value, Some(true)), None);
-        assert_eq!(inherited_setting(&value, Some(false)), value);
-        assert_eq!(inherited_setting(&value, None), value);
     }
 
     #[test]
