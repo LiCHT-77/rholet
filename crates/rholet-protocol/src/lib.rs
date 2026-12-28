@@ -14,7 +14,7 @@ pub use method::{EventCursor, SessionSummary};
 pub use rpc::{ErrorObject, Message, RpcId, RpcResult};
 pub use state::*;
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
