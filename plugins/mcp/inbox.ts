@@ -37,6 +37,8 @@ export const report = (rholet: Rholet, text: string, images?: Picture[]) => tell
 export class Guard {
   constructor(readonly rholet: Rholet) {
     rholet.hooks.on("turn.before", async ({ turn_id }) => {
+      // A resumed turn can be too old for the bounded snapshot; its durable classification is still correct.
+      if (this.#state.turn === turn_id) return;
       let unattended = true;
       try {
         unattended = await this.#unattended(turn_id);
