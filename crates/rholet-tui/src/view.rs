@@ -627,7 +627,7 @@ struct FullFormRows {
     tail_start: usize,
 }
 
-fn form_action_row(form: &Form, _width: usize) -> Row {
+fn form_action_rows(form: &Form, width: usize) -> Vec<Row> {
     let focused = form.focus == form.fields.len();
     let options: Vec<_> = form
         .actions()
@@ -643,7 +643,13 @@ fn form_action_row(form: &Form, _width: usize) -> Row {
             vec![Span::styled(format!("[ {label} ]"), style)]
         })
         .collect();
-    horizontal_options(options).into()
+    if options_width(&options) <= width {
+        return vec![horizontal_options(options).into()];
+    }
+    options
+        .into_iter()
+        .map(|spans| Line::from(spans).into())
+        .collect()
 }
 
 fn address_rows(address: &str, width: usize) -> Vec<Row> {
@@ -776,20 +782,23 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
             (focus_start, focus_end) = control_focus.unwrap_or((start, rows.len()));
         }
     }
-    if form.focus == form.fields.len() {
-        focus_start = rows.len();
-        focus_end = rows.len() + 1;
-    }
+    let action_focused = form.focus == form.fields.len();
     if let Some(address) = address {
         (focus_start, focus_end) = address;
     }
-    let tail_start = rows.len();
-    rows.push(form_action_row(form, width));
     if let Some(error) = &form.error {
         rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
     }
     if more > 0 {
         rows.push(Line::styled(format!("  {more} more waiting"), DIM).into());
+    }
+    let tail_start = rows.len();
+    if action_focused {
+        focus_start = tail_start;
+    }
+    rows.extend(form_action_rows(form, width));
+    if action_focused {
+        focus_end = rows.len();
     }
     FullFormRows {
         rows,
@@ -801,6 +810,7 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
 
 struct ElicitationLines {
     rows: Vec<Row>,
+    actions_visible: bool,
     critical_visible: bool,
 }
 
@@ -819,19 +829,29 @@ fn elicitation_lines(
     if full.rows.len() <= max_rows {
         return ElicitationLines {
             rows: full.rows,
+            actions_visible: max_rows > 0,
             critical_visible: max_rows > 0,
         };
     }
     if max_rows == 0 {
         return ElicitationLines {
             rows: Vec::new(),
+            actions_visible: false,
             critical_visible: false,
         };
     }
     let tail_len = full.rows.len() - full.tail_start;
     if max_rows <= tail_len + 1 {
+        let rows = if max_rows > tail_len {
+            let mut rows = vec![Line::styled("  …", DIM).into()];
+            rows.extend(full.rows[full.tail_start..].iter().cloned());
+            rows
+        } else {
+            full.rows[full.tail_start + tail_len - max_rows..].to_vec()
+        };
         return ElicitationLines {
-            rows: full.rows.into_iter().take(max_rows).collect(),
+            rows,
+            actions_visible: max_rows >= tail_len,
             critical_visible: false,
         };
     }
@@ -848,6 +868,7 @@ fn elicitation_lines(
     let address_cut = matches!(elicitation.mode, ElicitationMode::Url { .. }) && focus_len > body_capacity;
     ElicitationLines {
         rows,
+        actions_visible: true,
         critical_visible: !address_cut,
     }
 }
@@ -1007,7 +1028,11 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     app.form_interactive = has_form
         && !has_approval
         && panel_rows > 0
-        && form_layout.as_ref().is_some_and(|layout| layout.critical_visible);
+        && form_layout.as_ref().is_some_and(|layout| layout.actions_visible);
+    app.form_incomplete = has_form
+        && form_layout
+            .as_ref()
+            .is_some_and(|layout| !layout.critical_visible);
     let [body, panel_area, input, hints, status] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(panel_rows as u16),
@@ -2200,12 +2225,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_page_whose_address_does_not_fit_cannot_be_accepted() {
-        let mut f = Fixture::new(30, 16).await;
+    async fn a_page_whose_address_does_not_fit_can_still_be_declined() {
+        let mut f = Fixture::new(30, 10).await;
         f.app.open_browser = |_| panic!("opened without showing the address");
         f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
-        f.screen();
+        let screen = f.screen();
+        assert!(screen.contains("[ Decline ]"), "{screen}");
         f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "decline");
     }
 
     #[test]
