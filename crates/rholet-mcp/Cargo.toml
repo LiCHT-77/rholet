@@ -1,0 +1,29 @@
+[package]
+name = "rholet-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+http.workspace = true
+oauth2.workspace = true
+reqwest.workspace = true
+rholet-store.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sse-stream.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true

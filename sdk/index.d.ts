@@ -109,6 +109,12 @@ export interface Rholet {
     request(request: ElicitationRequest, options?: CallOptions): Promise<ElicitationResult>;
   };
   readonly sessions: Sessions;
+  /** Connections to Model Context Protocol servers. */
+  readonly mcp: Mcp;
+  readonly schema: {
+    /** Explains the first mismatch with a JSON Schema (2020-12 by default). `what` names the value in the text. */
+    validate(schema: unknown, value: unknown, what?: string): string | undefined;
+  };
   /** Accounts the user signed in to with `rh login <provider>`. */
   readonly accounts: { get(name: string, options?: CallOptions): Promise<Account> };
   readonly fs: FileSystem;
@@ -123,6 +129,112 @@ export interface Rholet {
   updateSession(patch: { title?: string; model?: string; effort?: string }): void;
   env(name: string): string | undefined;
   sleep(ms: number, options?: CallOptions): Promise<void>;
+}
+
+export type McpServer = {
+  /** How long to wait for an answer that shows no progress. */
+  timeout_seconds?: number;
+  /** Skips the probe for the current protocol and starts with this version. */
+  protocol_version?: string;
+} & (
+  | { command: string; args?: string[]; env?: Record<string, string>; cwd?: string }
+  | { url: string; headers?: Record<string, string>; auth?: McpAuth; allow_private_addresses?: boolean }
+);
+
+export type McpAuth =
+  | {
+      type: "oauth";
+      client_id?: string;
+      client_secret?: string;
+      client_metadata_url?: string;
+      issuer?: string;
+      scopes?: string[];
+      redirect_port?: number;
+    }
+  | {
+      type: "client_credentials";
+      client_id: string;
+      client_secret?: string;
+      private_key_pem?: string;
+      signing_algorithm?: string;
+      issuer?: string;
+      scopes?: string[];
+    }
+  | {
+      type: "enterprise";
+      client_id: string;
+      client_secret?: string;
+      issuer?: string;
+      scopes?: string[];
+      idp: {
+        issuer: string;
+        client_id: string;
+        client_secret?: string;
+        token_endpoint?: string;
+        redirect_port?: number;
+        id_token?: string;
+        refresh_token?: string;
+      };
+    };
+
+export interface Mcp {
+  /** `unauthorized` carries the server's `WWW-Authenticate` header, or nothing when it sent none. */
+  connect(
+    request: { name: string; server: McpServer; client: { name: string; version: string; capabilities: object } },
+    options?: CallOptions,
+  ): Promise<McpConnection | { unauthorized: string }>;
+  signIn(request: { server: McpServer; challenge?: string }, options?: CallOptions): Promise<McpSignIn>;
+  /** Forgets the sign-in. `false` means there was none. */
+  signOut(server: McpServer): Promise<boolean>;
+}
+
+export interface McpError {
+  code: number;
+  message: string;
+  data?: any;
+}
+
+export type McpOutcome = { result: any } | { error: McpError } | { unauthorized: string };
+
+export type McpEvent =
+  /** The server waits for `respond`. Only servers before 2026-07-28 ask this way. */
+  | { type: "elicitation"; id: number; params: any }
+  | { type: "withdrawn"; id: number }
+  | { type: "progress"; key: string; params: any }
+  | { type: "notification"; method: string; params: any }
+  | { type: "closed"; reason: string };
+
+export interface McpConnection {
+  readonly server: {
+    protocolVersion: string;
+    capabilities: Record<string, any>;
+    serverInfo?: { name: string; title?: string; version: string };
+    instructions?: string;
+  };
+  request(method: string, params?: object, options?: McpRequestOptions): Promise<McpOutcome>;
+  events(options?: CallOptions): AsyncIterable<McpEvent>;
+  respond(id: number, result: object): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface McpRequestOptions extends CallOptions {
+  /** Names the request in `progress` events. */
+  key?: string;
+  /** Zero waits for as long as the connection lasts. */
+  timeoutMs?: number;
+  /** Asks the server even when an earlier answer is still valid. */
+  fresh?: boolean;
+  /** Headers for the parameters that an extension exposes to HTTP intermediaries. */
+  headers?: Record<string, string>;
+}
+
+export interface McpSignIn {
+  /** The page where the user signs in. */
+  readonly url: string;
+  finished(options?: CallOptions): Promise<void>;
+  /** Takes the address the browser ended up at, for a browser on another machine. */
+  paste(address: string): Promise<void>;
+  close(): Promise<void>;
 }
 
 export interface Account {

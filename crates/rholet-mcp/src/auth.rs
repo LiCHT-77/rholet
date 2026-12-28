@@ -1,0 +1,402 @@
+use crate::{
+    config::{Auth, ClientCredentials, Enterprise, HttpEndpoint, IdentityProvider, OauthClient},
+    store::CredentialFile,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use oauth2::{ClientSecret, RefreshToken, TokenResponse};
+use rholet_store::Paths;
+use rmcp::transport::auth::{
+    AuthError, AuthorizationManager, AuthorizationRequest, ClientCredentialsConfig, JwtSigningAlgorithm,
+    OAuthClientConfig, OAuthState, WWWAuthenticateParams, default_oauth_http_client,
+    enterprise::{EmaAuthorizationServer, EmaClientAuthentication, EmaExchangeRequest},
+};
+use std::{collections::BTreeSet, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, mpsc},
+    time::timeout,
+};
+use url::Url;
+
+const CALLBACK: &str = "/callback";
+const MAX_REQUEST: usize = 64 * 1024;
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// What a request carries to prove who sends it.
+pub(crate) struct Credentials {
+    pub manager: AuthorizationManager,
+    /// A token that replaces the ones of `manager`.
+    pub token: Option<String>,
+}
+
+async fn manager(address: &str, private: bool, issuer: Option<&str>) -> Result<AuthorizationManager> {
+    let mut manager = if private {
+        AuthorizationManager::new_allowing_private_addresses(address).await?
+    } else {
+        AuthorizationManager::new(address).await?
+    };
+    if let Some(issuer) = issuer {
+        manager.set_expected_issuer(issuer)?;
+    }
+    Ok(manager)
+}
+
+fn sign_in_file(paths: &Paths, server: &HttpEndpoint) -> Option<CredentialFile> {
+    match &server.auth {
+        Auth::Oauth(client) => Some(CredentialFile::new(
+            paths,
+            &server.url,
+            client.client_id.as_deref(),
+        )),
+        Auth::ClientCredentials(_) => None,
+        Auth::Enterprise(Enterprise { idp, .. }) => Some(CredentialFile::new(
+            paths,
+            &idp.issuer,
+            Some(idp.client_id.as_str()),
+        )),
+    }
+}
+
+/// Forgets the sign-in. `false` means there was none.
+pub fn sign_out(paths: &Paths, server: &HttpEndpoint) -> Result<bool> {
+    Ok(match sign_in_file(paths, server) {
+        Some(file) => file.remove()?,
+        None => false,
+    })
+}
+
+pub(crate) async fn credentials(paths: &Paths, server: &HttpEndpoint) -> Result<Credentials> {
+    let private = server.allow_private_addresses;
+    match &server.auth {
+        Auth::Oauth(client) => {
+            let mut manager = manager(&server.url, private, client.issuer.as_deref()).await?;
+            manager.set_credential_store(CredentialFile::new(
+                paths,
+                &server.url,
+                client.client_id.as_deref(),
+            ));
+            if manager.initialize_from_store().await?
+                && let (Some(id), Some(secret)) = (&client.client_id, &client.client_secret)
+            {
+                let config = OAuthClientConfig::new(id, format!("http://127.0.0.1{CALLBACK}"));
+                manager.configure_client(config.with_client_secret(secret))?;
+            }
+            Ok(Credentials { manager, token: None })
+        }
+        Auth::ClientCredentials(client) => {
+            let mut manager = manager(&server.url, private, client.issuer.as_deref()).await?;
+            manager.set_metadata(manager.resolve_metadata().await?.metadata);
+            let config = client_credentials(client, &server.url, &manager)?;
+            manager.configure_client_credentials(&config)?;
+            // The SDK's future for signed assertions cannot move between threads.
+            let runtime = tokio::runtime::Handle::current();
+            let exchange = move || {
+                let exchanged = runtime.block_on(manager.exchange_client_credentials(&config));
+                exchanged.map(|_| manager)
+            };
+            let manager = tokio::task::spawn_blocking(exchange).await??;
+            Ok(Credentials { manager, token: None })
+        }
+        Auth::Enterprise(client) => {
+            let manager = manager(&server.url, private, client.issuer.as_deref()).await?;
+            let token = enterprise_token(paths, server, client, &manager).await?;
+            Ok(Credentials {
+                manager,
+                token: Some(token),
+            })
+        }
+    }
+}
+
+fn client_credentials(
+    client: &ClientCredentials,
+    resource: &str,
+    manager: &AuthorizationManager,
+) -> Result<ClientCredentialsConfig> {
+    let client_id = client.client_id.clone();
+    let resource = Some(resource.to_owned());
+    let scopes = if client.scopes.is_empty() {
+        manager.select_scopes(None, &[])
+    } else {
+        client.scopes.clone()
+    };
+    if let Some(key) = &client.private_key_pem {
+        let signing_algorithm = match client.signing_algorithm.as_deref().unwrap_or("ES256") {
+            "RS256" => JwtSigningAlgorithm::RS256,
+            "RS384" => JwtSigningAlgorithm::RS384,
+            "RS512" => JwtSigningAlgorithm::RS512,
+            "ES256" => JwtSigningAlgorithm::ES256,
+            "ES384" => JwtSigningAlgorithm::ES384,
+            other => bail!("auth.signing_algorithm {other} is not supported"),
+        };
+        return Ok(ClientCredentialsConfig::PrivateKeyJwt {
+            client_id,
+            signing_key: key.as_bytes().to_vec(),
+            signing_algorithm,
+            token_endpoint_audience: None,
+            scopes,
+            resource,
+        });
+    }
+    let client_secret = client.client_secret.clone();
+    Ok(ClientCredentialsConfig::ClientSecret {
+        client_id,
+        client_secret: client_secret.context("auth needs client_secret or private_key_pem")?,
+        scopes,
+        resource,
+    })
+}
+
+fn registration(
+    issuer: &str,
+    token_endpoint: &str,
+    id: &str,
+    secret: Option<&str>,
+) -> EmaAuthorizationServer {
+    let server = EmaAuthorizationServer::new(issuer, token_endpoint, id);
+    match secret {
+        Some(secret) => server.with_client_authentication(EmaClientAuthentication::ClientSecretBasic(
+            ClientSecret::new(secret.to_owned()),
+        )),
+        None => server,
+    }
+}
+
+async fn enterprise_token(
+    paths: &Paths,
+    server: &HttpEndpoint,
+    client: &Enterprise,
+    manager: &AuthorizationManager,
+) -> Result<String> {
+    let idp = &client.idp;
+    let stored = CredentialFile::new(paths, &idp.issuer, Some(&idp.client_id)).read()?;
+    let stored = stored.and_then(|stored| stored.token_response);
+    let refresh_token = idp.refresh_token.clone().map(RefreshToken::new);
+    let refresh_token = refresh_token.or_else(|| stored.as_ref()?.refresh_token().cloned());
+    let id_token = idp.id_token.clone().or_else(|| {
+        let id_token = stored.as_ref()?.extra_fields().0.get("id_token")?;
+        Some(id_token.as_str()?.to_owned())
+    });
+    if refresh_token.is_none() && id_token.is_none() {
+        return Err(AuthError::AuthorizationRequired.into());
+    }
+
+    let metadata = manager.resolve_metadata().await?.metadata;
+    let issuer = metadata
+        .issuer
+        .context("the authorization server names no issuer")?;
+    let resource_server = registration(
+        &issuer,
+        &metadata.token_endpoint,
+        &client.client_id,
+        client.client_secret.as_deref(),
+    );
+    let token_endpoint = match &idp.token_endpoint {
+        Some(endpoint) => endpoint.clone(),
+        None => {
+            let idp = self::manager(&idp.issuer, server.allow_private_addresses, Some(&idp.issuer)).await?;
+            idp.resolve_metadata().await?.metadata.token_endpoint
+        }
+    };
+    let identity_provider = registration(
+        &idp.issuer,
+        &token_endpoint,
+        &idp.client_id,
+        idp.client_secret.as_deref(),
+    );
+    let scopes = if client.scopes.is_empty() {
+        manager.select_scopes(None, &[])
+    } else {
+        client.scopes.clone()
+    };
+    let resource = server.url.as_str();
+    let request = match (&refresh_token, &id_token) {
+        (Some(token), _) => EmaExchangeRequest::new(identity_provider, resource_server, resource, token),
+        (None, Some(token)) => {
+            EmaExchangeRequest::new_with_id_token(identity_provider, resource_server, resource, token)
+        }
+        (None, None) => unreachable!("checked above"),
+    };
+    let http = default_oauth_http_client()?;
+    let token = request.with_scopes(scopes).exchange(&http, &http).await;
+    match token {
+        Ok(token) => Ok(token.access_token.secret().clone()),
+        Err(e) => Err(anyhow!(e).context("the identity provider sign-in does not open this server")),
+    }
+}
+
+/// A sign-in that waits for the user to finish it in a browser.
+pub struct SignIn {
+    state: Mutex<OAuthState>,
+    listener: TcpListener,
+    redirect_uri: Url,
+    url: String,
+    pasted: (mpsc::Sender<String>, Mutex<mpsc::Receiver<String>>),
+}
+
+impl SignIn {
+    /// `challenge` is the `WWW-Authenticate` header of the refusal that led here.
+    pub async fn start(paths: &Paths, server: &HttpEndpoint, challenge: Option<&str>) -> Result<Self> {
+        let private = server.allow_private_addresses;
+        match &server.auth {
+            Auth::Oauth(client) => Self::open(paths, &server.url, private, client, challenge).await,
+            Auth::ClientCredentials(_) => {
+                bail!("this server uses client credentials, which need no sign-in")
+            }
+            Auth::Enterprise(Enterprise { idp, .. }) => {
+                let IdentityProvider {
+                    issuer,
+                    client_id,
+                    client_secret,
+                    redirect_port,
+                    ..
+                } = idp;
+                let client = OauthClient {
+                    client_id: Some(client_id.clone()),
+                    client_secret: client_secret.clone(),
+                    issuer: Some(issuer.clone()),
+                    scopes: vec!["openid".into(), "offline_access".into()],
+                    redirect_port: *redirect_port,
+                    ..Default::default()
+                };
+                Self::open(paths, issuer, private, &client, None).await
+            }
+        }
+    }
+
+    async fn open(
+        paths: &Paths,
+        address: &str,
+        private: bool,
+        client: &OauthClient,
+        challenge: Option<&str>,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", client.redirect_port)).await;
+        let listener = listener.context("cannot wait for the browser")?;
+        let redirect_uri = format!("http://127.0.0.1:{}{CALLBACK}", listener.local_addr()?.port());
+
+        let file = CredentialFile::new(paths, address, client.client_id.as_deref());
+        let mut manager = manager(address, private, client.issuer.as_deref()).await?;
+        let granted = file.read()?.map(|stored| stored.granted_scopes);
+        manager.set_credential_store(file);
+
+        let mut request = AuthorizationRequest::new(&redirect_uri)
+            .with_client_name("Rholet")
+            .with_initial_scope_selection();
+        if let Some(id) = &client.client_id {
+            request = request.with_preregistered_client(id);
+        }
+        if let Some(secret) = &client.client_secret {
+            request = request.with_client_secret(secret);
+        }
+        if let Some(url) = &client.client_metadata_url {
+            request = request.with_client_metadata_url(url);
+        }
+        if let Some(challenge) = challenge {
+            request = request.with_challenge(challenge);
+        }
+        let base = address.parse()?;
+        let challenge = challenge.map(|header| WWWAuthenticateParams::parse(header, &base));
+        if let Some(challenge) = challenge.filter(WWWAuthenticateParams::is_insufficient_scope) {
+            let mut scopes: BTreeSet<String> = granted.into_iter().flatten().collect();
+            scopes.extend(client.scopes.iter().cloned());
+            scopes.extend(
+                challenge
+                    .scope
+                    .iter()
+                    .flat_map(|s| s.split_whitespace())
+                    .map(Into::into),
+            );
+            request = request.with_scopes(scopes);
+        } else if !client.scopes.is_empty() {
+            request = request.with_scopes(client.scopes.iter().cloned());
+        }
+
+        let mut state = OAuthState::Unauthorized(manager);
+        state.start_authorization(request).await?;
+        let url = state.get_authorization_url().await?;
+        let (paste, pasted) = mpsc::channel(1);
+        Ok(Self {
+            state: Mutex::new(state),
+            listener,
+            redirect_uri: redirect_uri.parse()?,
+            url,
+            pasted: (paste, Mutex::new(pasted)),
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Takes the address the browser ended up at, for a browser on another machine.
+    pub fn paste(&self, address: String) {
+        let _ = self.pasted.0.try_send(address);
+    }
+
+    pub async fn finish(&self) -> Result<()> {
+        timeout(SIGN_IN_TIMEOUT, self.wait())
+            .await
+            .context("nobody finished the sign-in in time")?
+    }
+
+    async fn wait(&self) -> Result<()> {
+        let mut pasted = self.pasted.1.lock().await;
+        let (sender, mut requests) = mpsc::channel(8);
+        loop {
+            tokio::select! {
+                accepted = self.listener.accept() => {
+                    let (mut stream, _) = accepted?;
+                    let sender = sender.clone();
+                    tokio::spawn(async move {
+                        let target = timeout(Duration::from_secs(30), read_target(&mut stream)).await;
+                        if let Ok(Some(target)) = target {
+                            let _ = sender.send((target, stream)).await;
+                        }
+                    });
+                }
+                Some((target, stream)) = requests.recv() => {
+                    let address = self.redirect_uri.join(&target).ok();
+                    let Some(address) = address.filter(|a| a.path() == CALLBACK) else {
+                        respond(stream, "404 Not Found", "This address does not belong to the sign-in.").await;
+                        continue;
+                    };
+                    let result = self.accept(address.as_str()).await;
+                    let (status, text) = match &result {
+                        Ok(()) => ("200 OK", "Signed in. You can close this page.".to_owned()),
+                        Err(e) => ("400 Bad Request", format!("The sign-in failed: {e:#}")),
+                    };
+                    respond(stream, status, &text).await;
+                    return result;
+                }
+                Some(address) = pasted.recv() => return self.accept(address.trim()).await,
+            }
+        }
+    }
+
+    async fn accept(&self, address: &str) -> Result<()> {
+        Ok(self.state.lock().await.handle_callback_url(address).await?)
+    }
+}
+
+async fn read_target(stream: &mut TcpStream) -> Option<String> {
+    let mut request = Vec::new();
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        if stream.read_buf(&mut request).await.ok()? == 0 || request.len() > MAX_REQUEST {
+            return None;
+        }
+    }
+    let line = String::from_utf8(request).ok()?;
+    Some(line.strip_prefix("GET ")?.split(' ').next()?.to_owned())
+}
+
+async fn respond(mut stream: TcpStream, status: &str, text: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{text}",
+        text.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}

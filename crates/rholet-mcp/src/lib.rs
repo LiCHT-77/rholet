@@ -1,0 +1,12 @@
+//! Connections to Model Context Protocol servers. This crate speaks the protocol through the
+//! official SDK and hands plain JSON to the plugin, which decides what to do with it.
+
+pub mod auth;
+pub mod config;
+mod connection;
+mod http;
+mod store;
+
+pub use auth::{SignIn, sign_out};
+pub use config::{Endpoint, HttpEndpoint, ServerConfig};
+pub use connection::{ClientFeatures, ConnectError, Connection, Event, Outcome, Request};

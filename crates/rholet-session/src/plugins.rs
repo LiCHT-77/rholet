@@ -180,6 +180,7 @@ impl Session {
             let _ = self.hub.commit(Event::CommandsChanged);
         }
         self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
+        self.mcp.lock().unwrap().retain(|_, handle| handle.plugin != name);
         let prefix = format!("{name}:");
         let mut lanes = self.event_lanes.lock().unwrap();
         let removed: Vec<_> = lanes

@@ -1,4 +1,4 @@
-use crate::{exec::ExecProcess, hub::Hub, telemetry::Span};
+use crate::{exec::ExecProcess, hub::Hub, mcp::McpHandle, telemetry::Span};
 use anyhow::Result;
 use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::registry::Registry;
@@ -42,6 +42,7 @@ pub struct Session {
     pub outputs: Mutex<HashMap<CallId, String>>,
     pub flushes: mpsc::UnboundedSender<CallId>,
     pub connections: Mutex<HashMap<u32, Connection>>,
+    pub mcp: Mutex<HashMap<u32, McpHandle>>,
     pub execs: Mutex<HashMap<rholet_protocol::ExecId, Arc<ExecProcess>>>,
     pub event_lanes: Mutex<HashMap<String, Arc<EventLane>>>,
     pub context_cover: Mutex<Option<(u32, MessageId)>>,
