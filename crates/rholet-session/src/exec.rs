@@ -156,6 +156,57 @@ fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: s
 }
 
 #[cfg(target_os = "linux")]
+fn parse_stat(stat: &str) -> Option<(char, i32)> {
+    let (_, fields) = stat.rsplit_once(')')?;
+    let mut fields = fields.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let pgrp = fields.nth(1)?.parse().ok()?;
+    Some((state, pgrp))
+}
+
+// /proc/<pid>/stat describes only the main thread. A thread-group leader can be a zombie while
+// worker threads keep the process alive, so a zombie leader needs one level of task inspection.
+#[cfg(target_os = "linux")]
+fn inspect_process(path: &Path, group: i32) -> (bool, bool) {
+    let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+        return (false, false);
+    };
+    let Some((state, pgrp)) = parse_stat(&stat) else {
+        return (false, false);
+    };
+    if pgrp != group {
+        return (false, false);
+    }
+    if state != 'Z' {
+        return (true, true);
+    }
+    let Ok(tasks) = std::fs::read_dir(path.join("task")) else {
+        return (true, true);
+    };
+    let mut saw_thread = false;
+    for task in tasks.flatten() {
+        if !task
+            .file_name()
+            .to_string_lossy()
+            .chars()
+            .all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if let Ok(stat) = std::fs::read_to_string(task.path().join("stat"))
+            && let Some((state, _)) = parse_stat(&stat)
+        {
+            saw_thread = true;
+            if state != 'Z' {
+                return (true, true);
+            }
+        }
+    }
+    // A race that hides every thread is unknown; keep the execution alive rather than losing it.
+    (true, !saw_thread)
+}
+
+#[cfg(target_os = "linux")]
 fn group_alive(group: i32) -> bool {
     let mut saw_member = false;
     if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -168,19 +219,10 @@ fn group_alive(group: i32) -> bool {
             if !numeric {
                 continue;
             }
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some((_, fields)) = stat.rsplit_once(')') else {
-                continue;
-            };
-            let mut fields = fields.split_whitespace();
-            let (Some(state), Some(_ppid), Some(pgrp)) = (fields.next(), fields.next(), fields.next()) else {
-                continue;
-            };
-            if pgrp.parse::<i32>() == Ok(group) {
+            let (member, live) = inspect_process(&entry.path(), group);
+            if member {
                 saw_member = true;
-                if !state.starts_with('Z') {
+                if live {
                     return true;
                 }
             }
@@ -258,6 +300,17 @@ fn finish_reason(exec: &Exec) -> Option<ExecWaitReason> {
         ExecStatus::Exited => Some(ExecWaitReason::Exited),
         ExecStatus::Stopped => Some(ExecWaitReason::Stopped),
         ExecStatus::Interrupted => Some(ExecWaitReason::Interrupted),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::parse_stat;
+
+    #[test]
+    fn linux_stat_parsing_handles_spaces_in_command_names() {
+        assert_eq!(parse_stat("123 (worker) Z 1 456 7"), Some(('Z', 456)));
+        assert_eq!(parse_stat("123 (odd name) S 1 456 7"), Some(('S', 456)));
     }
 }
 
