@@ -777,6 +777,47 @@ async fn config_reload_updates_defaults_without_replacing_session_choices() {
 }
 
 #[tokio::test]
+async fn config_reload_preserves_legacy_values_with_unknown_provenance() {
+    let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
+    let id = home.create().await;
+    home.ok(&["stop", id.as_str()]).await;
+
+    fn strip_provenance(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                object.remove("model_from_config");
+                object.remove("effort_from_config");
+                for value in object.values_mut() {
+                    strip_provenance(value);
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(strip_provenance),
+            _ => {}
+        }
+    }
+    let journal = home.paths().journal_file(&id);
+    let stripped = fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            strip_provenance(&mut value);
+            serde_json::to_string(&value).unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&journal, format!("{stripped}\n")).unwrap();
+
+    let client = home.attach(&id).await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+    assert_eq!(meta().await["model"], json!("bench/one"));
+    home.configure(r#"{"model":"bench/two","effort":"medium"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/one"));
+    assert_eq!(meta().await["effort"], json!("low"));
+}
+
+#[tokio::test]
 async fn exhausting_the_loop_step_limit_is_incomplete_instead_of_successful() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"agent-loop":{"config":{"max_steps":1}}}}"#,
