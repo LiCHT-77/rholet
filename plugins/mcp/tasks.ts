@@ -17,6 +17,8 @@ interface Pending {
   server: string;
   taskId: string;
   tool: string;
+  /** The parts of the tool definition that shape its output for the model. */
+  format?: { outputSchema?: any; _meta?: any };
   /** A result that is not in the conversation yet. It survives the server forgetting the task. */
   result?: { value: any };
 }
@@ -55,10 +57,17 @@ export class Tasks {
   }
 
   /** Tells the model how a task of an earlier process ended. */
-  #deliver(key: string, owner: string, taskId: string, tool: string, completed: Promise<any>) {
+  #deliver(
+    key: string,
+    owner: string,
+    taskId: string,
+    tool: string,
+    completed: Promise<any>,
+    format: any = {},
+  ) {
     const about = `[A tool call from before a restart ended: ${tool} of the MCP server ${owner}]`;
     completed
-      .then((result) => (toOutput(this.rholet, {}, result) as { content: Block[] }).content)
+      .then((result) => (toOutput(this.rholet, format, result) as { content: Block[] }).content)
       .catch((error): Block[] => [{ type: "text", text: `It failed: ${error.message}` }])
       .then(async (content) => {
         const texts = content.map((block) => (block.type === "text" ? block.text : `[${block.type}]`));
@@ -76,22 +85,22 @@ export class Tasks {
 
   /** Reports results that are already local, even when their server never connects again. */
   reportSaved() {
-    for (const [key, { server: owner, taskId, tool, result: saved }] of Object.entries(this.#pending())) {
+    for (const [key, { server: owner, taskId, tool, format, result: saved }] of Object.entries(this.#pending())) {
       if (!saved || this.#following.has(key)) continue;
       this.#following.add(key);
-      this.#deliver(key, owner, taskId, tool, Promise.resolve(saved.value));
+      this.#deliver(key, owner, taskId, tool, Promise.resolve(saved.value), format);
     }
   }
 
   /** Goes on with the tasks an earlier process of this session started, and tells the model how they end. */
-  resume(server: Server, watch: Watch) {
-    for (const [key, { server: owner, taskId, tool, result: saved }] of Object.entries(this.#pending())) {
+  resume(server: Server, watch: Watch, find: (tool: string) => any = () => undefined) {
+    for (const [key, { server: owner, taskId, tool, format, result: saved }] of Object.entries(this.#pending())) {
       if (owner !== server.name || this.#following.has(key)) continue;
       this.#following.add(key);
       const completed = saved
         ? Promise.resolve(saved.value)
         : this.#follow(server, watch, { taskId, status: "working", pollIntervalMs: 0 }, {});
-      this.#deliver(key, owner, taskId, tool, completed);
+      this.#deliver(key, owner, taskId, tool, completed, format ?? find(tool) ?? {});
     }
   }
 
@@ -99,7 +108,17 @@ export class Tasks {
     const { taskId } = created;
     const key = JSON.stringify([server.name, taskId]);
     this.#following.add(key);
-    this.rholet.state.set(STATE, { ...this.#pending(), [key]: { server: server.name, taskId, tool: tool.name } });
+    const format = {
+      ...(tool.outputSchema !== undefined && { outputSchema: tool.outputSchema }),
+      ...(tool._meta !== undefined && { _meta: tool._meta }),
+    };
+    const pending = {
+      server: server.name,
+      taskId,
+      tool: tool.name,
+      ...(Object.keys(format).length > 0 && { format }),
+    };
+    this.rholet.state.set(STATE, { ...this.#pending(), [key]: pending });
     try {
       return await this.#follow(server, watch, created, options);
     } finally {

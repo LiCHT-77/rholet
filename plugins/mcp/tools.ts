@@ -60,7 +60,9 @@ export const toOutput = (rholet: Rholet, tool: any, result: any): ToolOutput => 
     if (problem) return { content, is_error: true };
   }
   const structured = result.structuredContent;
-  if (structured !== undefined && !content.some((block: Block) => shows(block, structured))) {
+  /** The specification of MCP Apps keeps this value for the app when there is content for the model. */
+  const isForApp = tool._meta?.ui?.resourceUri !== undefined && content.length > 0;
+  if (structured !== undefined && !isForApp && !content.some((block: Block) => shows(block, structured))) {
     content.push({ type: "text", text: JSON.stringify(structured) });
   }
   return { content, is_error: isError };
@@ -71,6 +73,7 @@ export type CallTool = (server: Server, tool: any, input: any, options: RequestO
 /** Keeps the registered tools equal to what the server lists. */
 export class Tools {
   readonly #registered = new Map<string, { spec: string; registration: Disposable }>();
+  #listed: any[] = [];
   constructor(
     readonly server: Server,
     readonly call: CallTool,
@@ -85,7 +88,13 @@ export class Tools {
     return this.#registered.size;
   }
 
+  /** Also finds tools that are hidden from the model. */
+  find(name: string) {
+    return this.#listed.find((tool) => tool.name === name);
+  }
+
   clear() {
+    this.#listed = [];
     for (const { registration } of this.#registered.values()) registration.dispose();
     this.#registered.clear();
   }
@@ -93,6 +102,7 @@ export class Tools {
   async refresh() {
     const { server } = this;
     const listed = server.offers.tools ? await server.list("tools/list", "tools") : [];
+    this.#listed = listed;
     const visible = listed.filter((tool) => tool._meta?.ui?.visibility?.includes("model") ?? true);
     const names = this.names.names(visible.map(this.#fullName), MAX_NAME);
     const current = new Map(visible.map((tool) => [names.get(this.#fullName(tool))!, tool]));

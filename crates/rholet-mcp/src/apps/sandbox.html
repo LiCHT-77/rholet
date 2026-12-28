@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sandbox</title>
+<style>html, body, iframe { width: 100%; height: 100%; margin: 0; border: 0; display: block; background: transparent }</style>
+<body>
+<script>
+const HOST = "{{host}}";
+const RESERVED = "ui/notifications/sandbox-";
+const view = document.createElement("iframe");
+view.setAttribute("sandbox", "allow-scripts allow-forms");
+
+addEventListener("message", ({ source, origin, data }) => {
+  const method = typeof data?.method === "string" ? data.method : "";
+  if (source === parent && origin === HOST) {
+    if (method === `${RESERVED}resource-ready` && !view.isConnected) {
+      const features = { camera: "camera", microphone: "microphone", geolocation: "geolocation", clipboardWrite: "clipboard-write" };
+      const wanted = Object.keys(features).filter((name) => data.params.permissions?.[name]);
+      view.allow = wanted.map((name) => `${features[name]} *`).join("; ");
+      view.srcdoc = data.params.html;
+      document.body.append(view);
+    } else if (!method.startsWith(RESERVED)) {
+      view.contentWindow?.postMessage(data, "*");
+    }
+  } else if (view.isConnected && source === view.contentWindow && !method.startsWith(RESERVED)) {
+    parent.postMessage(data, HOST);
+  }
+});
+parent.postMessage({ jsonrpc: "2.0", method: `${RESERVED}proxy-ready`, params: {} }, HOST);
+</script>
