@@ -344,12 +344,35 @@ impl Model {
     }
 }
 
+pub const PAGE_CONFIG: &str =
+    r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"page":{"path":"page.ts"}}}"#;
+
 pub struct Home {
     pub dir: tempfile::TempDir,
     pub model: Model,
 }
 
 impl Home {
+    /// Adds the `open_page` tool that [`PAGE_CONFIG`] enables.
+    pub fn write_page_plugin(&self) {
+        let code = r#"import { definePlugin } from "@rholet/sdk";
+
+export default definePlugin((rholet) => {
+  rholet.tools.register({
+    name: "open_page",
+    description: "Asks to open a page",
+    parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+    permission: () => ({ kind: "none", title: "open a page" }),
+    async run({ url }, { callId, signal }) {
+      const answer = await rholet.elicitations.request({ message: "Enter your API key", url, call_id: callId }, { signal });
+      return { content: JSON.stringify(answer) };
+    },
+  });
+});
+"#;
+        std::fs::write(self.path("config/rholet/page.ts"), code).unwrap();
+    }
+
     pub async fn new(extra_config: &str) -> Self {
         let model = Model::start().await;
         let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();

@@ -2894,6 +2894,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "ulid",
+ "url",
 ]
 
 [[package]]
@@ -2950,6 +2951,7 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "unicode-width",
+ "url",
 ]
 
 [[package]]

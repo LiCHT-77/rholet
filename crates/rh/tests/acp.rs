@@ -23,10 +23,10 @@ struct Acp {
 
 impl Acp {
     async fn start(home: &Home) -> Self {
-        Self::start_with_elicitation(home, true).await
+        Self::start_with_elicitation(home, json!({"form": {}})).await
     }
 
-    async fn start_with_elicitation(home: &Home, form: bool) -> Self {
+    async fn start_with_elicitation(home: &Home, elicitation: Value) -> Self {
         let mut command = home.command(&["acp"]);
         command
             .stdin(Stdio::piped())
@@ -47,7 +47,6 @@ impl Acp {
             elicitation_requests: Vec::new(),
             auto_elicitations: true,
         };
-        let elicitation = form.then_some(json!({"form": {}}));
         let initialize = acp
             .call(
                 "initialize",
@@ -797,9 +796,40 @@ async fn acp_forwards_an_elicitation_form_and_returns_its_content() {
 }
 
 #[tokio::test]
+async fn acp_asks_a_capable_client_to_open_a_page() {
+    let home = Home::new(common::PAGE_CONFIG).await;
+    home.write_page_plugin();
+    let mut acp = Acp::start_with_elicitation(&home, json!({"form": {}, "url": {}})).await;
+    acp.auto_elicitations = false;
+    let session = acp.new_session(&home).await;
+    let prompt = acp
+        .send_request(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": r#"call open_page {"url":"https://example.com/key"}"#}]}),
+        )
+        .await;
+    let request = loop {
+        let message = acp.read_message().await;
+        if message["method"] == "elicitation/create" {
+            break message;
+        }
+    };
+    let params = &request["params"];
+    assert_eq!(params["mode"], "url");
+    assert_eq!(params["url"], "https://example.com/key");
+    assert_eq!(params["message"], "Enter your API key");
+    assert!(params["elicitationId"].as_str().is_some_and(|id| !id.is_empty()));
+    acp.write(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"action": "accept"}}))
+        .await;
+    acp.wait_response(prompt).await.unwrap();
+    let text = acp.update_texts("agent_message_chunk");
+    assert!(text.contains(r#""action":"accept""#), "{text}");
+}
+
+#[tokio::test]
 async fn acp_cancels_an_elicitation_when_the_client_has_no_form_support() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
-    let mut acp = Acp::start_with_elicitation(&home, false).await;
+    let mut acp = Acp::start_with_elicitation(&home, json!({"url": {}})).await;
     let session = acp.new_session(&home).await;
 
     let response = acp

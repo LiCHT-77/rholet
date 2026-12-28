@@ -1303,16 +1303,19 @@ async fn ask_user_merges_a_custom_answer_after_validation() {
         unreachable!()
     };
     assert_eq!(elicitation.message, "Need input");
+    let rholet_protocol::ElicitationMode::Form { requested_schema } = &elicitation.mode else {
+        panic!("not a form: {elicitation:?}")
+    };
     assert_eq!(
-        elicitation.requested_schema["properties"]["choice"]["enum"],
+        requested_schema["properties"]["choice"]["enum"],
         json!(["first", "second"])
     );
-    assert!(elicitation.requested_schema.get("required").is_none());
+    assert!(requested_schema.get("required").is_none());
     assert_eq!(
-        elicitation.requested_schema["properties"]["choice"]["_meta"]["rholet:required-alternative"],
+        requested_schema["properties"]["choice"]["_meta"]["rholet:required-alternative"],
         json!("choice_custom")
     );
-    assert!(elicitation.requested_schema["properties"]["choice_custom"]["type"].as_str() == Some("string"));
+    assert!(requested_schema["properties"]["choice_custom"]["type"].as_str() == Some("string"));
 
     let error = client
         .error(
@@ -1351,6 +1354,40 @@ async fn ask_user_merges_a_custom_answer_after_validation() {
         )
         .await;
     assert!(error.message.contains("already answered"), "{error}");
+}
+
+#[tokio::test]
+async fn a_page_request_reaches_the_client_and_returns_no_content() {
+    let home = Home::new(common::PAGE_CONFIG).await;
+    home.write_page_plugin();
+    let mut client = home.session().await;
+    let inner = r#"call open_page {\"url\": \"https://\u0430pple.com/key\"}"#;
+    client
+        .prompt(&format!(
+            r#"call task {{"description": "sign in", "prompt": "{inner}"}}"#
+        ))
+        .await;
+    client
+        .until(|event| matches!(event, Event::ElicitationRequested { .. }))
+        .await;
+    let elicitation = client.state().elicitations[0].clone();
+    assert_eq!(elicitation.message, "[sign in] Enter your API key");
+    assert_eq!(
+        elicitation.mode,
+        rholet_protocol::ElicitationMode::Url {
+            url: "https://xn--pple-43d.com/key".into()
+        }
+    );
+    let accept =
+        |content: Value| json!({"elicitation_id": elicitation.id, "action": "accept", "content": content});
+    let error = client
+        .error("elicitation.respond", accept(json!({"key": "secret"})))
+        .await;
+    assert!(error.message.contains("no form content"), "{error}");
+    client.call("elicitation.respond", accept(Value::Null)).await;
+    client.until_idle().await;
+    let answer = client.state().final_text().unwrap_or_default();
+    assert!(answer.contains(r#"{"action":"accept"}"#), "{answer}");
 }
 
 #[tokio::test]

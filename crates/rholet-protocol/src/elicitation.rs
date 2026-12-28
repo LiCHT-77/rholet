@@ -393,6 +393,16 @@ pub fn validate_message(message: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns the address in the exact form a browser would open, so that what the user reads is what
+/// opens: hosts outside ASCII become Punycode and control characters are gone.
+pub fn normalize_url(url: &str) -> Result<String, String> {
+    let url = url::Url::parse(url).map_err(|e| error("url", e))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(error("url", "only http and https addresses can be opened"));
+    }
+    Ok(url.into())
+}
+
 /// Checks that a requested form schema stays within the stable subset understood by both ACP v1
 /// and v2 clients. In particular `pattern` is intentionally unsupported because v2 removed it.
 pub fn validate_schema(schema: &Value) -> Result<(), String> {
@@ -406,9 +416,6 @@ pub fn validate_schema(schema: &Value) -> Result<(), String> {
         .get("properties")
         .ok_or_else(|| error("schema", "properties is required"))?;
     let properties = as_object(properties, "schema.properties")?;
-    if properties.is_empty() {
-        return Err(error("schema.properties", "at least one property is required"));
-    }
     for (name, property) in properties {
         validate_property(name, property)?;
     }
@@ -637,6 +644,29 @@ mod tests {
                 .unwrap_err()
                 .contains("maximum")
         );
+    }
+
+    #[test]
+    fn a_form_may_ask_only_for_confirmation() {
+        let schema = json!({"type": "object", "properties": {}});
+        validate_schema(&schema).unwrap();
+        validate_content(&schema, &json!({})).unwrap();
+    }
+
+    #[test]
+    fn an_address_is_shown_the_way_a_browser_opens_it() {
+        assert_eq!(
+            normalize_url("https://\u{430}pple.com/a\n?b=1").unwrap(),
+            "https://xn--pple-43d.com/a?b=1"
+        );
+        for rejected in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "/relative",
+            "https://",
+        ] {
+            assert!(normalize_url(rejected).is_err(), "{rejected}");
+        }
     }
 
     #[test]

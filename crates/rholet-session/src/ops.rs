@@ -12,10 +12,10 @@ use rholet_plugin::{
     registry::{Kind, Offer},
 };
 use rholet_protocol::{
-    Approval, ApprovalId, Block, CallId, DeltaKind, Elicitation, ElicitationId, ErrorObject, Event,
-    MAX_LIVE_OUTPUT, NoticeLevel, TurnId, Usage, keep_tail,
+    Approval, ApprovalId, Block, CallId, DeltaKind, Elicitation, ElicitationId, ElicitationMode, ErrorObject,
+    Event, MAX_LIVE_OUTPUT, NoticeLevel, TurnId, Usage, keep_tail,
     method::{CreateParams, UpdateParams, notification},
-    now_ms, validate_message, validate_schema,
+    normalize_url, now_ms, validate_message, validate_schema,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -139,18 +139,25 @@ impl HostOps for Session {
                     Ok(json!(answer.ok_or_else(PluginError::aborted)?.decision))
                 }
                 "elicitations.request" => {
-                    let requested_schema = args
-                        .get("requested_schema")
-                        .cloned()
-                        .ok_or_else(|| PluginError::new("requested_schema is required"))?;
-                    validate_schema(&requested_schema).map_err(PluginError::new)?;
                     let message = text(&args, "message")?;
-                    validate_message(&message).map_err(PluginError::new)?;
+                    let mode = match (args.get("requested_schema"), args["url"].as_str()) {
+                        (Some(schema), None) => {
+                            validate_schema(schema).map_err(PluginError::new)?;
+                            validate_message(&message).map_err(PluginError::new)?;
+                            ElicitationMode::Form {
+                                requested_schema: schema.clone(),
+                            }
+                        }
+                        (None, Some(url)) => ElicitationMode::Url {
+                            url: normalize_url(url).map_err(PluginError::new)?,
+                        },
+                        _ => return Err(PluginError::new("either requested_schema or url is required")),
+                    };
                     let elicitation = Elicitation {
                         id: ElicitationId::generate(),
                         call_id: args["call_id"].as_str().map(|id| CallId(id.into())),
                         message,
-                        requested_schema,
+                        mode,
                         created_at: now_ms(),
                     };
                     let answer = self

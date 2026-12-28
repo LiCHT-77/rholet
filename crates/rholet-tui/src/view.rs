@@ -12,8 +12,8 @@ use ratatui::{
     widgets::{Block as Border, Clear, Paragraph},
 };
 use rholet_protocol::{
-    Approval, Block, CallId, ChatMessage, Elicitation, MessageId, Notice, NoticeLevel, Role, SessionState,
-    SessionStatus, ToolRun, ToolStatus, TurnOutcome,
+    Approval, Block, CallId, ChatMessage, Elicitation, ElicitationMode, MessageId, Notice, NoticeLevel, Role,
+    SessionState, SessionStatus, ToolRun, ToolStatus, TurnOutcome,
 };
 use std::{
     collections::HashMap,
@@ -21,6 +21,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use url::Url;
 
 const SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 const MAX_INPUT_ROWS: usize = 10;
@@ -628,11 +629,11 @@ struct FullFormRows {
 
 fn form_action_row(form: &Form, _width: usize) -> Row {
     let focused = form.focus == form.fields.len();
-    let actions = ["Submit", "Decline", "Cancel"];
-    let options: Vec<_> = actions
+    let options: Vec<_> = form
+        .actions()
         .iter()
         .enumerate()
-        .map(|(index, label)| {
+        .map(|(index, (label, _))| {
             let chosen = focused && form.action == index;
             let style = if chosen {
                 Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -645,10 +646,46 @@ fn form_action_row(form: &Form, _width: usize) -> Row {
     horizontal_options(options).into()
 }
 
+fn address_rows(address: &str, width: usize) -> Vec<Row> {
+    let Ok(url) = Url::parse(address) else {
+        return styled(address, Style::new(), width, "", "");
+    };
+    let host = &url[url::Position::BeforeHost..url::Position::AfterHost];
+    let spans = vec![
+        Span::styled(url[..url::Position::BeforeHost].to_owned(), DIM),
+        Span::styled(host.to_owned(), Style::new().fg(Color::Cyan).bold()),
+        Span::raw(url[url::Position::AfterHost..].to_owned()),
+    ];
+    let mut rows: Vec<Row> = wrap_mapped(spans, width, "", "")
+        .into_iter()
+        .map(Row::from)
+        .collect();
+    let warning = Style::new().fg(Color::Yellow);
+    if host.split('.').any(|label| label.starts_with("xn--")) {
+        rows.extend(styled(
+            "This host name can imitate another site. Check who runs it.",
+            warning,
+            width,
+            "",
+            "",
+        ));
+    }
+    if url.scheme() == "http" {
+        rows.extend(styled("This address is not encrypted.", warning, width, "", ""));
+    }
+    rows
+}
+
 fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: usize) -> FullFormRows {
     let mut rows = styled(&elicitation.message, Style::new().bold(), width, "", "  ");
     rows.push(Line::default().into());
     let mut focus_start = rows.len();
+    let mut address = None;
+    if let ElicitationMode::Url { url } = &elicitation.mode {
+        rows.extend(address_rows(url, width));
+        address = Some((focus_start, rows.len()));
+        rows.push(Line::default().into());
+    }
     let mut focus_end = rows.len();
     for (index, field) in form.fields.iter().enumerate() {
         let focused = form.focus == index;
@@ -743,6 +780,9 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         focus_start = rows.len();
         focus_end = rows.len() + 1;
     }
+    if let Some(address) = address {
+        (focus_start, focus_end) = address;
+    }
     let tail_start = rows.len();
     rows.push(form_action_row(form, width));
     if let Some(error) = &form.error {
@@ -805,9 +845,10 @@ fn elicitation_lines(
     let mut rows: Vec<Row> = full.rows[start..(start + body_capacity).min(body_end)].to_vec();
     rows.push(Line::styled("  …", DIM).into());
     rows.extend(full.rows[full.tail_start..].iter().cloned());
+    let address_cut = matches!(elicitation.mode, ElicitationMode::Url { .. }) && focus_len > body_capacity;
     ElicitationLines {
         rows,
-        critical_visible: true,
+        critical_visible: !address_cut,
     }
 }
 
@@ -2103,6 +2144,68 @@ mod tests {
         assert_eq!(request["params"]["action"], "accept");
         assert_eq!(request["params"]["content"]["choice"], "first");
         assert_eq!(request["params"]["content"]["choice_custom"], "custom");
+    }
+
+    fn url_event(url: &str) -> serde_json::Value {
+        json!({
+            "type": "elicitation.requested",
+            "elicitation": {"id": "e", "message": "[files] Enter your API key", "url": url, "created_at": 1}
+        })
+    }
+
+    #[tokio::test]
+    async fn a_page_is_opened_only_when_the_user_chooses_to() {
+        static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut f = Fixture::new(60, 18).await;
+        f.app.open_browser = |url| {
+            OPENED.lock().unwrap().push(url.to_owned());
+            true
+        };
+        f.event(url_event("https://mcp.example.com/set-key?id=1"));
+        let screen = f.screen();
+        assert!(screen.contains("[files] Enter your API key"), "{screen}");
+        assert!(
+            screen.contains("https://mcp.example.com/set-key?id=1"),
+            "{screen}"
+        );
+        assert!(OPENED.lock().unwrap().is_empty());
+
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "accept");
+        assert!(request["params"].get("content").is_none(), "{request}");
+        assert_eq!(*OPENED.lock().unwrap(), ["https://mcp.example.com/set-key?id=1"]);
+    }
+
+    #[tokio::test]
+    async fn a_page_can_be_opened_by_hand_when_no_browser_starts() {
+        let mut f = Fixture::new(70, 18).await;
+        f.app.open_browser = |_| false;
+        f.event(url_event("https://mcp.example.com/"));
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.screen().contains("Open the address yourself"));
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(f.request().await["params"]["action"], "accept");
+    }
+
+    #[tokio::test]
+    async fn a_page_with_a_lookalike_host_is_flagged() {
+        let mut f = Fixture::new(70, 18).await;
+        f.event(url_event("https://xn--pple-43d.com/"));
+        assert!(f.screen().contains("can imitate another site"));
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_address_does_not_fit_cannot_be_accepted() {
+        let mut f = Fixture::new(30, 16).await;
+        f.app.open_browser = |_| panic!("opened without showing the address");
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
     }
 
     #[test]

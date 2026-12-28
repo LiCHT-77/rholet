@@ -102,7 +102,10 @@ export interface Rholet {
     request(request: { title: string; detail?: string; reason?: string }, options?: CallOptions): Promise<Decision>;
   };
   readonly elicitations: {
-    /** Shows a structured input form and waits until a client answers. Form mode is never for credentials. */
+    /**
+     * Shows an input form, or a page to open in the browser, and waits until a client answers.
+     * A form is never for credentials. Accepting a page means the user agreed to open it, not that they finished there.
+     */
     request(request: ElicitationRequest, options?: CallOptions): Promise<ElicitationResult>;
   };
   readonly sessions: Sessions;
@@ -232,13 +235,20 @@ export interface PermissionPolicy {
 export type PermissionDecision = { action: "allow" } | { action: "ask" | "deny"; reason?: string };
 export type Decision = "allow" | "allow_always" | "deny";
 
-export interface ElicitationRequest {
+export type ElicitationRequest = {
   message: string;
-  /** Restricted JSON Schema shared by ACP v1 and v2 form mode. `pattern` is intentionally unsupported. */
-  requested_schema: ElicitationSchema;
-  /** Tool call the form belongs to, when the request is made while one runs. */
+  /** Tool call the request belongs to, when it is made while one runs. */
   call_id?: string;
-}
+} & (
+  | {
+      /** Restricted JSON Schema shared by ACP v1 and v2 form mode. `pattern` is intentionally unsupported. */
+      requested_schema: ElicitationSchema;
+    }
+  | {
+      /** An `http` or `https` address. It is opened only after the user agreed to the full address. */
+      url: string;
+    }
+);
 
 export interface ElicitationSchema {
   type: "object";

@@ -13,7 +13,7 @@ export default definePlugin((rholet) => {
     await child.call("approval.respond", { approval_id: approval.id, decision }).catch(() => {});
   };
 
-  /** Shows the child's input forms in this session, where the user is looking. */
+  /** Shows the child's input requests in this session, where the user is looking. */
   const forwardElicitation = async (
     child: SessionConnection,
     elicitation: any,
@@ -21,8 +21,9 @@ export default definePlugin((rholet) => {
     fallbackLabel: string,
     signal: AbortSignal,
   ) => {
+    const { requested_schema, url } = elicitation;
     const request = (message: string) =>
-      rholet.elicitations.request({ message, requested_schema: elicitation.requested_schema }, { signal });
+      rholet.elicitations.request(url ? { message, url } : { message, requested_schema }, { signal });
     let answer;
     try {
       answer = await request(`[${label}] ${elicitation.message}`);

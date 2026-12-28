@@ -51,6 +51,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "3"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 
 [workspace.lints.rust]
