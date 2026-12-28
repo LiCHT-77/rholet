@@ -146,6 +146,8 @@ fn summary(row: &Row) -> rusqlite::Result<SessionSummary> {
             title: row.get(3)?,
             model: row.get(4)?,
             effort: row.get(5)?,
+            model_from_config: None,
+            effort_from_config: None,
             parent: row.get::<_, Option<String>>(6)?.map(SessionId),
             depth: row.get(7)?,
         },
@@ -178,6 +180,8 @@ mod tests {
             title: Some("t".into()),
             model: None,
             effort: None,
+            model_from_config: None,
+            effort_from_config: None,
             parent: None,
             depth: 0,
         }

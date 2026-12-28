@@ -688,6 +688,28 @@ async fn config_reload_restarts_plugins_with_the_new_configuration() {
 }
 
 #[tokio::test]
+async fn config_reload_updates_defaults_without_replacing_session_choices() {
+    let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
+    let client = home.session().await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+    assert_eq!(meta().await["model"], json!("bench/one"));
+    assert_eq!(meta().await["effort"], json!("low"));
+
+    home.configure(r#"{"model":"bench/two","effort":"medium"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/two"));
+    assert_eq!(meta().await["effort"], json!("medium"));
+
+    client
+        .call("session.update", json!({"model": "bench/custom"}))
+        .await;
+    home.configure(r#"{"model":"bench/three","effort":"high"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/custom"));
+    assert_eq!(meta().await["effort"], json!("high"));
+}
+
+#[tokio::test]
 async fn exhausting_the_loop_step_limit_is_incomplete_instead_of_successful() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"agent-loop":{"config":{"max_steps":1}}}}"#,

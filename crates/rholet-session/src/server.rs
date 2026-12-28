@@ -97,7 +97,9 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
     });
     tokio::spawn(session.clone().publish_outputs(due));
     session.refresh_catalog()?;
-    session.apply_config_defaults().map_err(|e| anyhow::anyhow!(e))?;
+    session
+        .apply_config_defaults(None)
+        .map_err(|e| anyhow::anyhow!(e))?;
     let resumed = recover(&session);
     session.recover_execs();
 

@@ -255,24 +255,50 @@ impl Session {
         }
     }
 
-    pub fn apply_config_defaults(&self) -> Result<(), String> {
+    pub fn apply_config_defaults(&self, previous: Option<&Config>) -> Result<(), String> {
+        fn default_update(
+            current: &Option<String>,
+            from_config: Option<bool>,
+            previous: Option<&String>,
+            configured: &Option<String>,
+        ) -> Option<String> {
+            let configured = configured.as_ref()?;
+            if current.as_ref() == Some(configured) {
+                return None;
+            }
+            let take = match from_config {
+                Some(from_config) => from_config,
+                // Journals written before provenance was recorded do not say whether the value
+                // was explicit. If it still matches the configuration being replaced, treat it
+                // as a configuration value; otherwise preserve it as session-specific.
+                None => current.is_none() || current.as_ref() == previous,
+            };
+            take.then(|| configured.clone())
+        }
+
         let config = self.config();
+        let previous_model = previous.and_then(|config| config.model.as_ref());
+        let previous_effort = previous.and_then(|config| config.effort.as_ref());
         let (model, effort) = self.hub.read(|s| {
             (
-                if s.meta.model.is_none() {
-                    config.model.clone()
-                } else {
-                    None
-                },
-                if s.meta.effort.is_none() {
-                    config.effort.clone()
-                } else {
-                    None
-                },
+                default_update(
+                    &s.meta.model,
+                    s.meta.model_from_config,
+                    previous_model,
+                    &config.model,
+                ),
+                default_update(
+                    &s.meta.effort,
+                    s.meta.effort_from_config,
+                    previous_effort,
+                    &config.effort,
+                ),
             )
         });
         if model.is_some() || effort.is_some() {
             self.hub.commit(Event::SessionUpdated {
+                model_from_config: model.as_ref().map(|_| true),
+                effort_from_config: effort.as_ref().map(|_| true),
                 title: None,
                 model,
                 effort,
@@ -289,6 +315,7 @@ impl Session {
                 "wait for the current turn to finish before reloading the configuration",
             ));
         }
+        let previous_config = self.config();
         let before = self.hub.read(|s| s.plugins.clone());
         let was_active: Vec<String> = before
             .iter()
@@ -332,7 +359,8 @@ impl Session {
             spec.manifest.activate == Activate::Startup || was_active.contains(&spec.manifest.name)
         })
         .await;
-        self.apply_config_defaults().map_err(ErrorObject::internal)?;
+        self.apply_config_defaults(Some(&previous_config))
+            .map_err(ErrorObject::internal)?;
         Ok(())
     }
 

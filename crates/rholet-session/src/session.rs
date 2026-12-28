@@ -333,6 +333,8 @@ impl Session {
                 let model = model.filter(|m| state.meta.model.as_ref() != Some(m));
                 let effort = effort.filter(|e| state.meta.effort.as_ref() != Some(e));
                 (title.is_some() || model.is_some() || effort.is_some()).then_some(Event::SessionUpdated {
+                    model_from_config: model.as_ref().map(|_| false),
+                    effort_from_config: effort.as_ref().map(|_| false),
                     title,
                     model,
                     effort,
