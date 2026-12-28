@@ -209,12 +209,11 @@ fn monitor(
     // descendant that escaped its group while keeping a pipe open.
     let mut pumps_done = 0;
     while group_alive(process.group) {
-        let wait = if pumps_done == 2 {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(2)
-        };
-        match done.recv_timeout(wait) {
+        if pumps_done == 2 {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        match done.recv_timeout(Duration::from_secs(2)) {
             Ok(()) => pumps_done += 1,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => pumps_done = 2,
