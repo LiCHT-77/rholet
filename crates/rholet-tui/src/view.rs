@@ -2,7 +2,7 @@ use crate::{
     app::{APPROVAL_OPTIONS, App, Link, Overlay, filtered_models},
     form::{Control, Form},
     markdown::markdown_mapped,
-    text::{CopyText, MappedLine, TextLink, plain, wrap_mapped},
+    text::{CopyText, MappedLine, TextLink, plain, trim_url_end, url_pattern, wrap_mapped},
 };
 use ratatui::{
     Frame,
@@ -12,7 +12,6 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block as Border, Clear, Paragraph},
 };
-use regex::Regex;
 use rholet_protocol::{
     Approval, Block, CallId, ChatMessage, Elicitation, MessageId, Notice, NoticeLevel, Role, SessionState,
     SessionStatus, ToolRun, ToolStatus, TurnOutcome,
@@ -21,7 +20,6 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU16,
-    sync::OnceLock,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -817,11 +815,6 @@ fn elicitation_lines(
 
 const OSC8_END: &str = "\x1b]8;;\x07";
 
-fn url_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r#"(?i)(?:(?:https?|ftp)://|mailto:)[^\s<>"']+"#).unwrap())
-}
-
 fn osc8_start(url: &str) -> String {
     format!("\x1b]8;;{url}\x07")
 }
@@ -889,19 +882,6 @@ fn visual_column(copy: &CopyText, logical_column: usize) -> usize {
         logical_column
     } else {
         logical_column + generated_width
-    }
-}
-
-fn trim_url_end(mut url: &str) -> &str {
-    loop {
-        let trailing = url.ends_with(['.', ',', ';', ':', '!', '?'])
-            || (url.ends_with(')') && url.matches(')').count() > url.matches('(').count())
-            || (url.ends_with(']') && url.matches(']').count() > url.matches('[').count())
-            || (url.ends_with('}') && url.matches('}').count() > url.matches('{').count());
-        if !trailing {
-            return url;
-        }
-        url = &url[..url.len() - 1];
     }
 }
 
@@ -1563,14 +1543,20 @@ mod tests {
     }
 
     #[test]
-    fn a_link_cut_by_the_bottom_of_the_window_is_not_guessed() {
+    fn links_clipped_by_the_window_keep_their_complete_target() {
         let url = "https://example.com/a/rather/long/path";
-        let rows: Vec<_> = wrap_mapped(vec![Span::raw(format!("see {url} now"))], 24, "", "")
+        let wrapped: Vec<_> = wrap_mapped(vec![Span::raw(format!("see {url} now"))], 24, "", "")
             .into_iter()
-            .take(1)
             .map(|mapped| Some(mapped.copy))
             .collect();
-        assert!(hyperlink_ranges(&rows).is_empty());
+        for rows in [
+            wrapped.iter().take(1).cloned().collect::<Vec<_>>(),
+            wrapped.iter().skip(1).cloned().collect(),
+        ] {
+            let ranges = hyperlink_ranges(&rows);
+            assert!(!ranges.is_empty());
+            assert!(ranges.iter().all(|range| range.url == url));
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,6 @@
 use ratatui::text::{Line, Span};
+use regex::Regex;
+use std::sync::OnceLock;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -51,6 +53,49 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
         }
     }
     out
+}
+
+pub(crate) fn url_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r#"(?i)(?:(?:https?|ftp)://|mailto:)[^\s<>"']+"#).unwrap())
+}
+
+pub(crate) fn trim_url_end(mut url: &str) -> &str {
+    loop {
+        let trailing = url.ends_with(['.', ',', ';', ':', '!', '?'])
+            || (url.ends_with(')') && url.matches(')').count() > url.matches('(').count())
+            || (url.ends_with(']') && url.matches(']').count() > url.matches('[').count())
+            || (url.ends_with('}') && url.matches('}').count() > url.matches('{').count());
+        if !trailing {
+            return url;
+        }
+        url = &url[..url.len() - 1];
+    }
+}
+
+fn detect_bare_links(spans: &[Span<'static>], supplied: &[TextLink]) -> Vec<TextLink> {
+    let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let mut detected = Vec::new();
+    for found in url_pattern().find_iter(&text) {
+        let raw_start = text[..found.start()].width();
+        let raw_end = raw_start + found.as_str().width();
+        if supplied
+            .iter()
+            .any(|link| link.start < raw_end && raw_start < link.end)
+        {
+            continue;
+        }
+        let url = trim_url_end(found.as_str());
+        if url.is_empty() || !url.is_ascii() {
+            continue;
+        }
+        detected.push(TextLink {
+            start: raw_start,
+            end: raw_start + url.width(),
+            url: url.to_owned(),
+        });
+    }
+    detected
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +204,12 @@ pub fn wrap_mapped_with_copy_prefix_and_links(
 ) -> Vec<MappedLine> {
     debug_assert!(first.starts_with(copy_prefix));
     let width = width.max(first.width().max(rest.width()) + 2);
+    // Detect bare URLs before viewport clipping can split the logical line. Every
+    // wrapped fragment then carries the complete target instead of re-guessing it
+    // from the visible slice.
+    let mut all_links = links.to_vec();
+    all_links.extend(detect_bare_links(&spans, links));
+    let links = &all_links;
     let mut lines = Vec::new();
     let mut line = vec![Span::raw(first.to_owned())];
     let mut column = first.width();
