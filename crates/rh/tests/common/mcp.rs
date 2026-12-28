@@ -121,17 +121,19 @@ fn response(status: &str, headers: &[(&str, String)], body: &str) -> String {
     format!("HTTP/1.1 {status}\r\n{headers}connection: close\r\n\r\n{body}")
 }
 
-async fn stream_events(
-    mut stream: TcpStream,
-    id: &Value,
-    filter: &Value,
-    mut events: broadcast::Receiver<Value>,
-) {
+async fn stream_events(mut stream: TcpStream, ask: &Ask, mut events: broadcast::Receiver<Value>) {
+    let id = &ask.body["id"];
     let head = response("200 OK", &[("content-type", "text/event-stream".into())], "");
-    let first = json!({
-        "method": "notifications/subscriptions/acknowledged",
-        "params": {"notifications": filter},
-    });
+    let first = match ask.rpc() {
+        "events/stream" => json!({
+            "method": "notifications/events/active",
+            "params": {"cursor": ask.params()["cursor"], "heartbeatMs": 30_000},
+        }),
+        _ => json!({
+            "method": "notifications/subscriptions/acknowledged",
+            "params": {"notifications": ask.params()["notifications"]},
+        }),
+    };
     let mut next = Some(first);
     if stream.write_all(head.as_bytes()).await.is_err() {
         return;
@@ -179,8 +181,7 @@ impl Stub {
                     let json = [("content-type", "application/json".to_owned())];
                     let reply = match answer(&ask) {
                         Answer::Stream => {
-                            let filter = &ask.params()["notifications"];
-                            return stream_events(stream, id, filter, events).await;
+                            return stream_events(stream, &ask, events).await;
                         }
                         Answer::Http {
                             status,

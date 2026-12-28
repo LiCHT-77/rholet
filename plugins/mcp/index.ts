@@ -1,4 +1,5 @@
 import { type McpServer, type Rholet, definePlugin } from "@rholet/sdk";
+import { EVENTS, Events, registerEventTools } from "./events";
 import { Prompts } from "./prompts";
 import { Watch, registerResourceTools } from "./resources";
 import { Server, SignInRequired } from "./server";
@@ -13,6 +14,7 @@ const USAGE = `/mcp                      show the servers
 /mcp login <server> <url> finish a sign-in with the address the browser ended up at
 /mcp logout <server>      forget the sign-in
 /mcp reconnect <server>   connect again
+/mcp unsubscribe <id>     end a subscription to an event
 /mcp skill <server>       list the skills of a server
 /mcp skill <server> <uri> read a skill before the model may load it`;
 
@@ -35,7 +37,7 @@ const readConfig = (rholet: Rholet, config: any): McpServer => ({
   ...(config.auth && { auth: { type: "oauth", ...withSecrets(rholet, config.auth) } }),
 });
 
-const CAPABILITIES = { elicitation: { form: {}, url: {} }, extensions: { [TASKS]: {} } };
+const CAPABILITIES = { elicitation: { form: {}, url: {} }, extensions: { [TASKS]: {}, [EVENTS]: {} } };
 
 export default definePlugin((rholet) => {
   const servers = new Map<string, Server>();
@@ -51,6 +53,8 @@ export default definePlugin((rholet) => {
     if (server) return server;
     throw new Error(`there is no MCP server ${name}; the servers are ${[...servers.keys()].join(", ")}`);
   };
+
+  const events = new Events(rholet, find);
 
   const offered = new Set<string>();
   /** Registers tools that work for all servers once the first server needs them. */
@@ -85,7 +89,10 @@ export default definePlugin((rholet) => {
       offer("skills", server.extension(SKILLS), () => registerSkillTools(rholet, find, skills));
       if (server.modern) own.watch.restart();
       else for (const uri of own.watch.resources) await server.request("resources/subscribe", { uri });
+      await events.refresh(server);
+      offer("events", server.extension(EVENTS), () => registerEventTools(rholet, find, events));
       tasks.resume(server, own.watch);
+      events.resume(server);
     };
     const report = (refreshed: Promise<void>) =>
       refreshed.catch((error) => rholet.ui.notify(`MCP server ${name}: ${error.message}`, "warning"));
@@ -93,6 +100,7 @@ export default definePlugin((rholet) => {
       if (method === "notifications/tools/list_changed") report(own.tools.refresh());
       if (method === "notifications/prompts/list_changed") report(own.prompts.refresh());
       if (method === "notifications/resources/list_changed") report(skills.refresh(server));
+      if (method === "notifications/events/list_changed") report(events.refresh(server));
       if (method === "notifications/resources/updated") changed.add(`${name}: ${params.uri}`);
     });
     return server;
@@ -104,6 +112,7 @@ export default definePlugin((rholet) => {
     const { serverInfo, protocolVersion } = connection.server;
     const counts = [`${tools.get(name)!.count} tools`, `${prompts.get(name)!.count} prompts`];
     if (server.extension(SKILLS)) counts.push(`${skills.count(name)} skills`);
+    if (server.extension(EVENTS)) counts.push(`${events.types(name).length} events`);
     const title = serverInfo ? `${serverInfo.title ?? serverInfo.name} ${serverInfo.version}, ` : "";
     return `${name}: ${title}protocol ${protocolVersion}, ${counts.join(", ")}`;
   };
@@ -113,7 +122,14 @@ export default definePlugin((rholet) => {
     description: "Show and sign in to MCP servers",
     async run(args, { signal }) {
       const [action, name, address] = args.trim().split(/\s+/);
-      if (!action) return [...servers.values()].map(describe).join("\n") || "no MCP servers are configured";
+      if (!action) {
+        const subscriptions = events.describe().map((line) => `subscribed ${line}`);
+        return [...[...servers.values()].map(describe), ...subscriptions].join("\n") || "no MCP servers are configured";
+      }
+      if (action === "unsubscribe" && name) {
+        await events.unsubscribe(name);
+        return `ended ${name}`;
+      }
       if (!["login", "logout", "reconnect", "skill"].includes(action) || !name) return USAGE;
       const server = find(name);
       if (action === "skill") return address ? skills.inspect(server, address, { signal }) : skills.describe(name);

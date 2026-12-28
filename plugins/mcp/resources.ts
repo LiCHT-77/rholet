@@ -1,5 +1,6 @@
 import type { Block, Rholet } from "@rholet/sdk";
 import { resourceBlock } from "./content";
+import { EVENTS } from "./events";
 import type { Server } from "./server";
 import type { Skills } from "./skills";
 
@@ -18,6 +19,7 @@ export class Watch {
       ...(offers.prompts?.listChanged && { promptsListChanged: true }),
       ...(offers.resources?.listChanged && { resourcesListChanged: true }),
       ...(this.resources.size > 0 && { resourceSubscriptions: [...this.resources] }),
+      ...(this.server.extension(EVENTS)?.listChanged && { eventsListChanged: true }),
       ...(this.#tasks.size > 0 && { taskIds: [...this.#tasks] }),
     };
   }

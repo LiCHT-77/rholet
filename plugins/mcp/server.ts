@@ -7,7 +7,7 @@ const MAX_PAGES = 1000;
 const RECONNECT_DELAYS = [1, 2, 4, 8, 16];
 const STABLE_AFTER_MS = 60_000;
 
-const HEADER_MISMATCH = -32020;
+export const HEADER_MISMATCH = -32020;
 const URL_ELICITATION_REQUIRED = -32042;
 
 /** Requests that a server may answer by asking for more input. */
@@ -37,6 +37,8 @@ export interface RequestOptions {
   fresh?: boolean;
   timeoutMs?: number;
   headers?: Record<string, string>;
+  /** Gets the notifications on the stream that the request opens. */
+  stream?: Listener;
 }
 
 type Listener = (method: string, params: any) => void;
@@ -49,6 +51,7 @@ export class Server {
   onConnect: () => Promise<void> = async () => {};
   readonly #listeners = new Set<Listener>();
   readonly #progress = new Map<string, (params: any) => void>();
+  readonly #streams = new Map<string, Listener>();
   readonly #calls = new Set<string>();
   #opening?: Promise<McpConnection>;
   #signIn?: { paste(address: string): Promise<void> };
@@ -72,8 +75,9 @@ export class Server {
     return (this.connection?.server.protocolVersion ?? "") >= "2026-07-28";
   }
 
+  /** The settings of an extension the server offers. All of them build on the modern protocol. */
   extension(id: string): any {
-    return this.offers.extensions?.[id];
+    return this.modern ? this.offers.extensions?.[id] : undefined;
   }
 
   onNotification(listener: Listener) {
@@ -134,6 +138,7 @@ export class Server {
       if (event.type === "withdrawn") asked.get(event.id)?.abort();
       if (event.type === "progress") this.#progress.get(event.key)?.(event.params);
       if (event.type === "notification") {
+        if (event.key) this.#streams.get(event.key)?.(event.method, event.params);
         for (const listener of this.#listeners) listener(event.method, event.params);
       }
       if (event.type === "closed") break;
@@ -212,6 +217,7 @@ export class Server {
     if (options.progress) this.#progress.set(key, ({ message, progress, total }) => {
       options.progress!(`${message ?? "progress"}${total ? ` (${progress}/${total})` : ""}\n`);
     });
+    if (options.stream) this.#streams.set(key, options.stream);
     if (callId) this.#calls.add(callId);
     let [signIns, rounds, relisted, extra] = [0, 0, false, {}];
     try {
@@ -224,7 +230,7 @@ export class Server {
         }
         if ("error" in outcome) {
           const { error } = outcome;
-          if (error.code === HEADER_MISMATCH && !relisted) {
+          if (error.code === HEADER_MISMATCH && method === "tools/call" && !relisted) {
             relisted = true;
             await this.list("tools/list", "tools", { fresh: true, signal });
             continue;
@@ -245,6 +251,7 @@ export class Server {
       }
     } finally {
       this.#progress.delete(key);
+      this.#streams.delete(key);
       if (callId) this.#calls.delete(callId);
     }
   }

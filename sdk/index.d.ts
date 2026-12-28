@@ -213,7 +213,8 @@ export type McpEvent =
   | { type: "elicitation"; id: number; params: any }
   | { type: "withdrawn"; id: number }
   | { type: "progress"; key: string; params: any }
-  | { type: "notification"; method: string; params: any }
+  /** `key` names the request whose stream carried it. */
+  | { type: "notification"; method: string; params: any; key?: string | null }
   | { type: "closed"; reason: string };
 
 export interface McpConnection {
@@ -230,7 +231,7 @@ export interface McpConnection {
 }
 
 export interface McpRequestOptions extends CallOptions {
-  /** Names the request in `progress` events. */
+  /** Names the request in `progress` and `notification` events. */
   key?: string;
   /** Zero waits for as long as the connection lasts. */
   timeoutMs?: number;

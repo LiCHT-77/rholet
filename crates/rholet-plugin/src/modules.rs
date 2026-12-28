@@ -23,6 +23,8 @@ macro_rules! embedded {
 const EMBEDDED: &[(&str, &str)] = embedded![
     "mcp/content.ts",
     "mcp/elicitation.ts",
+    "mcp/events.ts",
+    "mcp/headers.ts",
     "mcp/inbox.ts",
     "mcp/prompts.ts",
     "mcp/resources.ts",

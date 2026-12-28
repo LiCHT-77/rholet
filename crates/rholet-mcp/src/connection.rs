@@ -8,8 +8,8 @@ use rholet_store::Paths;
 use rmcp::{
     model::{
         ClientCapabilities, ClientConfig, ClientRequest, ClientResult, CustomRequest, ElicitResult,
-        ErrorData, Implementation, PaginatedRequestParams, ProgressToken, ProtocolVersion, RequestId,
-        ServerNotification, ServerRequest, ServerResult,
+        ErrorData, Implementation, NotificationMetaObject, PaginatedRequestParams, ProgressToken,
+        ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResult,
     },
     service::{
         ClientInitializeError, ClientLifecycleMode, NotificationContext, Peer, PeerRequestOptions,
@@ -76,6 +76,8 @@ pub enum Event {
     Notification {
         method: String,
         params: Value,
+        /// The request whose stream carried it.
+        key: Option<String>,
     },
     Closed {
         reason: String,
@@ -87,7 +89,7 @@ pub struct Request {
     pub method: String,
     #[serde(default)]
     pub params: Value,
-    /// Names the request in [`Event::Progress`].
+    /// Names the request in [`Event::Progress`] and [`Event::Notification`].
     pub key: Option<String>,
     /// Zero waits for as long as the connection lasts.
     pub timeout_ms: Option<u64>,
@@ -156,6 +158,7 @@ struct Client {
     next_elicitation: AtomicU64,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<ElicitResult>>>>,
     progress: Arc<Mutex<HashMap<ProgressToken, Watcher>>>,
+    streams: Arc<Mutex<HashMap<RequestId, String>>>,
 }
 
 impl Client {
@@ -220,7 +223,11 @@ impl Service<RoleClient> for Client {
         } else {
             let mut message = to_json(&notification);
             let mut params = message["params"].take();
-            let meta = to_json(&context.meta);
+            // The SDK leaves the metadata here and `context.meta` empty.
+            let meta = context.extensions.get::<NotificationMetaObject>();
+            let stream = meta.and_then(NotificationMetaObject::subscription_id);
+            let key = stream.and_then(|id| self.streams.lock().unwrap().get(&id).cloned());
+            let meta = to_json(&meta);
             if params.is_null() {
                 params = json!({});
             }
@@ -230,6 +237,7 @@ impl Service<RoleClient> for Client {
             Event::Notification {
                 method: message["method"].as_str().unwrap_or_default().to_owned(),
                 params,
+                key,
             }
         };
         let _ = self.events.send(event).await;
@@ -241,6 +249,8 @@ impl Service<RoleClient> for Client {
     }
 }
 
+/// Belongs on a current-thread runtime, where the tasks in which the SDK reports notifications run
+/// in the order the server sent them.
 pub struct Connection {
     peer: Peer<RoleClient>,
     server: Value,
@@ -248,6 +258,7 @@ pub struct Connection {
     events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<ElicitResult>>>>,
     progress: Arc<Mutex<HashMap<ProgressToken, Watcher>>>,
+    streams: Arc<Mutex<HashMap<RequestId, String>>>,
     stop: CancellationToken,
     stopped: watch::Receiver<bool>,
 }
@@ -343,8 +354,10 @@ impl Connection {
             next_elicitation: AtomicU64::new(1),
             waiting: Arc::default(),
             progress: Arc::default(),
+            streams: Arc::default(),
         };
         let (waiting, progress) = (client.waiting.clone(), client.progress.clone());
+        let streams = client.streams.clone();
         let mode = lifecycle(version);
         let stop = CancellationToken::new();
         let service = match &config.endpoint {
@@ -375,6 +388,7 @@ impl Connection {
             events: tokio::sync::Mutex::new(inbox),
             waiting,
             progress,
+            streams,
             stop,
             stopped,
         })
@@ -460,6 +474,10 @@ impl Connection {
             .peer
             .send_cancellable_request(encode(method, params, headers), options)
             .await?;
+        if let Some(key) = &key {
+            let mut streams = self.streams.lock().unwrap();
+            streams.insert(handle.id.clone(), key.clone());
+        }
         let alive = Arc::new(Notify::new());
         let watcher = Watcher {
             key,
@@ -472,7 +490,8 @@ impl Connection {
         let mut abandoned = Abandoned {
             connection: self,
             token: handle.progress_token.clone(),
-            request: Some(handle.id.clone()),
+            request: handle.id.clone(),
+            answered: false,
         };
         let answer = handle.await_response();
         let limit = tokio::time::sleep(timeout.saturating_mul(MAX_PROGRESS_EXTENSIONS));
@@ -480,7 +499,7 @@ impl Connection {
         loop {
             tokio::select! {
                 answer = &mut answer => {
-                    abandoned.request = None;
+                    abandoned.answered = true;
                     return answer;
                 }
                 () = alive.notified() => {}
@@ -538,15 +557,21 @@ fn encode(method: String, params: Value, headers: BTreeMap<String, String>) -> C
 struct Abandoned<'a> {
     connection: &'a Connection,
     token: ProgressToken,
-    request: Option<RequestId>,
+    request: RequestId,
+    answered: bool,
 }
 
 impl Drop for Abandoned<'_> {
     fn drop(&mut self) {
         self.connection.progress.lock().unwrap().remove(&self.token);
-        let (Some(id), Ok(runtime)) = (self.request.take(), tokio::runtime::Handle::try_current()) else {
+        self.connection.streams.lock().unwrap().remove(&self.request);
+        if self.answered {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let id = self.request.clone();
         let peer = self.connection.peer.clone();
         runtime.spawn(async move {
             let cancelled = json!({
