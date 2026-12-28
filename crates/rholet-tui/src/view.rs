@@ -1664,6 +1664,19 @@ mod tests {
     }
 
     #[test]
+    fn linked_images_open_the_outer_link_destination() {
+        let image = "https://example.com/image.png";
+        let outer = "https://example.com/page";
+        let rows: Vec<_> = markdown_mapped(&format!("[![alt]({image})]({outer})"), 120, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(ranges.iter().any(|range| range.url == outer));
+        assert!(ranges.iter().all(|range| range.url != image));
+    }
+
+    #[test]
     fn markdown_table_links_keep_their_exact_destination() {
         let url = "https://example.com/a.";
         let rows: Vec<_> =
