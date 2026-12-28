@@ -4,9 +4,10 @@ use crate::{
     sessions::{exit_code, send},
 };
 use anyhow::{Context, Result, bail};
-use rholet_client::{Endpoint, Live, Update};
+use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
-    Approval, Decision, Elicitation, ElicitationAction, Event, NoticeLevel, SessionStatus, TurnOutcome,
+    Approval, Decision, Elicitation, ElicitationAction, Event, ExecStatus, NoticeLevel, SessionStatus,
+    TurnOutcome,
     method::{
         ApprovalParams, CreateParams, ElicitationParams, PromptResult, WaitParams, WaitResult,
         session as methods,
@@ -14,6 +15,23 @@ use rholet_protocol::{
 };
 use serde_json::{Value, json};
 use std::process::ExitCode;
+
+async fn stop_created_session(endpoint: &Endpoint, session: &SessionConnection, id: &str) -> Result<()> {
+    let snapshot: rholet_protocol::Snapshot = session.rpc.call(methods::GET, json!({})).await?;
+    if snapshot
+        .state
+        .execs
+        .iter()
+        .any(|exec| exec.status == ExecStatus::Running)
+    {
+        eprintln!(
+            "session {id} still has running executions; leaving it running (stop it with `rh stop {id}`)"
+        );
+    } else {
+        endpoint.connect().await?.stop(id).await?;
+    }
+    Ok(())
+}
 
 pub async fn run(
     endpoint: &Endpoint,
@@ -94,7 +112,7 @@ pub async fn run(
         PromptResult::Command { output, .. } => {
             print(output)?;
             if created {
-                endpoint.connect().await?.stop(&id).await?;
+                stop_created_session(endpoint, &session, &id).await?;
             }
             return exit_code(None);
         }
@@ -189,7 +207,7 @@ pub async fn run(
         print_answer(&text)?;
     }
     if created {
-        endpoint.connect().await?.stop(&id).await?;
+        stop_created_session(endpoint, &session, &id).await?;
     }
     exit_code(waited.outcome.or(outcome))
 }
