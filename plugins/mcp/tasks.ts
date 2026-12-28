@@ -34,6 +34,7 @@ export class Tasks {
       if (key) this.#forget(key);
       this.#handedOver.delete(call_id);
     });
+    this.reportSaved();
   }
 
   #pending(): Record<string, Pending> {
@@ -53,30 +54,44 @@ export class Tasks {
     this.rholet.state.set(STATE, { ...pending, [key]: { ...current, result: { value } } });
   }
 
+  /** Tells the model how a task of an earlier process ended. */
+  #deliver(key: string, owner: string, taskId: string, tool: string, completed: Promise<any>) {
+    const about = `[A tool call from before a restart ended: ${tool} of the MCP server ${owner}]`;
+    completed
+      .then((result) => (toOutput(this.rholet, {}, result) as { content: Block[] }).content)
+      .catch((error): Block[] => [{ type: "text", text: `It failed: ${error.message}` }])
+      .then(async (content) => {
+        const texts = content.map((block) => (block.type === "text" ? block.text : `[${block.type}]`));
+        const images = content.flatMap((block) =>
+          block.type === "image" ? [{ media_type: block.media_type, data: block.data }] : [],
+        );
+        await report(this.rholet, [about, ...texts].join("\n"), images);
+        this.#forget(key);
+      })
+      .catch((error) => {
+        this.#following.delete(key);
+        this.rholet.log.warn(`[${owner}] task ${taskId}:`, error);
+      });
+  }
+
+  /** Reports results that are already local, even when their server never connects again. */
+  reportSaved() {
+    for (const [key, { server: owner, taskId, tool, result: saved }] of Object.entries(this.#pending())) {
+      if (!saved || this.#following.has(key)) continue;
+      this.#following.add(key);
+      this.#deliver(key, owner, taskId, tool, Promise.resolve(saved.value));
+    }
+  }
+
   /** Goes on with the tasks an earlier process of this session started, and tells the model how they end. */
   resume(server: Server, watch: Watch) {
     for (const [key, { server: owner, taskId, tool, result: saved }] of Object.entries(this.#pending())) {
       if (owner !== server.name || this.#following.has(key)) continue;
       this.#following.add(key);
-      const about = `[A tool call from before a restart ended: ${tool} of the MCP server ${owner}]`;
       const completed = saved
         ? Promise.resolve(saved.value)
         : this.#follow(server, watch, { taskId, status: "working", pollIntervalMs: 0 }, {});
-      completed
-        .then((result) => (toOutput(this.rholet, {}, result) as { content: Block[] }).content)
-        .catch((error): Block[] => [{ type: "text", text: `It failed: ${error.message}` }])
-        .then(async (content) => {
-          const texts = content.map((block) => (block.type === "text" ? block.text : `[${block.type}]`));
-          const images = content.flatMap((block) =>
-            block.type === "image" ? [{ media_type: block.media_type, data: block.data }] : [],
-          );
-          await report(this.rholet, [about, ...texts].join("\n"), images);
-          this.#forget(key);
-        })
-        .catch((error) => {
-          this.#following.delete(key);
-          this.rholet.log.warn(`[${owner}] task ${taskId}:`, error);
-        });
+      this.#deliver(key, owner, taskId, tool, completed);
     }
   }
 

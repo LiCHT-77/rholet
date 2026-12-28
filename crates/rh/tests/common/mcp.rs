@@ -9,7 +9,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::broadcast,
+    sync::{broadcast, watch},
 };
 
 pub const MODERN: &str = "2026-07-28";
@@ -83,6 +83,7 @@ pub struct Stub {
     pub url: String,
     log: Arc<Mutex<Vec<Ask>>>,
     stream: broadcast::Sender<Value>,
+    stop: watch::Sender<bool>,
 }
 
 async fn read(stream: &mut TcpStream) -> Option<Ask> {
@@ -164,14 +165,23 @@ impl Stub {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let log = Arc::new(Mutex::new(Vec::new()));
         let (sender, _) = broadcast::channel(64);
+        let (stop, mut stopped) = watch::channel(false);
         let stub = Self {
             url,
             log: log.clone(),
             stream: sender.clone(),
+            stop,
         };
         let answer = Arc::new(answer);
         tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
+            loop {
+                let accepted = tokio::select! {
+                    accepted = listener.accept() => accepted,
+                    _ = stopped.changed() => break,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
                 let (log, answer, sender) = (log.clone(), answer.clone(), sender.clone());
                 tokio::spawn(async move {
                     let Some(ask) = read(&mut stream).await else {
@@ -241,6 +251,11 @@ impl Stub {
             Answer::Result(result)
         })
         .await
+    }
+
+    /// Stops accepting connections, as when the server process exits.
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
     }
 
     /// Sends a message on every open [`Answer::Stream`].

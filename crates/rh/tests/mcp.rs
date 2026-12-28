@@ -981,6 +981,7 @@ async fn a_finished_task_is_kept_until_its_result_is_stored() {
         home.ok(&["list"]).await.contains("stopped")
     })
     .await;
+    stub.stop();
     let mut client = home.attach(&id).await;
     client.until_idle().await;
     let text = client.state().final_text().unwrap();
