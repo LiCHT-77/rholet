@@ -120,6 +120,8 @@
 	const TypeErrorCtor = TypeError;
 	const RangeErrorCtor = RangeError;
 	const pending = new Map();
+	const MAX_CALL_ARGUMENT_CHARS = 1024 * 1024;
+	const MAX_PENDING_CALLS = 32;
 	let nextId = 1;
 	let finished = false;
 	// Thrown by exit() to unwind the script after it already reported success.
@@ -190,6 +192,14 @@
 					json = serialize(spread ? args : args[0]);
 				} catch (error) {
 					reject(error);
+					return;
+				}
+				if (json !== undefined && json.length > MAX_CALL_ARGUMENT_CHARS) {
+					reject(new RangeErrorCtor(name + " arguments exceed 1048576 characters of JSON"));
+					return;
+				}
+				if (pending.size >= MAX_PENDING_CALLS) {
+					reject(new RangeErrorCtor("too many tool calls are still running; await some before starting more"));
 					return;
 				}
 				const id = nextId++;

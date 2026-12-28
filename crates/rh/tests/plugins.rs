@@ -50,6 +50,19 @@ async fn codemode_runs_javascript_and_composes_tools() {
 }
 
 #[tokio::test]
+async fn codemode_limits_tool_call_memory_before_it_reaches_the_host() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"const big = 'x'.repeat(1024 * 1024 + 1); await tools.write({path: 'big.txt', content: big}); return 'bad'"}"#)
+        .await;
+    assert!(answer.contains("Script failed"), "{answer}");
+    assert!(answer.contains("arguments exceed"), "{answer}");
+    assert!(!home.path("cwd/big.txt").exists());
+}
+
+#[tokio::test]
 async fn codemode_reports_script_errors_and_keeps_state() {
     let home = Home::new(AUTO).await;
     let mut client = home.session().await;
