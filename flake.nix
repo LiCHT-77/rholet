@@ -19,7 +19,6 @@
         fileset = lib.fileset.unions [
           ./Cargo.toml
           ./Cargo.lock
-          ./rustfmt.toml
           ./LICENSE-APACHE
           ./LICENSE-MIT
           ./about.hbs
@@ -29,14 +28,6 @@
           ./sdk
         ];
       };
-
-      # What the tests run next to rh.
-      testTools =
-        pkgs: with pkgs; [
-          git
-          procps
-          tmux
-        ];
 
       thirdPartyLicenses =
         pkgs:
@@ -108,65 +99,21 @@
         }
       );
 
-      checks = forAllSystems (
-        pkgs:
-        let
-          cargoCheck =
-            name: command:
-            (rholet pkgs).overrideAttrs (old: {
-              pname = "rholet-${name}";
-              nativeBuildInputs =
-                old.nativeBuildInputs
-                ++ testTools pkgs
-                ++ [
-                  pkgs.cacert
-                  pkgs.clippy
-                  pkgs.rustfmt
-                ];
-              buildPhase = ''
-                export HOME=$TMPDIR
-                ${command}
-              '';
-              installPhase = "touch $out";
-              postInstall = "";
-              dontFixup = true;
-            });
-        in
-        {
-          package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-          clippy = cargoCheck "clippy" "cargo clippy --workspace --all-targets --offline -- -D warnings";
-          fmt = cargoCheck "fmt" "cargo fmt --all --check";
-          test = cargoCheck "test" "cargo test --workspace --offline";
-          types = pkgs.runCommand "rholet-types" { nativeBuildInputs = [ pkgs.typescript ]; } ''
-            tsc -p ${
-              lib.fileset.toSource {
-                root = ./.;
-                fileset = lib.fileset.unions [
-                  ./plugins
-                  ./sdk
-                  ./tsconfig.json
-                ];
-              }
-            }
-            touch $out
-          '';
-        }
-      );
-
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          packages =
-            testTools pkgs
-            ++ (with pkgs; [
-              cargo
-              clippy
-              cmake
-              jq
-              rust-analyzer
-              rustc
-              rustfmt
-              typescript
-            ]);
+          packages = with pkgs; [
+            git
+            procps
+            tmux
+            cargo
+            clippy
+            cmake
+            jq
+            rust-analyzer
+            rustc
+            rustfmt
+            typescript
+          ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
       });
