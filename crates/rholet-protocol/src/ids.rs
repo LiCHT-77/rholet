@@ -37,5 +37,12 @@ macro_rules! id {
 }
 
 id!(
-    SessionId, TurnId, MessageId, CallId, ApprovalId, PromptId, NoticeId
+    SessionId,
+    TurnId,
+    MessageId,
+    CallId,
+    ApprovalId,
+    ElicitationId,
+    PromptId,
+    NoticeId
 );

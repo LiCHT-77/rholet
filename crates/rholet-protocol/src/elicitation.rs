@@ -1,0 +1,692 @@
+//! Validation for the form-mode elicitation subset shared by ACP v1 and v2.
+
+use serde_json::{Map, Value};
+
+const OBJECT_KEYS: &[&str] = &["type", "title", "description", "properties", "required", "_meta"];
+const STRING_KEYS: &[&str] = &[
+    "type",
+    "title",
+    "description",
+    "minLength",
+    "maxLength",
+    "format",
+    "default",
+    "enum",
+    "oneOf",
+    "_meta",
+];
+const NUMBER_KEYS: &[&str] = &[
+    "type",
+    "title",
+    "description",
+    "minimum",
+    "maximum",
+    "default",
+    "_meta",
+];
+const BOOLEAN_KEYS: &[&str] = &["type", "title", "description", "default", "_meta"];
+const ARRAY_KEYS: &[&str] = &[
+    "type",
+    "title",
+    "description",
+    "minItems",
+    "maxItems",
+    "items",
+    "default",
+    "_meta",
+];
+const ITEMS_KEYS: &[&str] = &["type", "enum", "anyOf", "_meta"];
+const OPTION_KEYS: &[&str] = &["const", "title", "description", "_meta"];
+const FORMATS: &[&str] = &["email", "uri", "date", "date-time"];
+
+/// `_meta` key marking a field satisfied either by itself or by a companion free-text field.
+pub const REQUIRED_ALTERNATIVE_META: &str = "rholet:required-alternative";
+
+fn error(path: &str, message: impl std::fmt::Display) -> String {
+    format!("{path}: {message}")
+}
+
+fn as_object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, String> {
+    value.as_object().ok_or_else(|| error(path, "must be an object"))
+}
+
+fn keys(object: &Map<String, Value>, allowed: &[&str], path: &str) -> Result<(), String> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(error(path, format!("unsupported key {key}")));
+        }
+    }
+    Ok(())
+}
+
+fn string<'a>(object: &'a Map<String, Value>, key: &str, path: &str) -> Result<Option<&'a str>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        _ => Err(error(path, format!("{key} must be a string"))),
+    }
+}
+
+fn number_value(object: &Map<String, Value>, key: &str, path: &str) -> Result<Option<f64>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| error(path, format!("{key} must be a number"))),
+    }
+}
+
+fn boolean(object: &Map<String, Value>, key: &str, path: &str) -> Result<Option<bool>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        _ => Err(error(path, format!("{key} must be a boolean"))),
+    }
+}
+
+fn strings<'a>(
+    object: &'a Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<Vec<&'a str>>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| error(path, format!("{key} must contain only strings")))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        _ => Err(error(path, format!("{key} must be an array of strings"))),
+    }
+}
+
+fn non_negative_u64(object: &Map<String, Value>, key: &str, path: &str) -> Result<Option<u64>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| error(path, format!("{key} must be a non-negative integer"))),
+    }
+}
+
+fn contains_pattern(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .any(|(key, value)| key != "_meta" && (key == "pattern" || contains_pattern(value))),
+        Value::Array(values) => values.iter().any(contains_pattern),
+        _ => false,
+    }
+}
+
+fn secretish(text: &str) -> bool {
+    let normalized: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let words: Vec<_> = normalized.split('_').filter(|word| !word.is_empty()).collect();
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "password" | "passphrase" | "secret" | "credential" | "credentials"
+        )
+    }) || (words.contains(&"api") && words.contains(&"key"))
+        || (words.contains(&"private") && words.contains(&"key"))
+    {
+        return true;
+    }
+    if !words.contains(&"token") {
+        return false;
+    }
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "access"
+                | "refresh"
+                | "auth"
+                | "authentication"
+                | "api"
+                | "bearer"
+                | "personal"
+                | "session"
+                | "oauth"
+                | "jwt"
+                | "pat"
+        )
+    }) {
+        return true;
+    }
+    !words.iter().any(|word| {
+        matches!(
+            *word,
+            "budget"
+                | "budgets"
+                | "limit"
+                | "limits"
+                | "count"
+                | "cost"
+                | "usage"
+                | "quota"
+                | "context"
+                | "size"
+        )
+    })
+}
+
+fn required_alternative(object: &Map<String, Value>) -> Option<&str> {
+    object
+        .get("_meta")
+        .and_then(Value::as_object)?
+        .get(REQUIRED_ALTERNATIVE_META)
+        .and_then(Value::as_str)
+}
+
+fn common_text(object: &Map<String, Value>, path: &str) -> Result<(), String> {
+    string(object, "title", path)?;
+    string(object, "description", path)?;
+    for key in ["title", "description"] {
+        if let Some(text) = string(object, key, path)?
+            && secretish(text)
+        {
+            return Err(error(
+                path,
+                "form mode must not request passwords, tokens, keys, or other credentials",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn titled_options(
+    object: &Map<String, Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<Vec<(String, String)>>, String> {
+    let Some(options) = object.get(key) else {
+        return Ok(None);
+    };
+    let options = options
+        .as_array()
+        .ok_or_else(|| error(path, format!("{key} must be an array")))?;
+    if options.is_empty() {
+        return Err(error(path, format!("{key} must not be empty")));
+    }
+    let mut out = Vec::new();
+    for option in options {
+        let option = as_object(option, path)?;
+        keys(option, OPTION_KEYS, path)?;
+        let value =
+            string(option, "const", path)?.ok_or_else(|| error(path, "an option needs a const string"))?;
+        let title =
+            string(option, "title", path)?.ok_or_else(|| error(path, "an option needs a title string"))?;
+        string(option, "description", path)?;
+        out.push((value.to_owned(), title.to_owned()));
+    }
+    Ok(Some(out))
+}
+
+fn validate_enum(object: &Map<String, Value>, path: &str) -> Result<Vec<String>, String> {
+    let untitled = strings(object, "enum", path)?;
+    let titled = titled_options(object, "oneOf", path)?;
+    if untitled.is_some() && titled.is_some() {
+        return Err(error(path, "enum and oneOf cannot both be present"));
+    }
+    if let Some(values) = untitled {
+        if values.is_empty() {
+            return Err(error(path, "enum must not be empty"));
+        }
+        return Ok(values.into_iter().map(str::to_owned).collect());
+    }
+    if let Some(options) = titled {
+        return Ok(options.into_iter().map(|(value, _)| value.to_owned()).collect());
+    }
+    Ok(Vec::new())
+}
+
+fn validate_items(object: &Map<String, Value>, path: &str) -> Result<Vec<String>, String> {
+    let path = &format!("{path}.items");
+    let items = object
+        .get("items")
+        .ok_or_else(|| error(path, "array properties need items"))?;
+    let items = as_object(items, path)?;
+    keys(items, ITEMS_KEYS, path)?;
+    match items.get("type").and_then(Value::as_str) {
+        None => {}
+        Some("string") => {}
+        _ => return Err(error(path, "items.type must be string")),
+    }
+    let untitled = strings(items, "enum", path)?;
+    let titled = if let Some(any_of) = items.get("anyOf") {
+        let mut wrapper = Map::new();
+        wrapper.insert("oneOf".into(), any_of.clone());
+        titled_options(&wrapper, "oneOf", path)?
+    } else {
+        None
+    };
+    let typed = items.contains_key("type");
+    if !typed && untitled.is_some() {
+        return Err(error(path, "items.enum needs items.type string"));
+    }
+    if typed && untitled.is_none() {
+        return Err(error(path, "string items need enum"));
+    }
+    if !typed && titled.is_none() {
+        return Err(error(path, "items need enum or anyOf"));
+    }
+    if let Some(values) = untitled {
+        if values.is_empty() {
+            return Err(error(path, "items.enum must not be empty"));
+        }
+        return Ok(values.into_iter().map(str::to_owned).collect());
+    }
+    if let Some(options) = titled {
+        return Ok(options.into_iter().map(|(value, _)| value.to_owned()).collect());
+    }
+    Err(error(path, "items need enum or anyOf"))
+}
+
+fn validate_property(name: &str, property: &Value) -> Result<Vec<String>, String> {
+    let path = &format!("properties.{name}");
+    if secretish(name) {
+        return Err(error(
+            path,
+            "form mode must not request passwords, tokens, keys, or other credentials",
+        ));
+    }
+    let property = as_object(property, path)?;
+    common_text(property, path)?;
+    if contains_pattern(&Value::Object(property.clone())) {
+        return Err(error(path, "pattern is outside the v1/v2 common subset"));
+    }
+    let type_ = property
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| error(path, "type is required"))?;
+    match type_ {
+        "string" => {
+            keys(property, STRING_KEYS, path)?;
+            let min = non_negative_u64(property, "minLength", path)?;
+            let max = non_negative_u64(property, "maxLength", path)?;
+            if min.is_some() && max.is_some() && min > max {
+                return Err(error(path, "minLength cannot exceed maxLength"));
+            }
+            if let Some(format) = string(property, "format", path)?
+                && !FORMATS.contains(&format)
+            {
+                return Err(error(path, "format is outside the v1/v2 common subset"));
+            }
+            string(property, "default", path)?;
+            validate_enum(property, path)
+        }
+        "number" | "integer" => {
+            keys(property, NUMBER_KEYS, path)?;
+            let minimum = number_value(property, "minimum", path)?;
+            let maximum = number_value(property, "maximum", path)?;
+            if minimum.is_some() && maximum.is_some() && minimum > maximum {
+                return Err(error(path, "minimum cannot exceed maximum"));
+            }
+            match (type_, property.get("default")) {
+                (_, None | Some(Value::Null)) => {}
+                ("number", Some(value)) if value.is_number() => {}
+                ("integer", Some(value)) if value.as_i64().is_some() => {}
+                _ => return Err(error(path, "default has the wrong type")),
+            }
+            if type_ == "integer" {
+                for key in ["minimum", "maximum"] {
+                    if let Some(value) = property.get(key).and_then(Value::as_f64)
+                        && value.fract() != 0.0
+                    {
+                        return Err(error(path, format!("{key} must be an integer")));
+                    }
+                }
+            }
+            Ok(Vec::new())
+        }
+        "boolean" => {
+            keys(property, BOOLEAN_KEYS, path)?;
+            boolean(property, "default", path)?;
+            Ok(Vec::new())
+        }
+        "array" => {
+            keys(property, ARRAY_KEYS, path)?;
+            let min = non_negative_u64(property, "minItems", path)?;
+            let max = non_negative_u64(property, "maxItems", path)?;
+            if min.is_some() && max.is_some() && min > max {
+                return Err(error(path, "minItems cannot exceed maxItems"));
+            }
+            if let Some(values) = strings(property, "default", path)? {
+                let allowed = validate_items(property, path)?;
+                if values
+                    .iter()
+                    .any(|value| !allowed.iter().any(|option| option == value))
+                {
+                    return Err(error(path, "default contains a value outside items"));
+                }
+                return Ok(allowed);
+            }
+            validate_items(property, path)
+        }
+        _ => Err(error(path, format!("unsupported type {type_}"))),
+    }
+}
+
+/// Rejects form text that tries to collect credentials. Form mode is not a secret input channel.
+pub fn validate_message(message: &str) -> Result<(), String> {
+    if secretish(message) {
+        return Err(error(
+            "message",
+            "form mode must not request passwords, tokens, keys, or other credentials",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that a requested form schema stays within the stable subset understood by both ACP v1
+/// and v2 clients. In particular `pattern` is intentionally unsupported because v2 removed it.
+pub fn validate_schema(schema: &Value) -> Result<(), String> {
+    let root = as_object(schema, "schema")?;
+    keys(root, OBJECT_KEYS, "schema")?;
+    if root.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(error("schema", "type must be object"));
+    }
+    common_text(root, "schema")?;
+    let properties = root
+        .get("properties")
+        .ok_or_else(|| error("schema", "properties is required"))?;
+    let properties = as_object(properties, "schema.properties")?;
+    if properties.is_empty() {
+        return Err(error("schema.properties", "at least one property is required"));
+    }
+    for (name, property) in properties {
+        validate_property(name, property)?;
+    }
+    let required = strings(root, "required", "schema")?.unwrap_or_default();
+    for name in &required {
+        if !properties.contains_key(*name) {
+            return Err(error("schema.required", format!("{name} is not a property")));
+        }
+    }
+    for (name, property) in properties {
+        let property = as_object(property, "schema.properties")?;
+        if let Some(alternative) = required_alternative(property) {
+            if required.contains(&name.as_str()) {
+                return Err(error(
+                    "schema.required",
+                    format!("{name} cannot also require an alternative"),
+                ));
+            }
+            if !properties.contains_key(alternative) {
+                return Err(error(
+                    "schema.properties",
+                    format!("{alternative} is not a property"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn enum_values(property: &Map<String, Value>) -> Vec<String> {
+    if let Some(values) = property.get("enum").and_then(Value::as_array) {
+        return values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    property
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option.get("const").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn array_values(property: &Map<String, Value>) -> Vec<String> {
+    let Some(items) = property.get("items").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    if let Some(values) = items.get("enum").and_then(Value::as_array) {
+        return values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    items
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option.get("const").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn validate_value(name: &str, property: &Value, value: &Value) -> Result<(), String> {
+    let path = &format!("content.{name}");
+    let property = as_object(property, path)?;
+    match property.get("type").and_then(Value::as_str) {
+        Some("string") => {
+            let text = value.as_str().ok_or_else(|| error(path, "must be a string"))?;
+            let len = text.chars().count() as u64;
+            if non_negative_u64(property, "minLength", path)?.is_some_and(|min| len < min) {
+                return Err(error(
+                    path,
+                    format!("must have at least {} characters", property["minLength"]),
+                ));
+            }
+            if non_negative_u64(property, "maxLength", path)?.is_some_and(|max| len > max) {
+                return Err(error(
+                    path,
+                    format!("must have at most {} characters", property["maxLength"]),
+                ));
+            }
+            let allowed = enum_values(property);
+            if !allowed.is_empty() && !allowed.iter().any(|option| option == text) {
+                return Err(error(path, "is not one of the offered choices"));
+            }
+        }
+        Some("number") => {
+            let number = value.as_f64().ok_or_else(|| error(path, "must be a number"))?;
+            if number_value(property, "minimum", path)?.is_some_and(|min| number < min) {
+                return Err(error(path, "is below its minimum"));
+            }
+            if number_value(property, "maximum", path)?.is_some_and(|max| number > max) {
+                return Err(error(path, "is above its maximum"));
+            }
+        }
+        Some("integer") => {
+            let integer = value.as_i64().ok_or_else(|| error(path, "must be an integer"))?;
+            if number_value(property, "minimum", path)?.is_some_and(|min| (integer as f64) < min) {
+                return Err(error(path, "is below its minimum"));
+            }
+            if number_value(property, "maximum", path)?.is_some_and(|max| (integer as f64) > max) {
+                return Err(error(path, "is above its maximum"));
+            }
+        }
+        Some("boolean") => {
+            if !value.is_boolean() {
+                return Err(error(path, "must be a boolean"));
+            }
+        }
+        Some("array") => {
+            let values = value
+                .as_array()
+                .ok_or_else(|| error(path, "must be an array of strings"))?;
+            if values.iter().any(|value| !value.is_string()) {
+                return Err(error(path, "must be an array of strings"));
+            }
+            let len = values.len() as u64;
+            if non_negative_u64(property, "minItems", path)?.is_some_and(|min| len < min) {
+                return Err(error(path, "has too few items"));
+            }
+            if non_negative_u64(property, "maxItems", path)?.is_some_and(|max| len > max) {
+                return Err(error(path, "has too many items"));
+            }
+            let allowed = array_values(property);
+            if !allowed.is_empty()
+                && values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|value| !allowed.iter().any(|option| option == value))
+            {
+                return Err(error(path, "contains a value outside the offered choices"));
+            }
+        }
+        _ => return Err(error(path, "has no supported schema")),
+    }
+    Ok(())
+}
+
+/// Validates accepted form content against a schema already accepted by [`validate_schema`].
+/// Unknown additional content properties are left to the requester, as ordinary JSON Schema does.
+pub fn validate_content(schema: &Value, content: &Value) -> Result<(), String> {
+    let root = as_object(schema, "schema")?;
+    let properties = as_object(&root["properties"], "schema.properties")?;
+    let content = as_object(content, "content")?;
+    if let Some(required) = root.get("required").and_then(Value::as_array) {
+        for name in required.iter().filter_map(Value::as_str) {
+            if !content.contains_key(name) {
+                return Err(error("content", format!("{name} is required")));
+            }
+        }
+    }
+    for (name, property) in properties {
+        let Some(alternative) = property
+            .as_object()
+            .and_then(|property| required_alternative(property))
+        else {
+            continue;
+        };
+        let filled = |key: &str| {
+            content.get(key).is_some_and(|value| match value {
+                Value::String(text) => !text.trim().is_empty(),
+                Value::Array(values) => !values.is_empty(),
+                Value::Null => false,
+                _ => true,
+            })
+        };
+        if !filled(name) && !filled(alternative) {
+            return Err(error("content", format!("{name} or {alternative} is required")));
+        }
+    }
+    for (name, value) in content {
+        if let Some(property) = properties.get(name) {
+            validate_value(name, property, value)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "choice": {"type": "string", "oneOf": [{"const": "a", "title": "A"}]},
+                "other": {"type": "string", "minLength": 1},
+                "many": {"type": "array", "items": {"type": "string", "enum": ["x", "y"]}},
+                "titled": {"type": "array", "items": {"anyOf": [{"const": "u", "title": "U"}]}},
+                "count": {"type": "integer", "minimum": 1, "maximum": 3},
+                "ok": {"type": "boolean"}
+            },
+            "required": ["choice"]
+        })
+    }
+
+    #[test]
+    fn accepts_the_common_subset_and_validates_content() {
+        let schema = schema();
+        validate_schema(&schema).unwrap();
+        validate_content(
+            &schema,
+            &json!({"choice": "a", "many": ["x"], "titled": ["u"], "count": 2, "ok": true, "extra": 1}),
+        )
+        .unwrap();
+        assert!(
+            validate_content(&schema, &json!({}))
+                .unwrap_err()
+                .contains("required")
+        );
+        assert!(
+            validate_content(&schema, &json!({"choice": "b"}))
+                .unwrap_err()
+                .contains("choices")
+        );
+        assert!(
+            validate_content(&schema, &json!({"choice": "a", "count": 4}))
+                .unwrap_err()
+                .contains("maximum")
+        );
+    }
+
+    #[test]
+    fn rejects_pattern_and_credentials() {
+        let mut schema = schema();
+        schema["properties"]["other"]["pattern"] = json!("^x$");
+        assert!(validate_schema(&schema).unwrap_err().contains("pattern"));
+
+        let schema = json!({"type": "object", "properties": {"api_key": {"type": "string"}}});
+        assert!(validate_schema(&schema).unwrap_err().contains("credentials"));
+        assert!(
+            validate_message("Enter the API token")
+                .unwrap_err()
+                .contains("credentials")
+        );
+        assert!(
+            validate_message("Enter your token")
+                .unwrap_err()
+                .contains("credentials")
+        );
+        validate_message("Should the token budget be 4000 or 8000?").unwrap();
+
+        let schema = json!({"type": "object", "properties": {"pattern": {"type": "string"}}});
+        validate_schema(&schema).unwrap();
+        let schema = json!({"type": "object", "properties": {"token_budget": {"type": "integer"}}});
+        validate_schema(&schema).unwrap();
+        let schema = json!({"type": "object", "properties": {"token": {"type": "string"}}});
+        assert!(validate_schema(&schema).unwrap_err().contains("credentials"));
+    }
+
+    #[test]
+    fn a_required_alternative_accepts_the_companion_answer() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "choice": {
+                    "type": "string",
+                    "enum": ["a", "b"],
+                    "_meta": {"rholet:required-alternative": "choice_custom"}
+                },
+                "choice_custom": {"type": "string"}
+            }
+        });
+        validate_schema(&schema).unwrap();
+        validate_content(&schema, &json!({"choice_custom": "custom"})).unwrap();
+        validate_content(&schema, &json!({"choice": "a"})).unwrap();
+        assert!(
+            validate_content(&schema, &json!({}))
+                .unwrap_err()
+                .contains("choice or choice_custom")
+        );
+    }
+}

@@ -1,14 +1,16 @@
 use crate::{
     connection::{Connection, Message},
     editor::Editor,
+    form::{Form, FormKey},
     text::CopyText,
     view::Cache,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use rholet_client::{Live, RpcClient};
 use rholet_protocol::{
-    Approval, Decision, Notice, NoticeId, NoticeLevel, SessionStatus, SessionSummary,
-    method::{CommandInfo, session as methods},
+    Approval, Decision, Elicitation, ElicitationAction, Notice, NoticeId, NoticeLevel, SessionStatus,
+    SessionSummary,
+    method::{CommandInfo, ElicitationParams, session as methods},
     now_ms,
 };
 use serde_json::json;
@@ -228,6 +230,8 @@ pub struct App {
     pub approval_context_hidden: bool,
     pub approval_interactive: bool,
     approval_command_input: bool,
+    pub form_interactive: bool,
+    pub elicitation_form: Option<Form>,
 }
 
 impl App {
@@ -266,6 +270,8 @@ impl App {
             approval_context_hidden: false,
             approval_interactive: false,
             approval_command_input: false,
+            form_interactive: false,
+            elicitation_form: None,
         }
     }
 
@@ -284,6 +290,20 @@ impl App {
             return None;
         }
         self.live.as_ref()?.0.state.approvals.first()
+    }
+
+    fn pending_elicitation(&self) -> Option<&Elicitation> {
+        if !matches!(&self.link, Link::Up(_)) {
+            return None;
+        }
+        self.live.as_ref()?.0.state.elicitations.first()
+    }
+
+    pub fn elicitation(&self) -> Option<&Elicitation> {
+        if self.approval().is_some() {
+            return None;
+        }
+        self.pending_elicitation()
     }
 
     fn say(&mut self, level: NoticeLevel, text: String) {
@@ -390,6 +410,12 @@ impl App {
             self.approval_seen = shown.map(|id| (id, now_ms()));
             self.approval_choice = 0;
         }
+        let shown = self.pending_elicitation().cloned();
+        if self.elicitation_form.as_ref().map(|form| &form.id)
+            != shown.as_ref().map(|elicitation| &elicitation.id)
+        {
+            self.elicitation_form = shown.as_ref().map(Form::new);
+        }
     }
 
     pub fn on_terminal(&mut self, event: Event) {
@@ -399,6 +425,10 @@ impl App {
                 if let Some(Overlay::Models { query, selected, .. }) = &mut self.overlay {
                     query.push_str(text.trim_matches(['\r', '\n']));
                     *selected = 0;
+                } else if self.elicitation().is_some() {
+                    if let Some(editor) = self.elicitation_form.as_mut().and_then(Form::focused_text) {
+                        editor.insert(&text);
+                    }
                 } else if self.approval().is_none() {
                     self.editor.insert(&text);
                     self.sync_suggestion_selection();
@@ -540,6 +570,64 @@ impl App {
         self.connection.load_history(rpc, before, self.history_generation);
     }
 
+    fn respond_elicitation(&mut self, action: ElicitationAction) {
+        let Some(form) = self.elicitation_form.take() else {
+            return;
+        };
+        if let Ok(params) = serde_json::to_value(ElicitationParams {
+            elicitation_id: form.id,
+            action,
+        }) {
+            self.call(methods::ELICITATION_RESPOND, params);
+        }
+    }
+
+    fn key_in_elicitation(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if control && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) {
+            self.quit = true;
+            return;
+        }
+        if control && matches!(key.code, KeyCode::Char('o')) {
+            self.expanded = !self.expanded;
+            return;
+        }
+        match key.code {
+            KeyCode::PageUp => return self.scroll_up(self.height),
+            KeyCode::PageDown => return self.scroll_down(self.height),
+            KeyCode::F(1) => {
+                self.overlay = Some(Overlay::Help { scroll: 0 });
+                return;
+            }
+            _ => {}
+        }
+        if !self.form_interactive {
+            if key.code == KeyCode::Esc && self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) {
+                self.call(methods::CANCEL, json!({}));
+            }
+            return;
+        }
+        let Some(form) = &mut self.elicitation_form else {
+            return;
+        };
+        match form.key(key) {
+            FormKey::Submit => {
+                let submission = form.submission();
+                match submission {
+                    Ok(content) => self.respond_elicitation(ElicitationAction::accept(content)),
+                    Err(error) => {
+                        if let Some(form) = &mut self.elicitation_form {
+                            form.error = Some(error);
+                        }
+                    }
+                }
+            }
+            FormKey::Decline => self.respond_elicitation(ElicitationAction::Decline),
+            FormKey::Cancel => self.respond_elicitation(ElicitationAction::Cancel),
+            FormKey::Handled | FormKey::Ignored => {}
+        }
+    }
+
     fn respond(&mut self, decision: Decision) {
         let Some((id, seen)) = self.approval_seen.clone() else {
             return;
@@ -668,6 +756,7 @@ impl App {
         self.local.clear();
         self.cache = Cache::default();
         self.scroll = 0;
+        self.elicitation_form = None;
     }
 
     fn on_overlay_key(&mut self, key: KeyEvent) {
@@ -783,6 +872,10 @@ impl App {
                 _ => {}
             }
             self.sync_suggestion_selection();
+            return;
+        }
+        if self.elicitation().is_some() {
+            self.key_in_elicitation(key);
             return;
         }
         let suggesting = !self.suggestions().is_empty();

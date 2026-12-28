@@ -69,6 +69,13 @@ pub enum Event {
         approval_id: ApprovalId,
         decision: Decision,
     },
+    #[serde(rename = "elicitation.requested")]
+    ElicitationRequested { elicitation: Elicitation },
+    #[serde(rename = "elicitation.resolved")]
+    ElicitationResolved {
+        elicitation_id: ElicitationId,
+        action: ElicitationAction,
+    },
     #[serde(rename = "plugin.updated")]
     PluginUpdated { plugin: PluginInfo },
     #[serde(rename = "plugin.state")]
@@ -169,6 +176,8 @@ impl Event {
             Self::ToolFinished { .. } => "tool.finished",
             Self::ApprovalRequested { .. } => "approval.requested",
             Self::ApprovalResolved { .. } => "approval.resolved",
+            Self::ElicitationRequested { .. } => "elicitation.requested",
+            Self::ElicitationResolved { .. } => "elicitation.resolved",
             Self::PluginUpdated { .. } => "plugin.updated",
             Self::PluginStateChanged { .. } => "plugin.state",
             Self::CommandsChanged => "commands.changed",
@@ -191,6 +200,7 @@ impl SessionState {
             messages: Vec::new(),
             tools: Vec::new(),
             approvals: Vec::new(),
+            elicitations: Vec::new(),
             queue: Vec::new(),
             notices: Vec::new(),
             plugins: Vec::new(),
@@ -204,6 +214,8 @@ impl SessionState {
             SessionStatus::Failed
         } else if !self.approvals.is_empty() {
             SessionStatus::WaitingApproval
+        } else if !self.elicitations.is_empty() {
+            SessionStatus::WaitingInput
         } else if self.turn.is_some() || !self.queue.is_empty() {
             SessionStatus::Running
         } else {
@@ -302,6 +314,13 @@ impl SessionState {
                 self.approvals.push(approval.clone());
             }
             Event::ApprovalResolved { approval_id, .. } => self.approvals.retain(|a| &a.id != approval_id),
+            Event::ElicitationRequested { elicitation } => {
+                self.elicitations.retain(|e| e.id != elicitation.id);
+                self.elicitations.push(elicitation.clone());
+            }
+            Event::ElicitationResolved { elicitation_id, .. } => {
+                self.elicitations.retain(|e| &e.id != elicitation_id)
+            }
             Event::PluginUpdated { plugin } => {
                 match self.plugins.iter_mut().find(|p| p.name == plugin.name) {
                     Some(existing) => *existing = plugin.clone(),

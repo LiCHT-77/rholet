@@ -17,10 +17,16 @@ struct Acp {
     permission_requests: Vec<Value>,
     permission_option: &'static str,
     auto_permissions: bool,
+    elicitation_requests: Vec<Value>,
+    auto_elicitations: bool,
 }
 
 impl Acp {
     async fn start(home: &Home) -> Self {
+        Self::start_with_elicitation(home, true).await
+    }
+
+    async fn start_with_elicitation(home: &Home, form: bool) -> Self {
         let mut command = home.command(&["acp"]);
         command
             .stdin(Stdio::piped())
@@ -38,13 +44,16 @@ impl Acp {
             permission_requests: Vec::new(),
             permission_option: "allow",
             auto_permissions: true,
+            elicitation_requests: Vec::new(),
+            auto_elicitations: true,
         };
+        let elicitation = form.then_some(json!({"form": {}}));
         let initialize = acp
             .call(
                 "initialize",
                 json!({
                     "protocolVersion": 1,
-                    "clientCapabilities": {"session": {"notices": {}}},
+                    "clientCapabilities": {"session": {"notices": {}}, "elicitation": elicitation},
                     "clientInfo": {"name": "acp-test", "version": "0"},
                 }),
             )
@@ -83,6 +92,19 @@ impl Acp {
                 .unwrap();
             assert_ne!(read, 0, "the ACP server closed stdout");
             let message: Value = serde_json::from_str(&line).unwrap();
+            if message["method"] == "elicitation/create" {
+                self.elicitation_requests.push(message.clone());
+                if self.auto_elicitations {
+                    self.write(json!({
+                        "jsonrpc": "2.0",
+                        "id": message["id"].clone(),
+                        "result": {"action": "cancel"},
+                    }))
+                    .await;
+                    continue;
+                }
+                return message;
+            }
             if message["method"] == "session/request_permission" {
                 self.permission_requests.push(message.clone());
                 let outcome = if self.permission_option == "cancelled" {
@@ -688,4 +710,108 @@ async fn acp_changes_the_model_within_a_session() {
         .find(|opt| opt["id"] == "model")
         .unwrap();
     assert_eq!(unset_option["currentValue"], "");
+}
+
+#[tokio::test]
+async fn acp_forwards_an_elicitation_form_and_returns_its_content() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    acp.auto_elicitations = false;
+    let prompt = acp
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": r#"call ask_user {"message":"Need input","questions":[{"key":"choice","question":"Pick one","options":["first","second"],"required":true},{"key":"notes","question":"Notes","type":"text"}]}"#}],
+            }),
+        )
+        .await;
+
+    let request = loop {
+        let message = acp.read_message().await;
+        if message["method"] == "session/update" {
+            acp.updates.push(message);
+            continue;
+        }
+        break message;
+    };
+    assert_eq!(request["method"], "elicitation/create");
+    let params = &request["params"];
+    assert_eq!(params["mode"], "form");
+    assert_eq!(params["message"], "Need input");
+    assert_eq!(params["sessionId"], session);
+    assert!(params["toolCallId"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(
+        params["requestedSchema"]["properties"]["choice"]["enum"],
+        json!(["first", "second"])
+    );
+    assert!(params["requestedSchema"].get("required").is_none());
+    assert_eq!(
+        params["requestedSchema"]["properties"]["choice"]["_meta"]["rholet:required-alternative"],
+        json!("choice_custom")
+    );
+    acp.write(json!({
+        "jsonrpc": "2.0",
+        "id": request["id"].clone(),
+        "result": {"action": "accept", "content": {"notes": "keep me"}},
+    }))
+    .await;
+    let retry = loop {
+        let message = acp.read_message().await;
+        if message["method"] == "session/update" {
+            acp.updates.push(message);
+            continue;
+        }
+        break message;
+    };
+    assert_eq!(retry["method"], "elicitation/create");
+    assert!(
+        retry["params"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("choice or choice_custom")),
+        "{retry}"
+    );
+    assert_eq!(
+        retry["params"]["requestedSchema"]["properties"]["notes"]["default"],
+        json!("keep me")
+    );
+    acp.write(json!({
+        "jsonrpc": "2.0",
+        "id": retry["id"].clone(),
+        "result": {
+            "action": "accept",
+            "content": {"choice": "first", "choice_custom": "custom answer"}
+        },
+    }))
+    .await;
+
+    let response = acp
+        .wait_response(prompt)
+        .await
+        .unwrap_or_else(|error| panic!("prompt: {error}"));
+    assert_eq!(response["stopReason"], "end_turn");
+    let text = acp.update_texts("agent_message_chunk");
+    assert!(text.contains(r#""action":"accept""#), "{text}");
+    assert!(text.contains(r#""choice":"custom answer""#), "{text}");
+}
+
+#[tokio::test]
+async fn acp_cancels_an_elicitation_when_the_client_has_no_form_support() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut acp = Acp::start_with_elicitation(&home, false).await;
+    let session = acp.new_session(&home).await;
+
+    let response = acp
+        .prompt(
+            &session,
+            r#"call ask_user {"message":"Need input","questions":[{"key":"answer","question":"Say something","type":"text"}]}"#,
+        )
+        .await;
+
+    assert_eq!(response["stopReason"], "end_turn");
+    assert!(acp.elicitation_requests.is_empty());
+    let text = acp.update_texts("agent_message_chunk");
+    assert!(text.contains("cannot display the input form"), "{text}");
+    assert!(text.contains(r#""action":"cancel""#), "{text}");
 }

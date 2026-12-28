@@ -441,6 +441,9 @@
       approvals: {
         request: (request, { signal } = {}) => op("approvals.request", request, signal),
       },
+      elicitations: {
+        request: (request, { signal } = {}) => op("elicitations.request", request, signal),
+      },
       ui: {
         notify: (text, level = "info") => opSync("notify", { text, level }),
       },

@@ -4,8 +4,8 @@ use agent_client_protocol::{Agent, Client, Error as AcpError, ErrorCode, Stdio};
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient};
 use rholet_protocol::{
-    Approval, Block, Decision, DeltaKind, ErrorObject, Event, EventEnvelope, NoticeLevel, Role,
-    SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
+    Approval, Block, Decision, DeltaKind, Elicitation, ElicitationAction, ErrorObject, Event, EventEnvelope,
+    NoticeLevel, Role, SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
     method::{self, CommandInfo, notification, session},
 };
 use serde::de::DeserializeOwned;
@@ -615,6 +615,15 @@ impl Bridge {
                 handle.rpc.clone(),
             );
         }
+        for elicitation in &snapshot.state.elicitations {
+            spawn_elicitation(
+                connection.clone(),
+                id.to_owned(),
+                elicitation.clone(),
+                handle.rpc.clone(),
+                self.client_capabilities.clone(),
+            );
+        }
         Ok((handle, snapshot))
     }
 }
@@ -761,6 +770,151 @@ fn spawn_permission(
     });
 }
 
+fn client_supports_form(client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>) -> bool {
+    client_capabilities
+        .lock()
+        .expect("client capabilities mutex poisoned")
+        .elicitation
+        .as_ref()
+        .is_some_and(|elicitation| elicitation.form.is_some())
+}
+
+fn acp_content_value(value: acp::ElicitationContentValue) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+fn remember_form_content(
+    schema: &mut acp::ElicitationSchema,
+    content: &std::collections::BTreeMap<String, Value>,
+) {
+    for (key, value) in content {
+        match schema.properties.get_mut(key) {
+            Some(acp::ElicitationPropertySchema::String(property)) => {
+                if let Some(text) = value.as_str() {
+                    property.default = Some(text.to_owned());
+                }
+            }
+            Some(acp::ElicitationPropertySchema::Number(property)) => {
+                if let Some(number) = value.as_f64() {
+                    property.default = Some(number);
+                }
+            }
+            Some(acp::ElicitationPropertySchema::Integer(property)) => {
+                if let Some(number) = value.as_i64() {
+                    property.default = Some(number);
+                }
+            }
+            Some(acp::ElicitationPropertySchema::Boolean(property)) => {
+                if let Some(boolean) = value.as_bool() {
+                    property.default = Some(boolean);
+                }
+            }
+            Some(acp::ElicitationPropertySchema::Array(property)) => {
+                if let Some(values) = value.as_array() {
+                    property.default = Some(
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn acp_action(action: acp::ElicitationAction) -> ElicitationAction {
+    match action {
+        acp::ElicitationAction::Accept(accept) => ElicitationAction::Accept {
+            content: accept.content.map(|content| {
+                content
+                    .into_iter()
+                    .map(|(key, value)| (key, acp_content_value(value)))
+                    .collect()
+            }),
+        },
+        acp::ElicitationAction::Decline => ElicitationAction::Decline,
+        acp::ElicitationAction::Cancel | acp::ElicitationAction::Other(_) => ElicitationAction::Cancel,
+        _ => ElicitationAction::Cancel,
+    }
+}
+
+fn spawn_elicitation(
+    connection: v1::ConnectionTo<Client>,
+    session_id: String,
+    elicitation: Elicitation,
+    rpc: RpcClient,
+    client_capabilities: Arc<Mutex<acp::ClientCapabilities>>,
+) {
+    tokio::spawn(async move {
+        let supported = client_supports_form(&client_capabilities);
+        let schema = supported
+            .then(|| {
+                serde_json::from_value::<acp::ElicitationSchema>(elicitation.requested_schema.clone()).ok()
+            })
+            .flatten();
+        let Some(mut requested_schema) = schema else {
+            let _ = send_message_chunk(
+                &connection,
+                &session_id,
+                Role::Assistant,
+                "this client cannot display the input form, so the request was cancelled",
+            );
+            if let Ok(params) = serde_json::to_value(method::ElicitationParams {
+                elicitation_id: elicitation.id,
+                action: ElicitationAction::Cancel,
+            }) {
+                let _: Result<Value, ErrorObject> = rpc.call(session::ELICITATION_RESPOND, params).await;
+            }
+            return;
+        };
+
+        let mut message = elicitation.message.clone();
+        for _ in 0..3 {
+            let mut scope = acp::ElicitationSessionScope::new(session_id.clone());
+            if let Some(call_id) = &elicitation.call_id {
+                scope = scope.tool_call_id(acp::ToolCallId::new(call_id.to_string()));
+            }
+            let mode = acp::ElicitationFormMode::new(scope, requested_schema.clone());
+            let request = acp::CreateElicitationRequest::new(mode, message.clone());
+            let action = match connection.send_request(request).block_task().await {
+                Ok(response) => acp_action(response.action),
+                Err(_) => ElicitationAction::Cancel,
+            };
+            let Ok(params) = serde_json::to_value(method::ElicitationParams {
+                elicitation_id: elicitation.id.clone(),
+                action: action.clone(),
+            }) else {
+                return;
+            };
+            match rpc.call::<Value>(session::ELICITATION_RESPOND, params).await {
+                Ok(_) => return,
+                Err(error)
+                    if error.code == ErrorObject::INVALID_PARAMS
+                        && matches!(action, ElicitationAction::Accept { .. }) =>
+                {
+                    if let ElicitationAction::Accept {
+                        content: Some(content),
+                    } = &action
+                    {
+                        remember_form_content(&mut requested_schema, content);
+                    }
+                    message = format!("{}\n\n{}", elicitation.message, error.message);
+                }
+                Err(_) => return,
+            }
+        }
+        if let Ok(params) = serde_json::to_value(method::ElicitationParams {
+            elicitation_id: elicitation.id,
+            action: ElicitationAction::Cancel,
+        }) {
+            let _: Result<Value, ErrorObject> = rpc.call(session::ELICITATION_RESPOND, params).await;
+        }
+    });
+}
+
 fn forward_event(
     connection: &v1::ConnectionTo<Client>,
     id: &str,
@@ -805,6 +959,16 @@ fn forward_event(
                 id.to_owned(),
                 approval.clone(),
                 handle.rpc.clone(),
+            );
+            Ok(())
+        }
+        Event::ElicitationRequested { elicitation } => {
+            spawn_elicitation(
+                connection.clone(),
+                id.to_owned(),
+                elicitation.clone(),
+                handle.rpc.clone(),
+                client_capabilities.clone(),
             );
             Ok(())
         }
@@ -1216,4 +1380,28 @@ fn prompt_input(prompt: Vec<acp::ContentBlock>) -> BridgeResult<(String, Vec<met
         }
     }
     Ok((text.join("\n\n"), images))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_internal_common_subset_deserializes_as_acp_form_schema() {
+        let schema = json!({
+            "type": "object",
+            "title": "Input needed",
+            "properties": {
+                "choice": {"type": "string", "title": "Pick one", "enum": ["a", "b"]},
+                "choice_custom": {"type": "string", "title": "Other"},
+                "many": {"type": "array", "items": {"type": "string", "enum": ["x"]}, "minItems": 1},
+                "titled": {"type": "array", "items": {"anyOf": [{"const": "u", "title": "U"}]}},
+                "count": {"type": "integer", "minimum": 1, "maximum": 3},
+                "ok": {"type": "boolean"}
+            },
+            "required": ["choice"]
+        });
+        rholet_protocol::validate_schema(&schema).unwrap();
+        serde_json::from_value::<acp::ElicitationSchema>(schema).unwrap();
+    }
 }

@@ -4,11 +4,13 @@ use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::registry::Registry;
 use rholet_plugin::{PluginHost, PluginSpec};
 use rholet_protocol::{
-    Approval, ApprovalId, CallId, ChatMessage, Decision, ErrorObject, Event, EventEnvelope, MessageId,
-    Notice, NoticeId, NoticeLevel, PromptId, QueuedPrompt, RpcResult, TurnId,
-    method::{ApprovalParams, CommandInfo, PromptParams, PromptResult, UpdateParams},
+    Approval, ApprovalId, CallId, ChatMessage, Decision, Elicitation, ElicitationAction, ElicitationId,
+    ErrorObject, Event, EventEnvelope, MessageId, Notice, NoticeId, NoticeLevel, PromptId, QueuedPrompt,
+    RpcResult, TurnId,
+    method::{ApprovalParams, CommandInfo, ElicitationParams, PromptParams, PromptResult, UpdateParams},
     now_ms,
     state::Block,
+    validate_content,
 };
 use rholet_store::{Config, Paths};
 use serde_json::json;
@@ -35,6 +37,7 @@ pub struct Session {
     pub submissions: Mutex<(usize, CancellationToken)>,
     pub work: Notify,
     pub approvals: Mutex<HashMap<ApprovalId, ApprovalSlot>>,
+    pub elicitations: Mutex<HashMap<ElicitationId, ElicitationSlot>>,
     pub streams: Mutex<HashMap<u32, Stream>>,
     pub outputs: Mutex<HashMap<CallId, String>>,
     pub flushes: mpsc::UnboundedSender<CallId>,
@@ -55,6 +58,11 @@ pub struct ActiveTurn {
 pub enum ApprovalSlot {
     Waiting(oneshot::Sender<ApprovalParams>),
     Answered(ApprovalParams),
+}
+
+pub enum ElicitationSlot {
+    Waiting(oneshot::Sender<ElicitationAction>),
+    Answered(ElicitationAction),
 }
 
 pub enum CommandResult {
@@ -403,6 +411,97 @@ impl Session {
         Ok(answer)
     }
 
+    pub async fn request_elicitation(
+        &self,
+        elicitation: Elicitation,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ElicitationAction>, String> {
+        let id = elicitation.id.clone();
+        let answer = {
+            let mut slots = self.elicitations.lock().unwrap();
+            match slots.remove(&id) {
+                Some(ElicitationSlot::Answered(answer)) => Err(answer),
+                _ => {
+                    let (reply, answer) = oneshot::channel();
+                    slots.insert(id.clone(), ElicitationSlot::Waiting(reply));
+                    Ok(answer)
+                }
+            }
+        };
+        let waiting = match answer {
+            Err(answer) => return Ok(Some(answer)),
+            Ok(waiting) => waiting,
+        };
+        if let Err(error) = self.hub.commit_if(|state| {
+            (!state.elicitations.contains(&elicitation))
+                .then_some(Event::ElicitationRequested { elicitation })
+        }) {
+            self.elicitations.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        let guard = WithdrawElicitation {
+            session: self,
+            id: &id,
+        };
+        let answer = tokio::select! {
+            answer = waiting => answer.ok(),
+            () = cancel.cancelled() => None,
+        };
+        drop(guard);
+        Ok(answer)
+    }
+
+    pub fn respond_elicitation(&self, params: ElicitationParams) -> RpcResult<()> {
+        let Some(pending) = self.hub.read(|state| {
+            state
+                .elicitations
+                .iter()
+                .find(|elicitation| elicitation.id == params.elicitation_id)
+                .cloned()
+        }) else {
+            return Err(ErrorObject::not_found(
+                "the elicitation does not exist or was already answered",
+            ));
+        };
+        if let ElicitationAction::Accept { content } = &params.action {
+            let content =
+                serde_json::to_value(content.clone().unwrap_or_default()).map_err(ErrorObject::internal)?;
+            validate_content(&pending.requested_schema, &content).map_err(ErrorObject::invalid_params)?;
+        }
+        let resolved = Event::ElicitationResolved {
+            elicitation_id: params.elicitation_id.clone(),
+            action: params.action.clone(),
+        };
+        let mut slots = self.elicitations.lock().unwrap();
+        let committed = self
+            .hub
+            .commit_if(|state| {
+                state
+                    .elicitations
+                    .iter()
+                    .any(|elicitation| elicitation.id == params.elicitation_id)
+                    .then_some(resolved)
+            })
+            .map_err(ErrorObject::internal)?;
+        if !committed {
+            return Err(ErrorObject::not_found(
+                "the elicitation does not exist or was already answered",
+            ));
+        }
+        match slots.remove(&params.elicitation_id) {
+            Some(ElicitationSlot::Waiting(reply)) => {
+                let _ = reply.send(params.action);
+            }
+            _ => {
+                slots.insert(
+                    params.elicitation_id.clone(),
+                    ElicitationSlot::Answered(params.action),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn respond(&self, params: ApprovalParams) -> RpcResult<()> {
         let resolved = Event::ApprovalResolved {
             approval_id: params.approval_id.clone(),
@@ -425,6 +524,27 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+struct WithdrawElicitation<'a> {
+    session: &'a Session,
+    id: &'a ElicitationId,
+}
+
+impl Drop for WithdrawElicitation<'_> {
+    fn drop(&mut self) {
+        self.session.elicitations.lock().unwrap().remove(self.id);
+        let _ = self.session.hub.commit_if(|state| {
+            state
+                .elicitations
+                .iter()
+                .any(|elicitation| &elicitation.id == self.id)
+                .then(|| Event::ElicitationResolved {
+                    elicitation_id: self.id.clone(),
+                    action: ElicitationAction::Cancel,
+                })
+        });
     }
 }
 

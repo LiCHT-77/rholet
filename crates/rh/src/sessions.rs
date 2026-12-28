@@ -26,6 +26,7 @@ fn status_name(status: SessionStatus) -> &'static str {
         SessionStatus::Idle => "idle",
         SessionStatus::Running => "running",
         SessionStatus::WaitingApproval => "approval",
+        SessionStatus::WaitingInput => "input",
         SessionStatus::Failed => "failed",
         SessionStatus::Stopped => "stopped",
     }
