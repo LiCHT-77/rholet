@@ -9,7 +9,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::broadcast,
+    sync::{broadcast, watch},
 };
 
 pub const MODERN: &str = "2026-07-28";
@@ -49,6 +49,8 @@ pub enum Answer {
     },
     /// Sends what [`Stub::notify`] gets until the client hangs up.
     Stream,
+    /// Leaves the client waiting.
+    Silence,
 }
 
 impl From<Value> for Answer {
@@ -81,6 +83,7 @@ pub struct Stub {
     pub url: String,
     log: Arc<Mutex<Vec<Ask>>>,
     stream: broadcast::Sender<Value>,
+    stop: watch::Sender<bool>,
 }
 
 async fn read(stream: &mut TcpStream) -> Option<Ask> {
@@ -121,17 +124,19 @@ fn response(status: &str, headers: &[(&str, String)], body: &str) -> String {
     format!("HTTP/1.1 {status}\r\n{headers}connection: close\r\n\r\n{body}")
 }
 
-async fn stream_events(
-    mut stream: TcpStream,
-    id: &Value,
-    filter: &Value,
-    mut events: broadcast::Receiver<Value>,
-) {
+async fn stream_events(mut stream: TcpStream, ask: &Ask, mut events: broadcast::Receiver<Value>) {
+    let id = &ask.body["id"];
     let head = response("200 OK", &[("content-type", "text/event-stream".into())], "");
-    let first = json!({
-        "method": "notifications/subscriptions/acknowledged",
-        "params": {"notifications": filter},
-    });
+    let first = match ask.rpc() {
+        "events/stream" => json!({
+            "method": "notifications/events/active",
+            "params": {"cursor": ask.params()["cursor"], "heartbeatMs": 30_000},
+        }),
+        _ => json!({
+            "method": "notifications/subscriptions/acknowledged",
+            "params": {"notifications": ask.params()["notifications"]},
+        }),
+    };
     let mut next = Some(first);
     if stream.write_all(head.as_bytes()).await.is_err() {
         return;
@@ -160,14 +165,23 @@ impl Stub {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let log = Arc::new(Mutex::new(Vec::new()));
         let (sender, _) = broadcast::channel(64);
+        let (stop, mut stopped) = watch::channel(false);
         let stub = Self {
             url,
             log: log.clone(),
             stream: sender.clone(),
+            stop,
         };
         let answer = Arc::new(answer);
         tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
+            loop {
+                let accepted = tokio::select! {
+                    accepted = listener.accept() => accepted,
+                    _ = stopped.changed() => break,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
                 let (log, answer, sender) = (log.clone(), answer.clone(), sender.clone());
                 tokio::spawn(async move {
                     let Some(ask) = read(&mut stream).await else {
@@ -179,8 +193,11 @@ impl Stub {
                     let json = [("content-type", "application/json".to_owned())];
                     let reply = match answer(&ask) {
                         Answer::Stream => {
-                            let filter = &ask.params()["notifications"];
-                            return stream_events(stream, id, filter, events).await;
+                            return stream_events(stream, &ask, events).await;
+                        }
+                        Answer::Silence => {
+                            let _ = stream.read(&mut [0]).await;
+                            return;
                         }
                         Answer::Http {
                             status,
@@ -234,6 +251,11 @@ impl Stub {
             Answer::Result(result)
         })
         .await
+    }
+
+    /// Stops accepting connections, as when the server process exits.
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
     }
 
     /// Sends a message on every open [`Answer::Stream`].

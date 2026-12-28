@@ -1,7 +1,9 @@
 //! Host operations of the MCP plugin.
 
 use crate::session::Session;
-use rholet_mcp::{ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoint, ServerConfig, SignIn};
+use rholet_mcp::{
+    AppCsp, AppHost, ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoint, ServerConfig, SignIn,
+};
 use rholet_plugin::{PluginError, host::OpResult};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -20,6 +22,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 pub enum McpResource {
     Connection(Arc<Connection>),
     SignIn(Arc<SignIn>),
+    Apps(Arc<AppHost>),
 }
 
 pub struct McpHandle {
@@ -87,14 +90,21 @@ impl Session {
     fn mcp_connection(&self, plugin: &str, args: &Value) -> OpResult<Arc<Connection>> {
         match self.mcp_resource(plugin, args)? {
             McpResource::Connection(connection) => Ok(connection),
-            McpResource::SignIn(_) => Err(PluginError::new("the connection is closed")),
+            _ => Err(PluginError::new("the connection is closed")),
         }
     }
 
     fn mcp_sign_in(&self, plugin: &str, args: &Value) -> OpResult<Arc<SignIn>> {
         match self.mcp_resource(plugin, args)? {
             McpResource::SignIn(sign_in) => Ok(sign_in),
-            McpResource::Connection(_) => Err(PluginError::new("the sign-in ended")),
+            _ => Err(PluginError::new("the sign-in ended")),
+        }
+    }
+
+    fn mcp_apps(&self, plugin: &str, args: &Value) -> OpResult<Arc<AppHost>> {
+        match self.mcp_resource(plugin, args)? {
+            McpResource::Apps(apps) => Ok(apps),
+            _ => Err(PluginError::new("the page of the apps is closed")),
         }
     }
 
@@ -137,6 +147,7 @@ impl Session {
                 match resource {
                     McpResource::Connection(connection) => connection.close().await,
                     McpResource::SignIn(sign_in) => sign_in.close().await,
+                    McpResource::Apps(_) => {}
                 }
                 Ok(Value::Null)
             }
@@ -165,6 +176,32 @@ impl Session {
                 let removed = rholet_mcp::sign_out(&self.paths, http(&server)?);
                 Ok(removed.map_err(failed)?.into())
             }
+            "apps_open" => {
+                let apps = AppHost::start().await.map_err(failed)?;
+                let url = apps.url();
+                let rid = self.keep_mcp(plugin, McpResource::Apps(apps.into()));
+                Ok(json!({"rid": rid, "url": url}))
+            }
+            "apps_sandbox" => {
+                let apps = self.mcp_apps(&plugin, &args)?;
+                let mut csp: AppCsp = parse(args["csp"].clone())?;
+                let refused = csp.sanitize();
+                let url = apps.sandbox(&csp).map_err(failed)?;
+                Ok(json!({"url": url, "csp": csp, "refused": refused}))
+            }
+            "apps_close_sandbox" => {
+                let apps = self.mcp_apps(&plugin, &args)?;
+                apps.close_sandbox(args["url"].as_str().unwrap_or_default());
+                Ok(Value::Null)
+            }
+            "apps_send" => {
+                let apps = self.mcp_apps(&plugin, &args)?;
+                Ok(apps.send(args["message"].clone()).into())
+            }
+            "apps_next_event" => {
+                let apps = self.mcp_apps(&plugin, &args)?;
+                Ok(json!(apps.next_event().await))
+            }
             _ => Err(PluginError::new(format!("unknown operation: mcp.{op}"))),
         }
     }
@@ -174,7 +211,7 @@ impl Session {
         let open: Vec<_> = self.mcp.lock().unwrap().drain().collect();
         let closing = open.iter().filter_map(|(_, handle)| match &handle.resource {
             McpResource::Connection(connection) => Some(connection.close()),
-            McpResource::SignIn(_) => None,
+            _ => None,
         });
         let closing = futures_util::future::join_all(closing);
         if tokio::time::timeout(CLOSE_TIMEOUT, closing).await.is_err() {

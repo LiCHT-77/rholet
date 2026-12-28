@@ -737,21 +737,254 @@ async fn a_server_may_ask_during_a_call_and_is_started_again_when_it_exits() {
         assert_eq!(client.state().final_text().as_deref(), Some("done: thanks"));
     }
 }
+
+fn task(status: &str, more: Value) -> Answer {
+    let mut task = json!({
+        "taskId": "t1",
+        "status": status,
+        "createdAt": "2026-07-28T10:00:00Z",
+        "lastUpdatedAt": "2026-07-28T10:00:00Z",
+        "ttlMs": null,
+        "pollIntervalMs": 100,
+    });
+    merge_json(&mut task, more);
+    task.into()
+}
+
+fn tasks_capability() -> Value {
+    json!({"tools": {}, "extensions": {"io.modelcontextprotocol/tasks": {}}})
+}
+
 #[tokio::test]
-async fn a_silent_old_server_is_greeted_the_old_way_within_a_short_timeout() {
-    let silent = STDIO_SERVER.replace(
-        "  case \"$line\" in\n",
-        "  case \"$line\" in\n    *server/discover*) ;;\n",
-    );
-    let silent = silent.replace(
-        "tools/call\"'*) call=$id; say",
-        "tools/call\"'*) call=$id; exit; say",
-    );
-    let config = json!({"command": "sh", "args": ["../server.sh"], "timeout_seconds": 3});
-    let home = home(json!({"local": config})).await;
-    std::fs::write(home.path("server.sh"), silent).unwrap();
+async fn a_task_is_followed_to_its_result_and_asks_once() {
+    let answered = AtomicUsize::new(0);
+    let stub = Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("greet")]}).into(),
+        "tools/call" => task("working", json!({"resultType": "task"})),
+        "tasks/get" if answered.load(Ordering::SeqCst) == 0 => task(
+            "input_required",
+            json!({"inputRequests": {"who": {"method": "elicitation/create", "params": {
+                "message": "Who?",
+                "requestedSchema": serde_json::from_str::<Value>(FORM).unwrap(),
+            }}}}),
+        ),
+        "tasks/get" => task(
+            "completed",
+            json!({"result": {"content": [{"type": "text", "text": "hello"}]}}),
+        ),
+        "tasks/update" => {
+            answered.fetch_add(1, Ordering::SeqCst);
+            json!({}).into()
+        }
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
     let mut client = home.session().await;
-    client.ask("hi").await;
-    let status = command(&client, "/mcp").await;
-    assert_eq!(status, "local: local 1, protocol 2025-06-18, 1 tools, 0 prompts");
+    client.prompt("call mcp__stub__greet {}").await;
+    let elicitation = asked_user(&mut client).await;
+    let polls = stub.asked("tasks/get").len();
+    stub.wait_for("tasks/get", polls + 3).await;
+    answer_user(
+        &client,
+        &elicitation,
+        json!({"action": "accept", "content": {"name": "Ada"}}),
+    )
+    .await;
+    client.until_idle().await;
+    assert_eq!(client.state().final_text().as_deref(), Some("done: hello"));
+
+    let updates = stub.asked("tasks/update");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].params()["taskId"], "t1");
+    assert_eq!(
+        updates[0].params()["inputResponses"]["who"],
+        json!({"action": "accept", "content": {"name": "Ada"}})
+    );
+    assert_eq!(updates[0].headers["mcp-name"], "t1");
+    let filter = &stub.asked("subscriptions/listen")[0];
+    assert_eq!(filter.params()["notifications"], json!({"taskIds": ["t1"]}));
+    let call = stub.asked("tools/call").remove(0);
+    let declared = &call.params()["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"];
+    assert!(
+        declared["io.modelcontextprotocol/tasks"].is_object(),
+        "{declared}"
+    );
+}
+
+#[tokio::test]
+async fn a_task_ends_as_soon_as_the_server_reports_it() {
+    let stub = Stub::modern(tasks_capability(), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("build")]}).into(),
+        "tools/call" => task(
+            "working",
+            json!({"resultType": "task", "pollIntervalMs": 3_600_000}),
+        ),
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.prompt("call mcp__stub__build {}").await;
+    stub.wait_for("subscriptions/listen", 1).await;
+    let Answer::Result(failed) = task(
+        "failed",
+        json!({"error": {"code": -32603, "message": "out of disk"}}),
+    ) else {
+        unreachable!()
+    };
+    stub.notify("notifications/tasks", failed);
+    client.until_idle().await;
+    let text = client.state().final_text().unwrap();
+    assert!(text.contains("out of disk"), "{text}");
+}
+
+#[tokio::test]
+async fn cancelling_a_turn_cancels_its_task() {
+    let stub = Stub::modern(tasks_capability(), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("build")]}).into(),
+        "tools/call" => task("working", json!({"resultType": "task"})),
+        "tasks/get" => task("working", json!({})),
+        "tasks/cancel" => json!({}).into(),
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.prompt("call mcp__stub__build {}").await;
+    stub.wait_for("tasks/get", 1).await;
+    client.call("session.cancel", json!({})).await;
+    client.until_idle().await;
+    let cancel = stub.wait_for("tasks/cancel", 1).await;
+    assert_eq!(cancel.params()["taskId"], "t1");
+}
+
+#[tokio::test]
+async fn a_task_survives_a_crash_of_the_session() {
+    let finished = std::sync::Arc::new(AtomicUsize::new(0));
+    let state = finished.clone();
+    let stub = Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("build")]}).into(),
+        "tools/call" => task("working", json!({"resultType": "task"})),
+        "tasks/get" if state.load(Ordering::SeqCst) == 0 => task("working", json!({})),
+        "tasks/get" => task(
+            "completed",
+            json!({"result": {"content": [{"type": "text", "text": "built"}]}}),
+        ),
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let client = home.session().await;
+    client.prompt("call mcp__stub__build {}").await;
+    stub.wait_for("tasks/get", 1).await;
+    let id = client.session.id.clone();
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+    finished.store(1, Ordering::SeqCst);
+
+    let mut client = home.attach(&id).await;
+    client.until_idle().await;
+    let text = client.state().final_text().unwrap();
+    let told = "[A tool call from before a restart ended: build of the MCP server stub]\nbuilt";
+    assert!(text.contains(told), "{text}");
+}
+
+#[tokio::test]
+async fn tasks_of_two_servers_with_one_id_both_survive_a_crash_and_keep_their_images() {
+    let finished = std::sync::Arc::new(AtomicUsize::new(0));
+    let serve = |name: &'static str| {
+        let state = finished.clone();
+        Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
+            "tools/list" => {
+                let mut build = tool("build");
+                build["annotations"] = json!({"readOnlyHint": true});
+                json!({"tools": [build]}).into()
+            }
+            "tools/call" => task("working", json!({"resultType": "task"})),
+            "tasks/get" if state.load(Ordering::SeqCst) == 0 => task("working", json!({})),
+            "tasks/get" => task(
+                "completed",
+                json!({"result": {"content": [
+                    {"type": "text", "text": format!("built by {name}")},
+                    {"type": "image", "mimeType": "image/png", "data": "aW1n"},
+                ]}}),
+            ),
+            "subscriptions/listen" => Answer::Stream,
+            _ => not_found(),
+        })
+    };
+    let (a, b) = (serve("a").await, serve("b").await);
+    let home = home(json!({
+        "a": {"url": format!("{}/mcp", a.url)},
+        "b": {"url": format!("{}/mcp", b.url)},
+    }))
+    .await;
+    let client = home.session().await;
+    client.prompt("call mcp__a__build {} | mcp__b__build {}").await;
+    a.wait_for("tasks/get", 1).await;
+    b.wait_for("tasks/get", 1).await;
+    let id = client.session.id.clone();
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+    finished.store(1, Ordering::SeqCst);
+
+    let mut client = home.attach(&id).await;
+    let mut told = String::new();
+    while !(told.contains("built by a") && told.contains("built by b")) {
+        client.next().await;
+        told = serde_json::to_string(&client.state().messages).unwrap();
+    }
+    assert_eq!(told.matches(r#""data":"aW1n""#).count(), 2, "{told}");
+}
+
+#[tokio::test]
+async fn a_finished_task_is_kept_until_its_result_is_stored() {
+    let completions = std::sync::Arc::new(AtomicUsize::new(0));
+    let served = completions.clone();
+    let stub = Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("build")]}).into(),
+        "tools/call" => task("working", json!({"resultType": "task"})),
+        "tasks/get" if served.fetch_add(1, Ordering::SeqCst) == 0 => task(
+            "completed",
+            json!({"result": {"content": [{"type": "text", "text": "built"}]}}),
+        ),
+        "tasks/get" => Answer::Error(json!({"code": -32602, "message": "the task is gone"})),
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = Home::new("").await;
+    let hook = json!({"on": "tool.after", "command": "touch stored.txt; sleep 30"});
+    let extra = json!({"plugins": {
+        "permissions": {"config": {"mode": "auto"}},
+        "hooks": {"config": {"hooks": [hook]}},
+        "mcp": {"config": {"servers": {"stub": {"url": format!("{}/mcp", stub.url)}}}},
+    }});
+    home.configure(&extra.to_string());
+    let client = home.session().await;
+    client.prompt("call mcp__stub__build {}").await;
+    eventually("the task ended", async || home.read("stored.txt").is_some()).await;
+    let id = client.session.id.clone();
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+    stub.stop();
+    let mut client = home.attach(&id).await;
+    client.until_idle().await;
+    let text = client.state().final_text().unwrap();
+    assert!(text.contains("build of the MCP server stub]\nbuilt"), "{text}");
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
 }

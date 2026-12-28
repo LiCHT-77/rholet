@@ -373,6 +373,33 @@
     }
   }
 
+  class McpApps {
+    #rid;
+    constructor({ rid, url }) {
+      this.#rid = rid;
+      this.url = url;
+    }
+    sandbox(csp) {
+      return op("mcp.apps_sandbox", { rid: this.#rid, csp });
+    }
+    closeSandbox(url) {
+      return op("mcp.apps_close_sandbox", { rid: this.#rid, url });
+    }
+    send(message) {
+      return op("mcp.apps_send", { rid: this.#rid, message });
+    }
+    async *events({ signal } = {}) {
+      for (;;) {
+        const event = await op("mcp.apps_next_event", { rid: this.#rid }, signal);
+        if (event === null) return;
+        yield event;
+      }
+    }
+    close() {
+      return op("mcp.close", { rid: this.#rid });
+    }
+  }
+
   const mcp = {
     connect: async (request, { signal } = {}) => {
       const opened = await op("mcp.connect", request, signal);
@@ -380,6 +407,8 @@
     },
     signIn: async (request, { signal } = {}) => new McpSignIn(await op("mcp.sign_in", request, signal)),
     signOut: (server) => op("mcp.sign_out", { server }),
+    openApps: async () => new McpApps(await op("mcp.apps_open")),
+    verifySkillFile: (skill, contents) => opSync("mcp.verify_skill_file", { skill, contents }) ?? undefined,
   };
 
   const exec = {

@@ -188,6 +188,44 @@ export interface Mcp {
   signIn(request: { server: McpServer; challenge?: string }, options?: CallOptions): Promise<McpSignIn>;
   /** Forgets the sign-in. `false` means there was none. */
   signOut(server: McpServer): Promise<boolean>;
+  /** Serves a browser page, on this machine only, that shows the user interfaces of tools (MCP Apps). */
+  openApps(): Promise<McpApps>;
+  /**
+   * Explains how a file, as `resources/read` returned it, differs from what the entry of its skill says.
+   * For SKILL.md that includes the frontmatter.
+   */
+  verifySkillFile(skill: McpSkill, contents: { uri: string; text?: string; blob?: string }): string | undefined;
+}
+
+/** Origins that an MCP App may use, as its server declares them. */
+export interface McpAppCsp {
+  connectDomains: string[];
+  resourceDomains: string[];
+  frameDomains: string[];
+  baseUriDomains: string[];
+}
+
+export type McpAppEvent =
+  /** A page connected and shows nothing yet. It takes the place of an earlier one. */
+  { type: "opened" } | { type: "closed" } | { type: "message"; message: any };
+
+export interface McpApps {
+  /** The address holds a secret: whoever knows it can act for the user on the page. */
+  readonly url: string;
+  /** Prepares the frame of one app. `csp` is what the frame may reach; `refused` are the entries that name no origin. */
+  sandbox(csp: Partial<McpAppCsp>): Promise<{ url: string; csp: McpAppCsp; refused: string[] }>;
+  closeSandbox(url: string): Promise<void>;
+  /** `false` means that no page is open. */
+  send(message: object): Promise<boolean>;
+  events(options?: CallOptions): AsyncIterable<McpAppEvent>;
+  close(): Promise<void>;
+}
+
+export interface McpSkill {
+  /** Address of its SKILL.md. */
+  uri: string;
+  frontmatter: { name: string; description: string; [key: string]: unknown };
+  resources: { uri: string; digest: string; size: number }[] | "dynamic";
 }
 
 export interface McpError {
@@ -203,7 +241,8 @@ export type McpEvent =
   | { type: "elicitation"; id: number; params: any }
   | { type: "withdrawn"; id: number }
   | { type: "progress"; key: string; params: any }
-  | { type: "notification"; method: string; params: any }
+  /** `key` names the request whose stream carried it. */
+  | { type: "notification"; method: string; params: any; key?: string | null }
   | { type: "closed"; reason: string };
 
 export interface McpConnection {
@@ -220,7 +259,7 @@ export interface McpConnection {
 }
 
 export interface McpRequestOptions extends CallOptions {
-  /** Names the request in `progress` events. */
+  /** Names the request in `progress` and `notification` events. */
   key?: string;
   /** Zero waits for as long as the connection lasts. */
   timeoutMs?: number;
@@ -577,6 +616,11 @@ export interface Hooks {
   "tool.before": {
     payload: { call_id: string; name: string; input: any };
     patch: { input?: any; deny?: string };
+  };
+  /** Runs once it is known what a call would touch, before the permission policy decides. */
+  "tool.access": {
+    payload: { call_id: string; name: string; input: any; access: Access };
+    patch: { deny?: string };
   };
   "tool.after": {
     payload: { call_id: string; name: string; input: any; content: Block[]; is_error: boolean };

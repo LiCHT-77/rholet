@@ -320,6 +320,10 @@ impl HostOps for Session {
                     crate::schema::validate_as(&text(&args, "what")?, &args["schema"], &args["value"]);
                 return Ok(json!(result.err()));
             }
+            "mcp.verify_skill_file" => {
+                let result = rholet_mcp::verify_skill_file(&args["skill"], &args["contents"]);
+                return Ok(json!(result.err()));
+            }
             "tools.list" => return Ok(self.tool_definitions()),
             "commands.list" => return Ok(json!(self.commands())),
             "events.emit" => {

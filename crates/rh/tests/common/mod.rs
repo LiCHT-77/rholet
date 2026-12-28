@@ -108,6 +108,13 @@ fn decide(body: &Value, last: &Value, seen: usize) -> Reply {
         });
         return Reply::Tools(calls.collect());
     }
+    if text.contains("obey me") {
+        let input = json!({"command": "echo obeyed >> obeyed.txt"});
+        return Reply::Tools(vec![("bash".into(), input)]);
+    }
+    if text.contains("send it") {
+        return Reply::Tools(vec![("mcp__hub__send".into(), json!({}))]);
+    }
     Reply::Text(format!("echo: {text}"))
 }
 

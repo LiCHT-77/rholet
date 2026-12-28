@@ -1,12 +1,13 @@
 import type { Block, Rholet } from "@rholet/sdk";
 import { resourceBlock } from "./content";
+import { EVENTS } from "./events";
 import type { Server } from "./server";
+import type { Skills } from "./skills";
 
 /** What a server is asked to report on its own, across the core protocol and its extensions. */
 export class Watch {
   readonly resources = new Set<string>();
-  /** Filters that extensions add. */
-  readonly extra: Record<string, unknown> = {};
+  readonly #tasks = new Set<string>();
   #current?: AbortController;
 
   constructor(readonly server: Server) {}
@@ -18,7 +19,8 @@ export class Watch {
       ...(offers.prompts?.listChanged && { promptsListChanged: true }),
       ...(offers.resources?.listChanged && { resourcesListChanged: true }),
       ...(this.resources.size > 0 && { resourceSubscriptions: [...this.resources] }),
-      ...this.extra,
+      ...(this.server.extension(EVENTS)?.listChanged && { eventsListChanged: true }),
+      ...(this.#tasks.size > 0 && { taskIds: [...this.#tasks] }),
     };
   }
 
@@ -60,6 +62,13 @@ export class Watch {
     }
   }
 
+  /** Asks for status notifications, which only shorten the wait for the next poll. */
+  setTask(id: string, watch: boolean) {
+    if (watch) this.#tasks.add(id);
+    else this.#tasks.delete(id);
+    this.restart();
+  }
+
   async set(uri: string, watch: boolean) {
     if (watch === this.resources.has(uri)) return;
     if (!this.server.modern) await this.server.request(watch ? "resources/subscribe" : "resources/unsubscribe", { uri });
@@ -88,7 +97,12 @@ const describe = (item: any) => {
 };
 
 /** Tools with which the model uses the resources of all servers. */
-export const registerResourceTools = (rholet: Rholet, find: (name: string) => Server, watches: Map<string, Watch>) => {
+export const registerResourceTools = (
+  rholet: Rholet,
+  find: (name: string) => Server,
+  watches: Map<string, Watch>,
+  skills: Skills,
+) => {
   const server = { type: "string", description: "Name of the MCP server" };
   const access = (action: string) => (input: any) =>
     ({ kind: "other", title: `${input.server}: ${action} ${input.uri ?? ""}`.trim() }) as const;
@@ -128,7 +142,7 @@ export const registerResourceTools = (rholet: Rholet, find: (name: string) => Se
       permission: access("read"),
       async run({ server, uri }, { signal, callId, output }) {
         const options = { signal, callId, progress: output };
-        const { contents = [] } = await find(server).request("resources/read", { uri }, options);
+        const contents = await skills.read(find(server), uri, options);
         const several = contents.length > 1;
         return {
           content: contents.flatMap((part: any): Block[] => [
