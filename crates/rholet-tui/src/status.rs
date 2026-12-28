@@ -1,0 +1,238 @@
+use base64::Engine;
+use rholet_protocol::{SessionState, SessionStatus, Snapshot, ToolStatus, TurnOutcome};
+use std::io::Write;
+
+const APP: &str = "rholet";
+const MAX_MESSAGE_BYTES: usize = 2048;
+
+/// Reports the agent state to terminals that implement the Program Status Protocol (OSC 7501).
+pub struct ProgramStatus {
+    reported: Option<String>,
+}
+
+impl ProgramStatus {
+    pub fn new() -> Self {
+        Self { reported: None }
+    }
+
+    pub fn report(&mut self, snapshot: &Snapshot) {
+        self.send(report_body(snapshot));
+    }
+
+    pub fn report_stopped(&mut self) {
+        self.send(body("idle", None, Some("session stopped")));
+    }
+
+    fn send(&mut self, body: String) {
+        if self.reported.as_ref() == Some(&body) {
+            return;
+        }
+        self.reported = Some(body.clone());
+        write_sequence(&format!("\x1b]7501;{body}\x1b\\"));
+    }
+
+    pub fn clear(&mut self) {
+        if self.reported.take().is_some() {
+            write_sequence("\x1b]7501;state=clear\x1b\\");
+        }
+    }
+}
+
+fn write_sequence(sequence: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(sequence.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn report_body(snapshot: &Snapshot) -> String {
+    let state = &snapshot.state;
+    match snapshot.status {
+        SessionStatus::WaitingApproval => {
+            let message = state
+                .approvals
+                .first()
+                .map(|approval| approval.title.as_str())
+                .unwrap_or("approval required");
+            body("blocked", Some(("kind", "permission")), Some(message))
+        }
+        SessionStatus::Running => body("working", None, Some(&working_message(state))),
+        SessionStatus::Failed => body(
+            "error",
+            None,
+            Some(state.persistence_error.as_deref().unwrap_or("session failed")),
+        ),
+        SessionStatus::Idle => idle_body(state),
+        SessionStatus::Stopped => body("idle", None, Some("session stopped")),
+    }
+}
+
+fn idle_body(state: &SessionState) -> String {
+    match state.last_outcome.as_ref() {
+        Some(TurnOutcome::Completed) => body("done", None, final_message(state).as_deref()),
+        Some(TurnOutcome::Incomplete { reason }) => {
+            body("done", None, Some(&format!("incomplete: {reason}")))
+        }
+        Some(TurnOutcome::Failed { error }) => body("error", None, Some(error)),
+        Some(TurnOutcome::Cancelled | TurnOutcome::Interrupted) | None => body("idle", None, None),
+    }
+}
+
+fn working_message(state: &SessionState) -> String {
+    state
+        .tools
+        .iter()
+        .rev()
+        .find(|run| {
+            matches!(
+                run.status,
+                ToolStatus::Pending | ToolStatus::AwaitingApproval | ToolStatus::Running
+            )
+        })
+        .map(|run| run.title.clone())
+        .or_else(|| state.title().map(str::to_owned))
+        .unwrap_or_else(|| "working".into())
+}
+
+fn final_message(state: &SessionState) -> Option<String> {
+    let text = match &state.last_turn {
+        Some(turn) => state.final_text_for_turn(turn),
+        None => state.final_text(),
+    }?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn body(state: &str, extra: Option<(&str, &str)>, message: Option<&str>) -> String {
+    let mut body = format!("state={state}:app={APP}");
+    if let Some((key, value)) = extra {
+        body.push_str(&format!(":{key}={value}"));
+    }
+    if let Some(message) = message {
+        let message = single_line(message, MAX_MESSAGE_BYTES);
+        if !message.is_empty() {
+            body.push_str(":msg=");
+            body.push_str(&base64::engine::general_purpose::STANDARD.encode(message));
+        }
+    }
+    body
+}
+
+fn single_line(text: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rholet_protocol::{Approval, ChatMessage, MessageId, Role, SessionMeta};
+
+    fn snapshot(status: SessionStatus) -> Snapshot {
+        Snapshot {
+            seq: 0,
+            status,
+            state: SessionState::new(SessionMeta {
+                id: "s".into(),
+                cwd: "/work".into(),
+                created_at: 0,
+                title: None,
+                model: None,
+                effort: None,
+                parent: None,
+                depth: 0,
+            }),
+            has_history: false,
+            history_before: None,
+        }
+    }
+
+    fn decode_message(body: &str) -> String {
+        let encoded = body.rsplit_once(":msg=").unwrap().1;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn running_reports_working_with_the_current_tool() {
+        let mut snapshot = snapshot(SessionStatus::Running);
+        snapshot.state.tools.push(rholet_protocol::ToolRun {
+            call_id: "call".into(),
+            name: "bash".into(),
+            input: serde_json::json!({}),
+            title: "run tests".into(),
+            status: ToolStatus::Running,
+            output: String::new(),
+            content: Vec::new(),
+        });
+        let body = report_body(&snapshot);
+        assert!(body.starts_with("state=working:app=rholet:msg="));
+        assert_eq!(decode_message(&body), "run tests");
+    }
+
+    #[test]
+    fn approval_reports_blocked_permission() {
+        let mut snapshot = snapshot(SessionStatus::WaitingApproval);
+        snapshot.state.approvals.push(Approval {
+            id: "approval".into(),
+            call_id: None,
+            title: "run cargo test".into(),
+            detail: String::new(),
+            reason: String::new(),
+            created_at: 0,
+        });
+        let body = report_body(&snapshot);
+        assert!(body.starts_with("state=blocked:app=rholet:kind=permission:msg="));
+        assert_eq!(decode_message(&body), "run cargo test");
+    }
+
+    #[test]
+    fn a_completed_turn_reports_done_with_the_answer() {
+        let mut snapshot = snapshot(SessionStatus::Idle);
+        snapshot.state.last_outcome = Some(TurnOutcome::Completed);
+        snapshot.state.messages.push(ChatMessage {
+            id: MessageId::from("message"),
+            role: Role::Assistant,
+            blocks: vec![rholet_protocol::Block::Text {
+                text: "first line\nsecond line".into(),
+            }],
+            created_at: 0,
+            prompt_id: None,
+            turn_id: None,
+            model: None,
+            usage: None,
+            stop_reason: None,
+        });
+        let body = report_body(&snapshot);
+        assert!(body.starts_with("state=done:app=rholet:msg="));
+        assert_eq!(decode_message(&body), "first line second line");
+    }
+
+    #[test]
+    fn interruption_reports_idle_and_failure_reports_error() {
+        let mut snapshot = snapshot(SessionStatus::Idle);
+        snapshot.state.last_outcome = Some(TurnOutcome::Interrupted);
+        assert_eq!(report_body(&snapshot), "state=idle:app=rholet");
+
+        snapshot.state.last_outcome = Some(TurnOutcome::Failed {
+            error: "provider failed".into(),
+        });
+        let body = report_body(&snapshot);
+        assert!(body.starts_with("state=error:app=rholet:msg="));
+        assert_eq!(decode_message(&body), "provider failed");
+    }
+
+    #[test]
+    fn messages_are_single_line_and_bounded() {
+        assert_eq!(single_line("a\n\tb\u{7f}c", 32), "a  b c");
+        let long = single_line(&"あ".repeat(1000), MAX_MESSAGE_BYTES);
+        assert!(long.len() <= MAX_MESSAGE_BYTES);
+        assert_eq!(long.chars().count(), 682);
+    }
+}

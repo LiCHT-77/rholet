@@ -4,11 +4,12 @@ mod editor;
 mod form;
 mod markdown;
 pub mod resume;
+mod status;
 mod text;
 mod view;
 
 use anyhow::Result;
-use app::App;
+use app::{App, Link};
 use connection::Connection;
 use crossterm::{
     event::{
@@ -61,6 +62,7 @@ pub async fn run(
     let (messages, mut inbox) = mpsc::unbounded_channel();
     let connection = Connection::open(endpoint, session, messages).await?;
     let mut app = App::new(connection);
+    let mut status = status::ProgramStatus::new();
     let (_screen, mut terminal) = Screen::enter()?;
     let mut input = EventStream::new();
     #[cfg(unix)]
@@ -70,6 +72,14 @@ pub async fn run(
     while !app.quit {
         if let Some(resume) = &mut resume {
             resume.report(&app.connection.session);
+        }
+        if matches!(&app.link, Link::Stopped) {
+            status.report_stopped();
+        } else {
+            match &app.live {
+                Some(live) => status.report(&live.0),
+                None => status.clear(),
+            }
         }
         terminal.draw(|frame| view::draw(&mut app, frame))?;
         tokio::select! {
@@ -92,10 +102,11 @@ pub async fn run(
             () = sleep(SPINNER_INTERVAL), if app.is_busy() => app.tick(),
         }
     }
-    if app.quit
-        && let Some(resume) = &mut resume
-    {
-        resume.clear();
+    if app.quit {
+        status.clear();
+        if let Some(resume) = &mut resume {
+            resume.clear();
+        }
     }
     Ok(())
 }
