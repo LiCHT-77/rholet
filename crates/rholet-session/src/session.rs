@@ -33,6 +33,7 @@ pub struct Session {
     pub registry: Mutex<Registry>,
     pub host: Mutex<Option<PluginHost>>,
     pub loading: tokio::sync::Mutex<()>,
+    pub reload_lock: tokio::sync::RwLock<()>,
     pub turn: Mutex<Option<ActiveTurn>>,
     pub submissions: Mutex<(usize, CancellationToken)>,
     pub work: Notify,
@@ -203,7 +204,9 @@ impl Session {
     }
 
     pub async fn prompt(self: &Arc<Self>, params: PromptParams) -> RpcResult<PromptResult> {
+        let reload = self.reload_lock.read().await;
         let (submit, _submission) = self.begin_submission();
+        drop(reload);
         let cancelled = || ErrorObject::new(ErrorObject::CONFLICT, "the prompt was cancelled");
         let mut text = params.text;
         if text.starts_with('/') {

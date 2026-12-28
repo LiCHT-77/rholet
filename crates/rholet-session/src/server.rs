@@ -78,6 +78,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         registry: Default::default(),
         host: Default::default(),
         loading: Default::default(),
+        reload_lock: Default::default(),
         turn: Default::default(),
         submissions: Mutex::new((0, CancellationToken::new())),
         work: Notify::new(),

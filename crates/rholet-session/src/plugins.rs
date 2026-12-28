@@ -119,6 +119,15 @@ impl Session {
     }
 
     pub async fn activate(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
+        let _reload = self.reload_lock.read().await;
+        let missing = || {
+            let mut specs = self.available();
+            specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
+            specs
+        };
+        if missing().is_empty() {
+            return;
+        }
         let _loading = self.loading.lock().await;
         self.activate_locked(wanted).await;
     }
@@ -316,7 +325,7 @@ impl Session {
                 "wait for the current turn to finish before reloading the configuration",
             ));
         }
-        let _loading = self.loading.lock().await;
+        let _reload = self.reload_lock.write().await;
         if busy() {
             return Err(ErrorObject::new(
                 ErrorObject::CONFLICT,
@@ -371,6 +380,7 @@ impl Session {
     }
 
     pub async fn restart_plugin(self: &Arc<Self>, name: &str, enabled: bool) -> RpcResult<PluginInfo> {
+        let _reload = self.reload_lock.read().await;
         {
             let _loading = self.loading.lock().await;
             self.refresh_catalog()
