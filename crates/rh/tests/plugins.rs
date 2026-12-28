@@ -773,9 +773,15 @@ async fn config_reload_blocks_prompts_until_plugins_are_reloaded() {
     let prompt = tokio::spawn(async move { rpc.call::<Value>("session.prompt", json!({"text":"hi"})).await });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(!prompt.is_finished(), "prompt must wait for the plugin reload");
+    client.call("session.cancel", json!({"clear_queue": false})).await;
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(1), prompt)
+        .await
+        .expect("a waiting prompt can be cancelled")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(cancelled.message, "the prompt was cancelled");
     home.write("release", "");
     reload.await.unwrap().unwrap();
-    prompt.await.unwrap().unwrap();
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ pub struct Session {
     pub loading: tokio::sync::Mutex<()>,
     pub reload_lock: tokio::sync::RwLock<()>,
     pub turn: Mutex<Option<ActiveTurn>>,
-    pub submissions: Mutex<(usize, CancellationToken)>,
+    pub submissions: Mutex<(usize, usize, CancellationToken)>,
     pub work: Notify,
     pub approvals: Mutex<HashMap<ApprovalId, ApprovalSlot>>,
     pub elicitations: Mutex<HashMap<ElicitationId, ElicitationSlot>>,
@@ -162,12 +162,26 @@ impl EventLane {
 
 struct SubmissionGuard {
     session: Arc<Session>,
+    active: bool,
+}
+
+impl SubmissionGuard {
+    fn activate(&mut self) {
+        if self.active {
+            return;
+        }
+        self.session.submissions.lock().unwrap().1 += 1;
+        self.active = true;
+    }
 }
 
 impl Drop for SubmissionGuard {
     fn drop(&mut self) {
         let mut submissions = self.session.submissions.lock().unwrap();
         submissions.0 = submissions.0.saturating_sub(1);
+        if self.active {
+            submissions.1 = submissions.1.saturating_sub(1);
+        }
     }
 }
 
@@ -192,22 +206,27 @@ impl Session {
     fn begin_submission(self: &Arc<Self>) -> (CancellationToken, SubmissionGuard) {
         let mut submissions = self.submissions.lock().unwrap();
         if submissions.0 == 0 {
-            submissions.1 = self.shutdown.child_token();
+            submissions.2 = self.shutdown.child_token();
         }
         submissions.0 += 1;
         (
-            submissions.1.clone(),
+            submissions.2.clone(),
             SubmissionGuard {
                 session: self.clone(),
+                active: false,
             },
         )
     }
 
     pub async fn prompt(self: &Arc<Self>, params: PromptParams) -> RpcResult<PromptResult> {
-        let reload = self.reload_lock.read().await;
-        let (submit, _submission) = self.begin_submission();
-        drop(reload);
+        let (submit, mut submission) = self.begin_submission();
         let cancelled = || ErrorObject::new(ErrorObject::CONFLICT, "the prompt was cancelled");
+        let reload = tokio::select! {
+            () = submit.cancelled() => return Err(cancelled()),
+            reload = self.reload_lock.read() => reload,
+        };
+        submission.activate();
+        drop(reload);
         let mut text = params.text;
         if text.starts_with('/') {
             self.activate_startup().await;
@@ -302,7 +321,7 @@ impl Session {
         }
         let submitting = {
             let submissions = self.submissions.lock().unwrap();
-            submissions.1.cancel();
+            submissions.2.cancel();
             submissions.0 > 0
         };
         let turn = self.turn.lock().unwrap().clone();

@@ -80,7 +80,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
         loading: Default::default(),
         reload_lock: Default::default(),
         turn: Default::default(),
-        submissions: Mutex::new((0, CancellationToken::new())),
+        submissions: Mutex::new((0, 0, CancellationToken::new())),
         work: Notify::new(),
         approvals: Default::default(),
         elicitations: Default::default(),

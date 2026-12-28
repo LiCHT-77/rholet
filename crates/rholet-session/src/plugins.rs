@@ -319,7 +319,7 @@ impl Session {
 
     pub async fn reload_config(self: &Arc<Self>) -> RpcResult<()> {
         let busy = || {
-            self.submissions.lock().unwrap().0 > 0
+            self.submissions.lock().unwrap().1 > 0
                 || self.turn.lock().unwrap().is_some()
                 || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty())
         };
