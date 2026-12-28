@@ -975,7 +975,11 @@ fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
             }
             let raw_start = line.text[..found.start()].width();
             let raw_end = raw_start + found.as_str().width();
-            let renderer_supplied = renderer_links
+            // Renderer metadata marks Markdown link syntax even when its destination is
+            // unsupported. A URL-looking label must not fall back to the bare-URL guess and
+            // open a different target than the Markdown source specifies.
+            let renderer_supplied = line
+                .links
                 .iter()
                 .any(|link| link.start < raw_end && raw_start < link.end);
             if renderer_supplied {
@@ -1689,6 +1693,15 @@ mod tests {
         let ranges = hyperlink_ranges(&rows);
         assert!(ranges.iter().any(|range| range.url == outer));
         assert!(ranges.iter().all(|range| range.url != image));
+    }
+
+    #[test]
+    fn relative_link_labels_do_not_fall_back_to_bare_urls() {
+        let rows: Vec<_> = markdown_mapped("[https://example.com/label](relative/page)", 120, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        assert!(hyperlink_ranges(&rows).is_empty());
     }
 
     #[test]
