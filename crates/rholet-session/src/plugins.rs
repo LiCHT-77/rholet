@@ -119,15 +119,16 @@ impl Session {
     }
 
     pub async fn activate(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
+        let _loading = self.loading.lock().await;
+        self.activate_locked(wanted).await;
+    }
+
+    async fn activate_locked(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
         let missing = || {
             let mut specs = self.available();
             specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
             specs
         };
-        if missing().is_empty() {
-            return;
-        }
-        let _loading = self.loading.lock().await;
         futures_util::future::join_all(missing().into_iter().map(|spec| self.load(spec))).await;
     }
 
@@ -304,18 +305,25 @@ impl Session {
     }
 
     pub async fn reload_config(self: &Arc<Self>) -> RpcResult<()> {
-        let submitting = self.submissions.lock().unwrap().0 > 0;
-        if submitting
-            || self.turn.lock().unwrap().is_some()
-            || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty())
-        {
+        let busy = || {
+            self.submissions.lock().unwrap().0 > 0
+                || self.turn.lock().unwrap().is_some()
+                || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty())
+        };
+        if busy() {
+            return Err(ErrorObject::new(
+                ErrorObject::CONFLICT,
+                "wait for the current turn to finish before reloading the configuration",
+            ));
+        }
+        let _loading = self.loading.lock().await;
+        if busy() {
             return Err(ErrorObject::new(
                 ErrorObject::CONFLICT,
                 "wait for the current turn to finish before reloading the configuration",
             ));
         }
         let was_active = {
-            let _loading = self.loading.lock().await;
             let before = self.hub.read(|s| s.plugins.clone());
             let was_active: Vec<String> = before
                 .iter()
@@ -354,7 +362,7 @@ impl Session {
             self.host.lock().unwrap().take();
             was_active
         };
-        self.activate(|spec| {
+        self.activate_locked(|spec| {
             spec.manifest.activate == Activate::Startup || was_active.contains(&spec.manifest.name)
         })
         .await;
