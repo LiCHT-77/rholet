@@ -58,7 +58,7 @@ export interface Rholet {
           turn_id?: string;
         },
         options: { signal: AbortSignal },
-      ): Promise<Context> | Context;
+      ): Promise<ContextBuild> | ContextBuild;
     }): Disposable;
   };
   /** Active only when `slots.permissions` in config.json names this plugin. */
@@ -315,6 +315,12 @@ export interface Context {
   messages: ModelMessage[];
   /** The newest source message represented by this context. The host may omit everything through it next time. */
   covers_until?: string;
+}
+
+export interface ContextBuild extends Omit<Context, "messages"> {
+  /** `null` with `reuse_messages` asks the host to reuse the request messages without serializing them again. */
+  messages: ModelMessage[] | null;
+  reuse_messages?: boolean;
 }
 
 export interface Turn {

@@ -115,7 +115,7 @@ enum Command {
     Invoke {
         plugin: String,
         handler: u32,
-        args: Value,
+        args: String,
         cancel: CancellationToken,
         reply: oneshot::Sender<OpResult>,
     },
@@ -174,6 +174,17 @@ impl PluginHost {
         plugin: &str,
         handler: u32,
         args: Value,
+        cancel: CancellationToken,
+    ) -> OpResult {
+        self.invoke_serialized(plugin, handler, args.to_string(), cancel)
+            .await
+    }
+
+    pub async fn invoke_serialized(
+        &self,
+        plugin: &str,
+        handler: u32,
+        args: String,
         cancel: CancellationToken,
     ) -> OpResult {
         self.send(|reply| Command::Invoke {
@@ -445,14 +456,14 @@ impl Engine {
         &self,
         instance: &Rc<Instance>,
         handler: u32,
-        args: Value,
+        args: String,
         cancel: CancellationToken,
     ) -> OpResult {
         let id = instance.next_call.get();
         instance.next_call.set(id + 1);
         let (reply, mut answer) = oneshot::channel();
         instance.calls.borrow_mut().insert(id, reply);
-        self.call_bridge(instance, "invoke", (id, handler, args.to_string()));
+        self.call_bridge(instance, "invoke", (id, handler, args));
         let gone = |_| PluginError::new(format!("plugin {} was unloaded", instance.name));
         tokio::select! {
             biased;

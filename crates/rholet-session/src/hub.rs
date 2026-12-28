@@ -109,13 +109,13 @@ impl Hub {
                     event: Event::PersistenceFailed { error: error.clone() },
                 };
                 inner.state.apply(&failure.event);
-                self.publish(inner, &failure);
+                self.publish(inner, &failure, None);
                 self.index_dirty.notify_one();
                 return Err(error);
             }
             inner.updated_at = envelope.at;
             inner.state.apply(&envelope.event);
-            self.publish(inner, &envelope);
+            self.publish(inner, &envelope, Some(&line));
             let (large, worth_rewriting) = {
                 let journal = inner.journal.as_mut().expect("checked above");
                 (
@@ -135,15 +135,22 @@ impl Hub {
             self.index_dirty.notify_one();
         } else {
             inner.state.apply(&envelope.event);
-            self.publish(inner, &envelope);
+            self.publish(inner, &envelope, None);
         }
         Ok(true)
     }
 
-    fn publish(&self, inner: &mut Inner, envelope: &EventEnvelope) {
-        let line = serde_json::to_string(envelope).expect("events serialize");
+    fn publish(&self, inner: &mut Inner, envelope: &EventEnvelope, serialized: Option<&str>) {
         inner.outboxes.retain(|o| o.strong_count() > 0);
         if !inner.outboxes.is_empty() {
+            let serialized_once;
+            let line = match serialized {
+                Some(line) => line,
+                None => {
+                    serialized_once = serde_json::to_string(envelope).expect("events serialize");
+                    &serialized_once
+                }
+            };
             let method = notification::EVENT;
             let line: Arc<str> = format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{line}}}"#).into();
             for outbox in inner.outboxes.iter().filter_map(Weak::upgrade) {

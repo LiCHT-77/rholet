@@ -4,7 +4,7 @@ use crate::{
 };
 use rholet_plugin::{PluginError, host::OpResult, registry::Kind};
 use rholet_protocol::{Block, ChatMessage, Event, MessageId, Role, ToolStatus, TurnId, TurnOutcome, now_ms};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -40,6 +40,11 @@ impl Drop for OpenStream<'_> {
     fn drop(&mut self) {
         self.take();
     }
+}
+
+struct BuiltContext {
+    value: Value,
+    reused_messages_json: Option<String>,
 }
 
 impl Session {
@@ -85,7 +90,7 @@ impl Session {
             Err(e) if e.name == "TurnIncompleteError" => TurnOutcome::Incomplete { reason: e.message },
             Err(e) => TurnOutcome::Failed { error: e.message },
         };
-        self.settle_calls(ToolStatus::Cancelled, "the turn ended before this call ran");
+        self.settle_recent_calls(ToolStatus::Cancelled, "the turn ended before this call ran", &id);
         *self.turn.lock().unwrap() = None;
         let journal_error = match self.hub.commit(Event::TurnFinished {
             turn_id: id.clone(),
@@ -159,6 +164,15 @@ impl Session {
         cancel: &CancellationToken,
         turn_id: Option<&TurnId>,
     ) -> OpResult {
+        Ok(self.build_context_inner(cancel, turn_id, true).await?.value)
+    }
+
+    async fn build_context_inner(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+        turn_id: Option<&TurnId>,
+        expand_reused_messages: bool,
+    ) -> OpResult<BuiltContext> {
         let name = self.config().slots.context.clone();
         let context = self
             .slot(Kind::Context, &name)
@@ -170,18 +184,37 @@ impl Session {
             .as_ref()
             .filter(|(entry, _)| *entry == context.id)
             .map(|(_, id)| id.clone());
-        let (messages, covered) = self.hub.read(|s| s.model_messages_after(cover.as_ref()));
-        let mut request = json!({"messages": messages, "covered": covered});
+        let (messages_json, covered) = self.hub.read(|s| s.model_messages_json_after(cover.as_ref()))?;
+        let mut request = String::with_capacity(messages_json.len() + 96);
+        request.push_str("{\"messages\":");
+        request.push_str(&messages_json);
+        request.push_str(",\"covered\":");
+        request.push_str(if covered { "true" } else { "false" });
         if let Some(turn_id) = turn_id {
-            request["turn_id"] = turn_id.as_str().into();
+            request.push_str(",\"turn_id\":");
+            request.push_str(&serde_json::to_string(turn_id.as_str())?);
         }
-        let built = self.invoke(&context, "build", request, cancel).await?;
+        request.push('}');
+        let mut built = self.invoke_serialized(&context, "build", request, cancel).await?;
+        let reused = built
+            .as_object_mut()
+            .and_then(|object| object.remove("reuse_messages"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+            && built["messages"].is_null();
+        let reused_messages_json = reused.then_some(messages_json);
+        if reused && expand_reused_messages {
+            built["messages"] = serde_json::from_str(reused_messages_json.as_deref().expect("reused above"))?;
+        }
         let cover = built
             .get("covers_until")
             .and_then(Value::as_str)
             .map(|id| (context.id, MessageId(id.into())));
         *self.context_cover.lock().unwrap() = cover;
-        Ok(built)
+        Ok(BuiltContext {
+            value: built,
+            reused_messages_json,
+        })
     }
 
     pub async fn generate(
@@ -202,27 +235,53 @@ impl Session {
         if request.effort.is_none() {
             request.effort = self.hub.read(|s| s.meta.effort.clone());
         }
+        let mut reused_messages_json = None;
         if live {
             if request.messages.is_null() {
-                let context = self.build_context(cancel, turn_id.as_ref()).await?;
-                if !context["messages"].is_array() {
-                    return Err(PluginError::new("the context plugin returned no messages"));
+                let context = self.build_context_inner(cancel, turn_id.as_ref(), false).await?;
+                reused_messages_json = context.reused_messages_json;
+                if reused_messages_json.is_none() {
+                    if !context.value["messages"].is_array() {
+                        return Err(PluginError::new("the context plugin returned no messages"));
+                    }
+                    request.messages = context.value["messages"].clone();
                 }
                 if request.system.is_empty() {
-                    request.system = context["system"].as_str().unwrap_or_default().into();
+                    request.system = context.value["system"].as_str().unwrap_or_default().into();
                 }
-                request.messages = context["messages"].clone();
             }
-            let payload = json!({
-                "model": model, "system": request.system, "messages": request.messages, "tools": request.tools,
-                "max_tokens": request.max_tokens, "effort": request.effort,
-            });
-            let mut patched = self
-                .run_hooks("model.before", payload, cancel)
+            let patched = self
+                .run_hooks_lazy(
+                    "model.before",
+                    || {
+                        let messages = if request.messages.is_null() {
+                            reused_messages_json
+                                .as_deref()
+                                .map(|json| serde_json::from_str(json).expect("the host serialized the messages"))
+                                .unwrap_or(Value::Null)
+                        } else {
+                            request.messages.clone()
+                        };
+                        json!({
+                            "model": model, "system": request.system, "messages": messages, "tools": request.tools,
+                            "max_tokens": request.max_tokens, "effort": request.effort,
+                        })
+                    },
+                    cancel,
+                )
                 .await
                 .map_err(PluginError::new)?;
-            model = patched["model"].as_str().unwrap_or(&model).to_owned();
-            request = serde_json::from_value(patched.take())?;
+            if let Some(mut patched) = patched {
+                let messages_changed = match reused_messages_json.as_deref() {
+                    Some(json) => !serialized_json_eq(&patched["messages"], json),
+                    None => patched["messages"] != request.messages,
+                };
+                if messages_changed {
+                    reused_messages_json = None;
+                }
+                model = patched["model"].as_str().unwrap_or(&model).to_owned();
+                request = serde_json::from_value(patched.take())?;
+            }
         }
         let (provider_name, name) = model
             .split_once('/')
@@ -281,11 +340,16 @@ impl Session {
                 },
             },
         );
-        let args = json!({"stream_id": stream.id, "request": {
-            "model": name, "system": request.system, "messages": request.messages, "tools": request.tools,
-            "max_tokens": request.max_tokens, "effort": request.effort,
-        }});
-        let result = self.invoke(&provider, "stream", args, cancel).await;
+        let result = if let Some(messages_json) = reused_messages_json {
+            let args = serialized_stream_args(stream.id, name, &request, &messages_json)?;
+            self.invoke_serialized(&provider, "stream", args, cancel).await
+        } else {
+            let args = json!({"stream_id": stream.id, "request": {
+                "model": name, "system": request.system, "messages": request.messages, "tools": request.tools,
+                "max_tokens": request.max_tokens, "effort": request.effort,
+            }});
+            self.invoke(&provider, "stream", args, cancel).await
+        };
         let stream = stream.take().ok_or_else(PluginError::aborted)?;
         let mut message = stream.message;
         let telemetry = stream.telemetry;
@@ -322,6 +386,55 @@ impl Session {
         }
         Err(error)
     }
+}
+
+/// Compares a value with the host's earlier serialization of it. Key-order differences only make
+/// this return false, which safely disables the reuse optimization without changing behavior.
+#[allow(clippy::cmp_owned)]
+fn serialized_json_eq(value: &Value, json: &str) -> bool {
+    value.to_string() == json
+}
+
+fn serialized_stream_args(
+    stream_id: u32,
+    model: &str,
+    request: &GenerateRequest,
+    messages_json: &str,
+) -> OpResult<String> {
+    let mut request_json = String::with_capacity(messages_json.len() + 1024);
+    request_json.push('{');
+    let mut first = true;
+    push_json_field(&mut request_json, &mut first, "model", model)?;
+    push_json_field(&mut request_json, &mut first, "system", &request.system)?;
+    if !first {
+        request_json.push(',');
+    }
+    request_json.push_str("\"messages\":");
+    request_json.push_str(messages_json);
+    first = false;
+    push_json_field(&mut request_json, &mut first, "tools", &request.tools)?;
+    push_json_field(&mut request_json, &mut first, "max_tokens", request.max_tokens)?;
+    push_json_field(&mut request_json, &mut first, "effort", &request.effort)?;
+    request_json.push('}');
+    Ok(format!(
+        "{{\"stream_id\":{stream_id},\"request\":{request_json}}}"
+    ))
+}
+
+fn push_json_field<T: Serialize>(
+    output: &mut String,
+    first: &mut bool,
+    key: &str,
+    value: T,
+) -> serde_json::Result<()> {
+    if !*first {
+        output.push(',');
+    }
+    output.push_str(&serde_json::to_string(key)?);
+    output.push(':');
+    output.push_str(&serde_json::to_string(&value)?);
+    *first = false;
+    Ok(())
 }
 
 fn finish_turn(telemetry: crate::telemetry::Span, outcome: &TurnOutcome, journal_error: Option<&str>) {

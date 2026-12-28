@@ -39,8 +39,18 @@ const estimateBlock = (block: Block): number => {
 const blocksOf = (message: ModelMessage) =>
   message.role === "tool" ? message.results.flatMap((result) => result.content) : message.blocks;
 
-const estimate = (messages: ModelMessage[]) =>
-  messages.flatMap(blocksOf).reduce((total, block) => total + estimateBlock(block), 0);
+const messageKey = (message: ModelMessage) =>
+  message.role === "tool" ? `tool:${message.results.map((result) => result.call_id).join(",")}` : message.id;
+
+const estimateMessages = (messages: ModelMessage[], cache: Map<string, number>) =>
+  messages.reduce((total, message) => {
+    const key = messageKey(message);
+    const cached = cache.get(key);
+    if (cached !== undefined) return total + cached;
+    const cost = blocksOf(message).reduce((sum, block) => sum + estimateBlock(block), 0);
+    if (key !== "summary") cache.set(key, cost);
+    return total + cost;
+  }, 0);
 
 const render = (message: ModelMessage) => {
   const text = blocksOf(message)
@@ -55,6 +65,7 @@ const render = (message: ModelMessage) => {
 };
 
 export default definePlugin((rholet) => {
+  const estimates = new Map<string, number>();
   const {
     system_prompt = SYSTEM,
     max_tokens: configuredMaxTokens,
@@ -114,7 +125,7 @@ export default definePlugin((rholet) => {
     let start = messages.length;
     let size = 0;
     for (let i = messages.length - 1; i > 0; i--) {
-      size += estimate([messages[i]]);
+      size += estimateMessages([messages[i]], estimates);
       if (size > keep && start < messages.length) break;
       if (messages[i].role !== "tool") start = i;
     }
@@ -160,7 +171,7 @@ export default definePlugin((rholet) => {
       }
       const budget = configuredMaxTokens ?? Math.max(1, contextLimit - fixedOverhead);
       const current = visible(messages, covered);
-      if (estimate(current) > budget) {
+      if (estimateMessages(current, estimates) > budget) {
         try {
           if (await compact(current.slice(0, tailStart(current, keep_tokens)), "", signal, turn_id))
             rholet.ui.notify("compacted the conversation");
@@ -170,14 +181,15 @@ export default definePlugin((rholet) => {
         }
       }
       const result = visible(messages, covered);
-      if (configuredMaxTokens === undefined && estimate(result) > budget) {
+      if (configuredMaxTokens === undefined && estimateMessages(result, estimates) > budget) {
         throw new Error(
-          `the conversation still needs about ${Math.ceil(estimate(result))} tokens after compaction, but only ${Math.floor(budget)} fit in ${rholet.session.model}`,
+          `the conversation still needs about ${Math.ceil(estimateMessages(result, estimates))} tokens after compaction, but only ${Math.floor(budget)} fit in ${rholet.session.model}`,
         );
       }
       return {
         system,
-        messages: result,
+        messages: result === messages ? null : result,
+        reuse_messages: result === messages,
         covers_until: rholet.state.get<Compaction>("compaction")?.covers_until,
       };
     },

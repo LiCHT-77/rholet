@@ -2,6 +2,22 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+enum ModelMessageRef<'a> {
+    User { id: &'a MessageId, blocks: &'a [Block] },
+    Assistant { id: &'a MessageId, blocks: &'a [Block] },
+    Tool { results: Vec<ToolResultRef<'a>> },
+}
+
+#[derive(Serialize)]
+struct ToolResultRef<'a> {
+    call_id: &'a CallId,
+    name: &'a str,
+    content: &'a [Block],
+    is_error: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeltaKind {
@@ -355,15 +371,53 @@ impl SessionState {
     /// The model conversation after `cover`, without cloning the covered prefix. The boolean is
     /// false when the cover is not in the conversation and the full conversation was returned.
     pub fn model_messages_after(&self, cover: Option<&MessageId>) -> (Vec<ModelMessage>, bool) {
+        let (messages, covered) = self.model_message_refs_after(cover);
+        let messages = messages
+            .into_iter()
+            .map(|message| match message {
+                ModelMessageRef::User { id, blocks } => ModelMessage::User {
+                    id: id.clone(),
+                    blocks: blocks.to_vec(),
+                },
+                ModelMessageRef::Assistant { id, blocks } => ModelMessage::Assistant {
+                    id: id.clone(),
+                    blocks: blocks.to_vec(),
+                },
+                ModelMessageRef::Tool { results } => ModelMessage::Tool {
+                    results: results
+                        .into_iter()
+                        .map(|result| ToolResult {
+                            call_id: result.call_id.clone(),
+                            name: result.name.into(),
+                            content: result.content.to_vec(),
+                            is_error: result.is_error,
+                        })
+                        .collect(),
+                },
+            })
+            .collect();
+        (messages, covered)
+    }
+
+    /// Serializes the model conversation without first cloning every message and tool result.
+    pub fn model_messages_json_after(
+        &self,
+        cover: Option<&MessageId>,
+    ) -> Result<(String, bool), serde_json::Error> {
+        let (messages, covered) = self.model_message_refs_after(cover);
+        Ok((serde_json::to_string(&messages)?, covered))
+    }
+
+    fn model_message_refs_after(&self, cover: Option<&MessageId>) -> (Vec<ModelMessageRef<'_>>, bool) {
         let position = cover.and_then(|id| self.messages.iter().position(|m| &m.id == id));
         let start = position.map_or(0, |i| i + 1);
         let tools: std::collections::HashMap<_, _> =
             self.tools.iter().map(|run| (run.call_id.as_str(), run)).collect();
         let mut out = Vec::with_capacity(self.messages.len() - start);
         for message in &self.messages[start..] {
-            let (id, blocks) = (message.id.clone(), message.blocks.clone());
+            let (id, blocks) = (&message.id, message.blocks.as_slice());
             if message.role == Role::User {
-                out.push(ModelMessage::User { id, blocks });
+                out.push(ModelMessageRef::User { id, blocks });
                 continue;
             }
             let results: Vec<_> = blocks
@@ -374,16 +428,16 @@ impl SessionState {
                     }
                     _ => None,
                 })
-                .map(|run| ToolResult {
-                    call_id: run.call_id.clone(),
-                    name: run.name.clone(),
-                    content: run.content.clone(),
+                .map(|run| ToolResultRef {
+                    call_id: &run.call_id,
+                    name: &run.name,
+                    content: &run.content,
                     is_error: run.status != ToolStatus::Completed,
                 })
                 .collect();
-            out.push(ModelMessage::Assistant { id, blocks });
+            out.push(ModelMessageRef::Assistant { id, blocks });
             if !results.is_empty() {
-                out.push(ModelMessage::Tool { results });
+                out.push(ModelMessageRef::Tool { results });
             }
         }
         (out, cover.is_some_and(|_| position.is_some()))
@@ -473,6 +527,10 @@ mod tests {
             json!({"role": "tool", "results": [
                 {"call_id": "1", "name": "read", "content": [{"type": "text", "text": "no"}], "is_error": true}
             ]})
+        );
+        assert_eq!(
+            s.model_messages_json_after(None).unwrap().0,
+            serde_json::to_string(&s.model_messages()).unwrap()
         );
     }
 
