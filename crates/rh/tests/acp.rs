@@ -713,6 +713,44 @@ async fn acp_changes_the_model_within_a_session() {
 }
 
 #[tokio::test]
+async fn acp_is_notified_when_reload_clears_the_model() {
+    let home = Home::new(r#"{"plugins":{"anthropic":{"enabled":false}}}"#).await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string(home.paths().config_file()).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("model");
+    fs::write(
+        home.paths().config_file(),
+        serde_json::to_string(&config).unwrap(),
+    )
+    .unwrap();
+    let id: rholet_protocol::SessionId = session.as_str().into();
+    let client = home.attach(&id).await;
+    client.call("config.reload", json!({})).await;
+
+    loop {
+        let message = acp.read_message().await;
+        if message["method"] != "session/update"
+            || message["params"]["update"]["sessionUpdate"] != "config_option_update"
+        {
+            continue;
+        }
+        let model = message["params"]["update"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == "model")
+            .unwrap();
+        if model["currentValue"] == "" {
+            assert_eq!(model["options"][0]["name"], "Unset");
+            break;
+        }
+    }
+}
+
+#[tokio::test]
 async fn acp_forwards_an_elicitation_form_and_returns_its_content() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut acp = Acp::start(&home).await;
