@@ -17,6 +17,8 @@ interface Pending {
   server: string;
   taskId: string;
   tool: string;
+  /** A result that is not in the conversation yet. It survives the server forgetting the task. */
+  result?: { value: any };
 }
 
 /** Waits for the results of tool calls that a server finishes later. */
@@ -44,13 +46,23 @@ export class Tasks {
     this.#following.delete(key);
   }
 
+  #cache(key: string, value: any) {
+    const pending = this.#pending();
+    const current = pending[key];
+    if (!current) return;
+    this.rholet.state.set(STATE, { ...pending, [key]: { ...current, result: { value } } });
+  }
+
   /** Goes on with the tasks an earlier process of this session started, and tells the model how they end. */
   resume(server: Server, watch: Watch) {
-    for (const [key, { server: owner, taskId, tool }] of Object.entries(this.#pending())) {
+    for (const [key, { server: owner, taskId, tool, result: saved }] of Object.entries(this.#pending())) {
       if (owner !== server.name || this.#following.has(key)) continue;
       this.#following.add(key);
       const about = `[A tool call from before a restart ended: ${tool} of the MCP server ${owner}]`;
-      this.#follow(server, watch, { taskId, status: "working", pollIntervalMs: 0 }, {})
+      const completed = saved
+        ? Promise.resolve(saved.value)
+        : this.#follow(server, watch, { taskId, status: "working", pollIntervalMs: 0 }, {});
+      completed
         .then((result) => (toOutput(this.rholet, {}, result) as { content: Block[] }).content)
         .catch((error): Block[] => [{ type: "text", text: `It failed: ${error.message}` }])
         .then(async (content) => {
@@ -85,7 +97,9 @@ export class Tasks {
     const { taskId } = created;
     watch.setTask(taskId, true);
     try {
-      return await this.#wait(server, created, options);
+      const result = await this.#wait(server, created, options);
+      this.#cache(JSON.stringify([server.name, taskId]), result);
+      return result;
     } catch (error) {
       if (options.signal?.aborted) {
         server.request("tasks/cancel", { taskId }).catch((e) => this.rholet.log.warn(`[${server.name}] task ${taskId}:`, e));
