@@ -959,54 +959,18 @@ fn mark_hyperlinks(frame: &mut Frame, area: Rect, rows: &[Option<CopyText>]) {
         if end <= from {
             continue;
         }
-        let width = end - from;
-        let mut cells = Vec::new();
-        let mut complete = true;
         for column in from..end {
-            if let Some(cell) = frame.buffer_mut().cell((area.x + column as u16, y)) {
-                cells.push((cell.symbol().to_owned(), cell.style()));
-            } else {
-                complete = false;
-                break;
-            }
-        }
-        let fragment: String = cells.iter().map(|(symbol, _)| symbol.as_str()).collect();
-        if !complete || fragment.width() != width {
-            continue;
-        }
-        let uniformly_styled = cells.windows(2).all(|pair| pair[0].1 == pair[1].1);
-        if uniformly_styled {
-            let x = area.x + from as u16;
-            let Some(cell) = frame.buffer_mut().cell_mut((x, y)) else {
+            let Some(cell) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) else {
                 continue;
             };
-            // A hyperlink is one wide cell: the escape sequence and text are emitted together,
-            // while the forced width keeps diffing aligned with the cells the text occupies.
+            // Keep every cell independent. Consolidating one fragment into a forced-width cell
+            // would make diffing skip the covered columns, leaving stale text under popups or
+            // after the transcript changes.
             let mut symbol = osc8_start(&url);
-            symbol.push_str(&fragment);
+            symbol.push_str(cell.symbol());
             symbol.push_str(OSC8_END);
             cell.set_symbol(&symbol);
-            if let Some(width) = NonZeroU16::new(width as u16) {
-                cell.set_diff_option(CellDiffOption::ForcedWidth(width));
-            }
-            for column in from + 1..end {
-                if let Some(hidden) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) {
-                    hidden.reset();
-                }
-            }
-        } else {
-            // Selection can style one link in several parts. Keep those cells independent so
-            // the highlight remains exact even though this repeats the escape sequence.
-            for (column, (text, _)) in (from..end).zip(cells) {
-                let Some(cell) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) else {
-                    continue;
-                };
-                let mut symbol = osc8_start(&url);
-                symbol.push_str(&text);
-                symbol.push_str(OSC8_END);
-                cell.set_symbol(&symbol);
-                cell.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
-            }
+            cell.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
         }
     }
 }
@@ -1561,8 +1525,8 @@ mod tests {
                 .all(|cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(_)))
         );
         assert!(
-            starts.iter().any(
-                |cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() > 1)
+            starts.iter().all(
+                |cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 1)
             )
         );
         assert_eq!(
