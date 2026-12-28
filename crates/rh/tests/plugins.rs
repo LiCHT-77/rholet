@@ -688,6 +688,25 @@ async fn config_reload_restarts_plugins_with_the_new_configuration() {
 }
 
 #[tokio::test]
+async fn config_reload_waits_for_turn_after_hooks() {
+    let home = Home::new(
+        r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"hooks":{"config":{"hooks":[{"on":"turn.after","command":"sleep 1; touch after-done"}]}}}}"#,
+    )
+    .await;
+    let mut client = home.session().await;
+    client.prompt("hi").await;
+    client.until_idle().await;
+
+    let error = client.error("config.reload", json!({})).await;
+    assert_eq!(error.code, -32002);
+    eventually("the turn.after hook finishes", async || {
+        home.read("after-done").is_some()
+    })
+    .await;
+    client.call("config.reload", json!({})).await;
+}
+
+#[tokio::test]
 async fn config_reload_updates_defaults_without_replacing_session_choices() {
     let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
     let client = home.session().await;

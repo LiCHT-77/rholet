@@ -309,7 +309,10 @@ impl Session {
 
     pub async fn reload_config(self: &Arc<Self>) -> RpcResult<()> {
         let submitting = self.submissions.lock().unwrap().0 > 0;
-        if submitting || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty()) {
+        if submitting
+            || self.turn.lock().unwrap().is_some()
+            || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty())
+        {
             return Err(ErrorObject::new(
                 ErrorObject::CONFLICT,
                 "wait for the current turn to finish before reloading the configuration",
