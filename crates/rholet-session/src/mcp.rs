@@ -5,7 +5,14 @@ use rholet_mcp::{ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoin
 use rholet_plugin::{PluginError, host::OpResult};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -58,9 +65,13 @@ fn failed(e: anyhow::Error) -> PluginError {
 
 impl Session {
     fn keep_mcp(&self, plugin: String, resource: McpResource) -> u32 {
-        let mut open = self.mcp.lock().unwrap();
-        let rid = open.keys().max().map_or(1, |id| id + 1);
-        open.insert(rid, McpHandle { plugin, resource });
+        // Never used twice, so that a late answer cannot reach the connection that came after.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let rid = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.mcp
+            .lock()
+            .unwrap()
+            .insert(rid, McpHandle { plugin, resource });
         rid
     }
 
@@ -123,8 +134,9 @@ impl Session {
                 let resource = self.mcp_resource(&plugin, &args)?;
                 let rid = args["rid"].as_u64().unwrap_or_default() as u32;
                 self.mcp.lock().unwrap().remove(&rid);
-                if let McpResource::Connection(connection) = resource {
-                    connection.close().await;
+                match resource {
+                    McpResource::Connection(connection) => connection.close().await,
+                    McpResource::SignIn(sign_in) => sign_in.close().await,
                 }
                 Ok(Value::Null)
             }
@@ -143,8 +155,9 @@ impl Session {
                 Ok(Value::Null)
             }
             "sign_in_paste" => {
-                let address = args["address"].as_str().unwrap_or_default().to_owned();
-                self.mcp_sign_in(&plugin, &args)?.paste(address);
+                let address = args["address"].as_str().unwrap_or_default();
+                let sign_in = self.mcp_sign_in(&plugin, &args)?;
+                sign_in.paste(address).map_err(failed)?;
                 Ok(Value::Null)
             }
             "sign_out" => {

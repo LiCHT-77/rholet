@@ -146,6 +146,7 @@ export class Server {
     for (const withdrawn of asked.values()) withdrawn.abort();
     if (this.connection !== connection) return;
     this.connection = undefined;
+    await connection.close().catch(() => {});
     if (Date.now() - since > STABLE_AFTER_MS) this.#failures = 0;
     await this.#reconnect();
   }
@@ -172,9 +173,14 @@ export class Server {
   async signIn(challenge: string | undefined, options: { callId?: string; signal?: AbortSignal }) {
     const signIn = await this.rholet.mcp.signIn({ server: this.config, challenge: challenge || this.#challenge }, options);
     this.#signIn = signIn;
+    const done = new AbortController();
+    const stop = () => done.abort();
+    options.signal?.addEventListener("abort", stop);
     try {
-      const finished = signIn.finished(options);
-      const answer = elicit(this.rholet, this.name, { mode: "url", message: "Sign in to use this server", url: signIn.url }, options);
+      const { signal } = done;
+      const finished = signIn.finished({ signal });
+      const page = { mode: "url", message: "Sign in to use this server", url: signIn.url };
+      const answer = elicit(this.rholet, this.name, page, { ...options, signal });
       const refused = answer.then((answer) => {
         if (answer.action !== "accept") throw new Error("the sign-in was cancelled");
         return finished;
@@ -183,6 +189,8 @@ export class Server {
       this.#challenge = undefined;
     } finally {
       this.#signIn = undefined;
+      options.signal?.removeEventListener("abort", stop);
+      stop();
       await signIn.close().catch(() => {});
     }
   }

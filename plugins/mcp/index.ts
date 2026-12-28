@@ -5,7 +5,7 @@ import { Watch, registerResourceTools } from "./resources";
 import { Server, SignInRequired } from "./server";
 import { SKILLS, Skills, registerSkillTools } from "./skills";
 import { TASKS, Tasks } from "./tasks";
-import { Tools } from "./tools";
+import { Tools, safeNames } from "./tools";
 
 const MAX_INSTRUCTIONS = 4000;
 
@@ -64,14 +64,21 @@ export default definePlugin((rholet) => {
     register();
   };
 
+  const configured: Record<string, any> = rholet.config.servers ?? {};
+  const labels = safeNames(Object.keys(configured));
+
   const add = (name: string, config: McpServer) => {
     const server = new Server(rholet, name, config, CAPABILITIES);
     const watch = new Watch(server);
     const own = {
-      tools: new Tools(server, async (server, tool, input, options) => {
-        const result = await server.request("tools/call", { name: tool.name, arguments: input }, options);
-        return result.resultType === "task" ? tasks.follow(server, watch, tool, result, options) : result;
-      }),
+      tools: new Tools(
+        server,
+        async (server, tool, input, options) => {
+          const result = await server.request("tools/call", { name: tool.name, arguments: input }, options);
+          return result.resultType === "task" ? tasks.follow(server, watch, tool, result, options) : result;
+        },
+        labels.get(name)!,
+      ),
       prompts: new Prompts(server),
       watch,
     };
@@ -82,25 +89,34 @@ export default definePlugin((rholet) => {
 
     server.onConnect = async () => {
       await own.tools.refresh();
-      await own.prompts.refresh();
-      await skills.refresh(server);
+      await attempt("prompts", own.prompts.refresh());
+      await attempt("skills", skills.refresh(server));
       const { resources, completions } = server.offers;
       offer("resources", resources || completions, () => registerResourceTools(rholet, find, watches, skills));
       offer("skills", server.extension(SKILLS), () => registerSkillTools(rholet, find, skills));
-      if (server.modern) own.watch.restart();
-      else for (const uri of own.watch.resources) await server.request("resources/subscribe", { uri });
-      await events.refresh(server);
+      await own.watch.resume();
+      await attempt("events", events.refresh(server));
       offer("events", server.extension(EVENTS), () => registerEventTools(rholet, find, events));
       tasks.resume(server, own.watch);
       events.resume(server);
     };
-    const report = (refreshed: Promise<void>) =>
-      refreshed.catch((error) => rholet.ui.notify(`MCP server ${name}: ${error.message}`, "warning"));
+    const problems = new Map<string, string>();
+    /** Lets the rest of the server work when it refuses one part, and tells the user once. */
+    const attempt = async (part: string, refreshed: Promise<void>) => {
+      try {
+        await refreshed;
+        problems.delete(part);
+      } catch (error: any) {
+        if (problems.get(part) === error.message) return;
+        problems.set(part, error.message);
+        rholet.ui.notify(`MCP server ${name} does not list its ${part}: ${error.message}`, "warning");
+      }
+    };
     server.onNotification((method, params) => {
-      if (method === "notifications/tools/list_changed") report(own.tools.refresh());
-      if (method === "notifications/prompts/list_changed") report(own.prompts.refresh());
-      if (method === "notifications/resources/list_changed") report(skills.refresh(server));
-      if (method === "notifications/events/list_changed") report(events.refresh(server));
+      if (method === "notifications/tools/list_changed") attempt("tools", own.tools.refresh());
+      if (method === "notifications/prompts/list_changed") attempt("prompts", own.prompts.refresh());
+      if (method === "notifications/resources/list_changed") attempt("skills", skills.refresh(server));
+      if (method === "notifications/events/list_changed") attempt("events", events.refresh(server));
       if (method === "notifications/resources/updated") changed.add(`${name}: ${params.uri}`);
     });
     return server;
@@ -172,7 +188,7 @@ export default definePlugin((rholet) => {
   });
 
   const connected = Promise.all(
-    Object.entries<any>(rholet.config.servers ?? {}).map(async ([name, config]) => {
+    Object.entries(configured).map(async ([name, config]) => {
       try {
         await add(name, readConfig(rholet, config)).connect();
       } catch (error: any) {

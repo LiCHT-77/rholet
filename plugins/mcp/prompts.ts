@@ -4,6 +4,8 @@ import { elicit } from "./elicitation";
 import { complete } from "./resources";
 import type { Server } from "./server";
 
+const MAX_SUGGESTIONS = 10;
+
 /** `a "b c" key=value` as a list, with quotes removed. */
 const words = (text: string) =>
   [...text.matchAll(/(?:[^\s"]|"(?:[^"\\]|\\.)*")+/g)].map(([word]) =>
@@ -73,10 +75,9 @@ export class Prompts {
       const properties: Record<string, ElicitationProperty> = {};
       for (const { name, title, description } of missing) {
         const ref = { type: "ref/prompt", name: prompt.name };
-        const { values: choices, more } = await complete(server, ref, name, "", values, { signal });
-        const suggestions = choices.length > 0 ? `For example ${choices.slice(0, 5).join(", ")}` : undefined;
-        const about = { title: title ?? name, description: [description, more && suggestions].filter(Boolean).join(". ") };
-        properties[name] = { type: "string", ...about, ...(choices.length > 0 && !more && { enum: choices }) };
+        const { values: choices } = await complete(server, ref, name, "", values, { signal });
+        const suggestions = choices.length > 0 && `For example ${choices.slice(0, MAX_SUGGESTIONS).join(", ")}`;
+        properties[name] = { type: "string", title: title ?? name, description: [description, suggestions].filter(Boolean).join(". ") };
       }
       const requestedSchema = { type: "object", properties, required: missing.map(({ name }) => name) };
       const answer = await elicit(server.rholet, server.name, { message: `/${prompt.name}`, requestedSchema }, { signal });
