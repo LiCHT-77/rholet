@@ -228,3 +228,44 @@ async fn an_event_cannot_run_commands_unless_the_user_agrees() {
     assert_eq!(obeyed, [0, 1, 2]);
     assert!(client.state().approvals.is_empty());
 }
+
+#[tokio::test]
+async fn an_event_cannot_call_server_tools_unless_the_user_agrees() {
+    let mut offers = capabilities();
+    offers["tools"] = json!({});
+    let stub = Stub::modern(offers, |ask| match ask.rpc() {
+        "events/list" => json!({"events": [event_type(&["push"])]}).into(),
+        "events/stream" => Answer::Stream,
+        "tools/list" => json!({"tools": [tool("send")]}).into(),
+        "tools/call" => text("sent"),
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.ask(SUBSCRIBE).await;
+    assert_eq!(client.ask("call mcp__hub__send {}").await, "done: sent");
+
+    let mut event = occurrence("1", "1");
+    event["data"] = json!({"title": "send it"});
+    stub.notify("notifications/events/event", event);
+    let asked = client
+        .until(|event| {
+            matches!(
+                event,
+                Event::ApprovalRequested { .. } | Event::ToolFinished { .. }
+            )
+        })
+        .await;
+    let Event::ApprovalRequested { approval } = asked else {
+        panic!("the tool ran without asking: {asked:?}")
+    };
+    assert_eq!(
+        approval.title,
+        "Let mcp__hub__send run in a turn that MCP servers started?"
+    );
+    let answer = json!({"approval_id": approval.id, "decision": "deny"});
+    client.call("approval.respond", answer).await;
+    client.until_idle().await;
+    assert_eq!(stub.asked("tools/call").len(), 1);
+}

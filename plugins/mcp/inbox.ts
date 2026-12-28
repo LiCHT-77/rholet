@@ -62,7 +62,7 @@ export class Guard {
   async refuse(tool: string, access: Access, signal: AbortSignal): Promise<string | undefined> {
     const { turn, allowed } = this.#state;
     if (!turn || allowed.includes(tool)) return undefined;
-    if (!["write", "network"].includes(access.kind) && !runsCommands(tool, access)) return undefined;
+    if (["none", "read"].includes(access.kind) && !runsCommands(tool, access)) return undefined;
     const decision = await this.rholet.approvals.request(
       {
         title: `Let ${tool} run in a turn that MCP servers started?`,
