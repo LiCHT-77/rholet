@@ -346,6 +346,8 @@ mod tests {
                 effort: None,
                 model_from_config: None,
                 effort_from_config: None,
+                clear_model: false,
+                clear_effort: false,
             },
         };
         journal.append(&title).unwrap();
@@ -419,6 +421,8 @@ mod tests {
                         effort: None,
                         model_from_config: None,
                         effort_from_config: None,
+                        clear_model: false,
+                        clear_effort: false,
                     },
                 })
                 .unwrap();

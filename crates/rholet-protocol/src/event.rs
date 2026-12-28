@@ -25,6 +25,10 @@ pub enum DeltaKind {
     Thinking,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Event {
@@ -35,13 +39,17 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<Option<String>>,
+        model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        effort: Option<Option<String>>,
+        effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_from_config: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort_from_config: Option<bool>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clear_model: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        clear_effort: bool,
     },
     #[serde(rename = "turn.started")]
     TurnStarted { turn_id: TurnId },
@@ -281,21 +289,31 @@ impl SessionState {
                 effort,
                 model_from_config,
                 effort_from_config,
+                clear_model,
+                clear_effort,
             } => {
                 if title.is_some() {
                     self.meta.title.clone_from(title);
                 }
-                if let Some(model) = model {
+                if *clear_model {
+                    self.meta.model = None;
+                } else if model.is_some() {
                     self.meta.model.clone_from(model);
-                    if let Some(from_config) = model_from_config {
-                        self.meta.model_from_config = Some(*from_config);
-                    }
                 }
-                if let Some(effort) = effort {
+                if (*clear_model || model.is_some())
+                    && let Some(from_config) = model_from_config
+                {
+                    self.meta.model_from_config = Some(*from_config);
+                }
+                if *clear_effort {
+                    self.meta.effort = None;
+                } else if effort.is_some() {
                     self.meta.effort.clone_from(effort);
-                    if let Some(from_config) = effort_from_config {
-                        self.meta.effort_from_config = Some(*from_config);
-                    }
+                }
+                if (*clear_effort || effort.is_some())
+                    && let Some(from_config) = effort_from_config
+                {
+                    self.meta.effort_from_config = Some(*from_config);
                 }
             }
             Event::TurnStarted { turn_id } => self.turn = Some(turn_id.clone()),

@@ -284,9 +284,17 @@ impl Session {
         self.hub.commit_if(|s| {
             let model = default_update(&s.meta.model, s.meta.model_from_config, &config.model);
             let effort = default_update(&s.meta.effort, s.meta.effort_from_config, &config.effort);
-            (model.is_some() || effort.is_some()).then_some(Event::SessionUpdated {
-                model_from_config: model.as_ref().map(|_| true),
-                effort_from_config: effort.as_ref().map(|_| true),
+            let model_updated = model.is_some();
+            let clear_model = matches!(model, Some(None));
+            let model = model.flatten();
+            let effort_updated = effort.is_some();
+            let clear_effort = matches!(effort, Some(None));
+            let effort = effort.flatten();
+            (model_updated || effort_updated).then_some(Event::SessionUpdated {
+                model_from_config: model_updated.then_some(true),
+                effort_from_config: effort_updated.then_some(true),
+                clear_model,
+                clear_effort,
                 title: None,
                 model,
                 effort,
