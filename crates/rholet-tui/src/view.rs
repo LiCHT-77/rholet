@@ -420,6 +420,29 @@ fn horizontal_options(options: Vec<Vec<Span<'static>>>) -> Line<'static> {
     Line::from(keys)
 }
 
+fn packed_options(options: Vec<Vec<Span<'static>>>, width: usize) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut current_width = 0;
+    for spans in options {
+        let option_width = spans_width(&spans);
+        if !current.is_empty() && current_width + 3 + option_width > width {
+            rows.push(Line::from(std::mem::take(&mut current)).into());
+            current_width = 0;
+        }
+        if !current.is_empty() {
+            current.push("   ".into());
+            current_width += 3;
+        }
+        current_width += option_width;
+        current.extend(spans);
+    }
+    if !current.is_empty() {
+        rows.push(Line::from(current).into());
+    }
+    rows
+}
+
 fn approval_option_rows(width: usize, selected: usize) -> Vec<Row> {
     let options: Vec<_> = APPROVAL_OPTIONS
         .iter()
@@ -625,9 +648,11 @@ struct FullFormRows {
     focus_start: usize,
     focus_end: usize,
     tail_start: usize,
+    action_start: usize,
+    address: Option<(usize, usize)>,
 }
 
-fn form_action_row(form: &Form, _width: usize) -> Row {
+fn form_action_rows(form: &Form, width: usize) -> Vec<Row> {
     let focused = form.focus == form.fields.len();
     let options: Vec<_> = form
         .actions()
@@ -643,7 +668,10 @@ fn form_action_row(form: &Form, _width: usize) -> Row {
             vec![Span::styled(format!("[ {label} ]"), style)]
         })
         .collect();
-    horizontal_options(options).into()
+    if options_width(&options) <= width {
+        return vec![horizontal_options(options).into()];
+    }
+    packed_options(options, width)
 }
 
 fn address_rows(address: &str, width: usize) -> Vec<Row> {
@@ -776,31 +804,38 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
             (focus_start, focus_end) = control_focus.unwrap_or((start, rows.len()));
         }
     }
-    if form.focus == form.fields.len() {
-        focus_start = rows.len();
-        focus_end = rows.len() + 1;
-    }
+    let action_focused = form.focus == form.fields.len();
     if let Some(address) = address {
         (focus_start, focus_end) = address;
     }
+    if more > 0 {
+        rows.push(Line::styled(format!("  {more} more waiting"), DIM).into());
+    }
     let tail_start = rows.len();
-    rows.push(form_action_row(form, width));
     if let Some(error) = &form.error {
         rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
     }
-    if more > 0 {
-        rows.push(Line::styled(format!("  {more} more waiting"), DIM).into());
+    let action_start = rows.len();
+    if action_focused && address.is_none() {
+        focus_start = action_start;
+    }
+    rows.extend(form_action_rows(form, width));
+    if action_focused && address.is_none() {
+        focus_end = rows.len();
     }
     FullFormRows {
         rows,
         focus_start,
         focus_end,
         tail_start,
+        action_start,
+        address,
     }
 }
 
 struct ElicitationLines {
     rows: Vec<Row>,
+    actions_visible: bool,
     critical_visible: bool,
 }
 
@@ -819,19 +854,30 @@ fn elicitation_lines(
     if full.rows.len() <= max_rows {
         return ElicitationLines {
             rows: full.rows,
+            actions_visible: max_rows > 0,
             critical_visible: max_rows > 0,
         };
     }
     if max_rows == 0 {
         return ElicitationLines {
             rows: Vec::new(),
+            actions_visible: false,
             critical_visible: false,
         };
     }
     let tail_len = full.rows.len() - full.tail_start;
+    let action_len = full.rows.len() - full.action_start;
     if max_rows <= tail_len + 1 {
+        let rows = if max_rows > tail_len {
+            let mut rows = vec![Line::styled("  …", DIM).into()];
+            rows.extend(full.rows[full.tail_start..].iter().cloned());
+            rows
+        } else {
+            full.rows[full.tail_start + tail_len - max_rows..].to_vec()
+        };
         return ElicitationLines {
-            rows: full.rows.into_iter().take(max_rows).collect(),
+            rows,
+            actions_visible: max_rows >= action_len,
             critical_visible: false,
         };
     }
@@ -842,12 +888,16 @@ fn elicitation_lines(
         .focus_start
         .saturating_sub(body_capacity.saturating_sub(focus_len) / 2);
     start = start.min(body_end.saturating_sub(body_capacity));
-    let mut rows: Vec<Row> = full.rows[start..(start + body_capacity).min(body_end)].to_vec();
+    let shown_end = (start + body_capacity).min(body_end);
+    let mut rows: Vec<Row> = full.rows[start..shown_end].to_vec();
     rows.push(Line::styled("  …", DIM).into());
     rows.extend(full.rows[full.tail_start..].iter().cloned());
-    let address_cut = matches!(elicitation.mode, ElicitationMode::Url { .. }) && focus_len > body_capacity;
+    let address_cut = full
+        .address
+        .is_some_and(|(address_start, address_end)| address_start < start || address_end > shown_end);
     ElicitationLines {
         rows,
+        actions_visible: true,
         critical_visible: !address_cut,
     }
 }
@@ -1007,7 +1057,11 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     app.form_interactive = has_form
         && !has_approval
         && panel_rows > 0
-        && form_layout.as_ref().is_some_and(|layout| layout.critical_visible);
+        && form_layout.as_ref().is_some_and(|layout| layout.actions_visible);
+    app.form_incomplete = has_form
+        && form_layout
+            .as_ref()
+            .is_some_and(|layout| !layout.critical_visible);
     let [body, panel_area, input, hints, status] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(panel_rows as u16),
@@ -2200,12 +2254,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_page_whose_address_does_not_fit_cannot_be_accepted() {
+    async fn a_page_whose_address_does_not_fit_can_still_be_declined() {
+        let mut f = Fixture::new(30, 10).await;
+        f.app.open_browser = |_| panic!("opened without showing the address");
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
+        let screen = f.screen();
+        assert!(screen.contains("[ Decline ]"), "{screen}");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+        f.screen();
+
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "decline");
+    }
+
+    #[tokio::test]
+    async fn a_taller_but_still_truncated_page_cannot_be_opened() {
         let mut f = Fixture::new(30, 16).await;
         f.app.open_browser = |_| panic!("opened without showing the address");
         f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
         f.screen();
         f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_page_error_does_not_disable_visible_refusal_actions() {
+        let mut f = Fixture::new(30, 8).await;
+        f.app.open_browser = |_| panic!("opened without showing the address");
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(900))));
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+        let screen = f.screen();
+        assert!(screen.contains("[ Decline ]"), "{screen}");
+
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "decline");
+    }
+
+    #[tokio::test]
+    async fn a_browser_error_can_be_dismissed_to_confirm_a_seen_page_by_hand() {
+        let mut f = Fixture::new(30, 10).await;
+        f.app.open_browser = |_| false;
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(20))));
+        f.screen();
+        assert!(!f.app.form_incomplete);
+
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "accept");
+    }
+
+    fn required_text_event() -> serde_json::Value {
+        json!({
+            "type": "elicitation.requested",
+            "elicitation": {
+                "id": "e",
+                "message": "Need input",
+                "requested_schema": {
+                    "type": "object",
+                    "properties": {
+                        "api_key": {"type": "string", "title": "API key"}
+                    },
+                    "required": ["api_key"]
+                },
+                "created_at": 1
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_short_form_keeps_a_validation_error_visible() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(required_text_event());
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+        let screen = f.screen();
+        assert!(screen.contains("api_key is required"), "{screen}");
+        assert!(screen.contains("[ Decline ]"), "{screen}");
     }
 
     #[test]

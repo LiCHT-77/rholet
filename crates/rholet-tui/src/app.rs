@@ -231,6 +231,7 @@ pub struct App {
     pub approval_interactive: bool,
     approval_command_input: bool,
     pub form_interactive: bool,
+    pub form_incomplete: bool,
     pub elicitation_form: Option<Form>,
     pub open_browser: fn(&str) -> bool,
     creating_session: bool,
@@ -273,6 +274,7 @@ impl App {
             approval_interactive: false,
             approval_command_input: false,
             form_interactive: false,
+            form_incomplete: false,
             elicitation_form: None,
             open_browser: crate::open_browser,
             creating_session: false,
@@ -623,11 +625,21 @@ impl App {
         let Some(form) = &mut self.elicitation_form else {
             return;
         };
+        let incomplete = self.form_incomplete;
         match form.key(key) {
+            FormKey::Submit if incomplete => {
+                form.error = Some(match form.mode {
+                    ElicitationMode::Url { .. } => "Address hidden: widen the terminal or decline.".into(),
+                    ElicitationMode::Form { .. } => "Form hidden: widen the terminal or decline.".into(),
+                });
+            }
             FormKey::Submit => match form.submission() {
                 Ok(action) => self.respond_elicitation(action),
                 Err(error) => form.error = Some(error),
             },
+            FormKey::Open if incomplete => {
+                form.error = Some("Address hidden: widen the terminal or decline.".into());
+            }
             FormKey::Open => {
                 let ElicitationMode::Url { url } = &form.mode else {
                     return;
