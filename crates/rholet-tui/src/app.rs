@@ -1089,6 +1089,7 @@ mod tests {
             prefix_width: 0,
             copied_prefix_width: 0,
             continuation: false,
+            continues_below: false,
             leading: String::new(),
             text: "copy me".into(),
         })];

@@ -2942,6 +2942,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "ratatui",
+ "regex",
  "rholet-client",
  "rholet-protocol",
  "rholet-store",

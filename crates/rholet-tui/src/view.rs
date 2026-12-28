@@ -6,11 +6,13 @@ use crate::{
 };
 use ratatui::{
     Frame,
+    buffer::CellDiffOption,
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span, Text},
     widgets::{Block as Border, Clear, Paragraph},
 };
+use regex::Regex;
 use rholet_protocol::{
     Approval, Block, CallId, ChatMessage, Elicitation, MessageId, Notice, NoticeLevel, Role, SessionState,
     SessionStatus, ToolRun, ToolStatus, TurnOutcome,
@@ -18,6 +20,8 @@ use rholet_protocol::{
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    num::NonZeroU16,
+    sync::OnceLock,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -811,6 +815,202 @@ fn elicitation_lines(
     }
 }
 
+const OSC8_END: &str = "\x1b]8;;\x07";
+
+fn url_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r#"(?i)(?:(?:https?|ftp)://|mailto:)[^\s<>"']+"#).unwrap())
+}
+
+fn osc8_start(url: &str) -> String {
+    format!("\x1b]8;;{url}\x07")
+}
+
+#[derive(Clone)]
+struct LogicalSegment {
+    row: usize,
+    start: usize,
+    end: usize,
+    copy: CopyText,
+}
+
+struct LogicalLine {
+    text: String,
+    segments: Vec<LogicalSegment>,
+    truncated_below: bool,
+}
+
+fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
+    let mut lines: Vec<LogicalLine> = Vec::new();
+    for (row, copy) in rows.iter().enumerate() {
+        let Some(copy) = copy else { continue };
+        let continues = copy.continuation
+            && lines
+                .last()
+                .and_then(|line| line.segments.last())
+                .is_some_and(|segment| segment.row + 1 == row);
+        if !continues {
+            lines.push(LogicalLine {
+                text: String::new(),
+                segments: Vec::new(),
+                truncated_below: false,
+            });
+        }
+        let line = lines.last_mut().expect("a line was just started");
+        if continues {
+            line.text.push_str(&copy.leading);
+        }
+        let start = line.text.width();
+        line.text.push_str(&copy.text);
+        let end = line.text.width();
+        line.truncated_below = copy.continues_below;
+        line.segments.push(LogicalSegment {
+            row,
+            start,
+            end,
+            copy: copy.clone(),
+        });
+    }
+    lines
+}
+
+fn visual_column(copy: &CopyText, logical_column: usize) -> usize {
+    let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
+    if logical_column < copy.copied_prefix_width {
+        logical_column
+    } else {
+        logical_column + generated_width
+    }
+}
+
+fn trim_url_end(mut url: &str) -> &str {
+    loop {
+        let trailing = url.ends_with(['.', ',', ';', ':', '!', '?'])
+            || (url.ends_with(')') && url.matches(')').count() > url.matches('(').count())
+            || (url.ends_with(']') && url.matches(']').count() > url.matches('[').count())
+            || (url.ends_with('}') && url.matches('}').count() > url.matches('{').count());
+        if !trailing {
+            return url;
+        }
+        url = &url[..url.len() - 1];
+    }
+}
+
+struct HyperlinkRange {
+    row: usize,
+    from: usize,
+    to: usize,
+    url: String,
+}
+
+fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
+    let mut ranges = Vec::new();
+    for line in logical_lines(rows) {
+        for found in url_pattern().find_iter(&line.text) {
+            if line.truncated_below && found.end() == line.text.len() {
+                continue;
+            }
+            let url = trim_url_end(found.as_str());
+            if url.is_empty() || !url.is_ascii() {
+                continue;
+            }
+            let url_start = line.text[..found.start()].width();
+            let url_end = url_start + url.width();
+            for segment in &line.segments {
+                let start = url_start.max(segment.start);
+                let end = url_end.min(segment.end);
+                if start >= end {
+                    continue;
+                }
+                let from = visual_column(&segment.copy, start - segment.start);
+                let to = visual_column(&segment.copy, end - segment.start);
+                if from < to {
+                    ranges.push(HyperlinkRange {
+                        row: segment.row,
+                        from,
+                        to,
+                        url: url.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    ranges
+}
+
+fn reset_diff_options(frame: &mut Frame, area: Rect) {
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                cell.set_diff_option(CellDiffOption::None);
+            }
+        }
+    }
+}
+
+fn mark_hyperlinks(frame: &mut Frame, area: Rect, rows: &[Option<CopyText>]) {
+    for range in hyperlink_ranges(rows) {
+        let (row, from, to, url) = (range.row, range.from, range.to, range.url);
+        if row >= area.height as usize {
+            continue;
+        }
+        let y = area.y + row as u16;
+        let end = to.min(area.width as usize);
+        if end <= from {
+            continue;
+        }
+        let width = end - from;
+        let mut cells = Vec::new();
+        let mut complete = true;
+        for column in from..end {
+            if let Some(cell) = frame.buffer_mut().cell((area.x + column as u16, y)) {
+                cells.push((cell.symbol().to_owned(), cell.style()));
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        let fragment: String = cells.iter().map(|(symbol, _)| symbol.as_str()).collect();
+        if !complete || fragment.width() != width {
+            continue;
+        }
+        let uniformly_styled = cells.windows(2).all(|pair| pair[0].1 == pair[1].1);
+        if uniformly_styled {
+            let x = area.x + from as u16;
+            let Some(cell) = frame.buffer_mut().cell_mut((x, y)) else {
+                continue;
+            };
+            // A hyperlink is one wide cell: the escape sequence and text are emitted together,
+            // while the forced width keeps diffing aligned with the cells the text occupies.
+            let mut symbol = osc8_start(&url);
+            symbol.push_str(&fragment);
+            symbol.push_str(OSC8_END);
+            cell.set_symbol(&symbol);
+            if let Some(width) = NonZeroU16::new(width as u16) {
+                cell.set_diff_option(CellDiffOption::ForcedWidth(width));
+            }
+            for column in from + 1..end {
+                if let Some(hidden) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) {
+                    hidden.reset();
+                }
+            }
+        } else {
+            // Selection can style one link in several parts. Keep those cells independent so
+            // the highlight remains exact even though this repeats the escape sequence.
+            for (column, (text, _)) in (from..end).zip(cells) {
+                let Some(cell) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) else {
+                    continue;
+                };
+                let mut symbol = osc8_start(&url);
+                symbol.push_str(&text);
+                symbol.push_str(OSC8_END);
+                cell.set_symbol(&symbol);
+                cell.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
+            }
+        }
+    }
+}
+
 fn highlight_row(row: Row, start_column: usize, end_column: usize) -> Line<'static> {
     let Some(copy) = row.copy else { return row.line };
     let mut spans = Vec::new();
@@ -1001,7 +1201,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             highlight_row(row, start, end)
         })
         .collect();
+    reset_diff_options(frame, body);
     frame.render_widget(Paragraph::new(visible_lines), body);
+    mark_hyperlinks(frame, body, &app.copy_rows);
 
     if has_approval && panel_rows > 0 {
         let border = Border::bordered()
@@ -1295,6 +1497,136 @@ mod tests {
     }
 
     #[test]
+    fn hyperlinks_keep_their_target_across_display_wrapping() {
+        let url = "https://example.com/a/rather/long/path";
+        let text = format!("see {url} now");
+        let rows: Vec<_> = wrap_mapped(vec![Span::raw(text)], 24, "", "")
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(ranges.len() > 1);
+        assert!(ranges.iter().all(|range| range.url == url));
+        assert!(ranges.windows(2).all(|pair| pair[0].row + 1 == pair[1].row));
+        assert_eq!(
+            ranges.iter().map(|range| range.to - range.from).sum::<usize>(),
+            url.width()
+        );
+    }
+
+    #[test]
+    fn hyperlinks_start_after_generated_prefixes() {
+        let rows = vec![Some(CopyText {
+            prefix_width: 4,
+            copied_prefix_width: 2,
+            continuation: false,
+            continues_below: false,
+            leading: String::new(),
+            text: "  https://example.com".into(),
+        })];
+        let ranges = hyperlink_ranges(&rows);
+        assert_eq!(ranges[0].from, 4);
+    }
+
+    #[test]
+    fn a_link_cut_by_the_bottom_of_the_window_is_not_guessed() {
+        let url = "https://example.com/a/rather/long/path";
+        let rows: Vec<_> = wrap_mapped(vec![Span::raw(format!("see {url} now"))], 24, "", "")
+            .into_iter()
+            .take(1)
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        assert!(hyperlink_ranges(&rows).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rendered_links_are_osc8_hyperlinks_across_wrapping() {
+        let mut f = Fixture::new(24, 8).await;
+        let url = "https://example.com/a/rather/long/path";
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": format!("see {url} now")}]),
+        ));
+        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let cells = f.terminal.backend().buffer().content();
+        let starts: Vec<_> = cells
+            .iter()
+            .filter(|cell| cell.symbol().contains(&osc8_start(url)))
+            .collect();
+        assert!(starts.len() > 1);
+        assert!(
+            starts
+                .iter()
+                .all(|cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(_)))
+        );
+        assert!(
+            starts.iter().any(
+                |cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() > 1)
+            )
+        );
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|cell| cell.symbol().contains(OSC8_END))
+                .count(),
+            starts.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_links_keep_exact_highlighting() {
+        let mut f = Fixture::new(24, 8).await;
+        let url = "https://example.com/a/rather/long/path";
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": format!("see {url} now")}]),
+        ));
+        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let ranges = hyperlink_ranges(&f.app.copy_rows);
+        let (row, from) = (ranges[0].row, ranges[0].from);
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (row, from),
+            head: (row, from + 2),
+        });
+        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let cells = f.terminal.backend().buffer().content();
+        let starts = cells
+            .iter()
+            .filter(|cell| cell.symbol().contains(&osc8_start(url)))
+            .count();
+        assert!(starts > ranges.len());
+    }
+
+    #[test]
+    fn hyperlinks_do_not_include_markdown_closing_punctuation() {
+        let rows: Vec<_> = wrap_mapped(
+            vec![Span::raw("docs (https://example.com/a).".to_owned())],
+            80,
+            "",
+            "",
+        )
+        .into_iter()
+        .map(|mapped| Some(mapped.copy))
+        .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].url, "https://example.com/a");
+
+        let rows: Vec<_> = wrap_mapped(
+            vec![Span::raw("https://example.com/a_(b)".to_owned())],
+            80,
+            "",
+            "",
+        )
+        .into_iter()
+        .map(|mapped| Some(mapped.copy))
+        .collect();
+        assert_eq!(hyperlink_ranges(&rows)[0].url, "https://example.com/a_(b)");
+    }
+
+    #[test]
     fn highlight_marks_only_copyable_cells() {
         let row = Row {
             line: Line::from("    abc"),
@@ -1302,6 +1634,7 @@ mod tests {
                 prefix_width: 4,
                 copied_prefix_width: 0,
                 continuation: false,
+                continues_below: false,
                 leading: String::new(),
                 text: "abc".into(),
             }),
