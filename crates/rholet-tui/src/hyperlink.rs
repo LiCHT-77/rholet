@@ -1,0 +1,236 @@
+use ratatui::{
+    backend::{Backend, ClearType, WindowSize},
+    buffer::Cell,
+    layout::{Position, Size},
+};
+use std::{cell::RefCell, sync::Arc};
+use unicode_width::UnicodeWidthStr;
+
+pub(crate) const OSC8_END: &str = "\x1b]8;;\x07";
+const MARKER_START: char = '\u{e0001}';
+const TAG_BASE: u32 = 0xe0000;
+const MARKER_DIGITS: usize = 8;
+const MARKER_BYTES: usize = (MARKER_DIGITS + 1) * 4;
+
+thread_local! {
+    static HYPERLINKS: RefCell<Vec<Arc<str>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn osc8_start(url: &str) -> String {
+    format!("\x1b]8;;{url}\x07")
+}
+
+pub(crate) fn begin_hyperlink_frame() {
+    HYPERLINKS.with(|links| links.borrow_mut().clear());
+}
+
+pub(crate) fn register_hyperlink(url: Arc<str>) -> u32 {
+    HYPERLINKS.with(|links| {
+        let mut links = links.borrow_mut();
+        let id = links.len() as u32;
+        links.push(url);
+        id
+    })
+}
+
+fn hyperlink(id: u32) -> Option<Arc<str>> {
+    HYPERLINKS.with(|links| links.borrow().get(id as usize).cloned())
+}
+
+pub(crate) fn hyperlink_marker(id: u32) -> String {
+    let mut marker = String::with_capacity(MARKER_BYTES);
+    marker.push(MARKER_START);
+    for shift in (0..MARKER_DIGITS * 4).step_by(4).rev() {
+        let digit = ((id >> shift) & 0xf) as u8;
+        let ascii = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'A' + digit - 10
+        };
+        marker.push(char::from_u32(TAG_BASE + u32::from(ascii)).expect("tag characters are valid"));
+    }
+    marker
+}
+
+#[cfg(test)]
+pub(crate) fn is_hyperlink_marked(symbol: &str) -> bool {
+    split_marker(symbol).is_some()
+}
+
+fn split_marker(symbol: &str) -> Option<(u32, &str)> {
+    if symbol.len() < MARKER_BYTES {
+        return None;
+    }
+    let (visible, marker) = symbol.split_at(symbol.len() - MARKER_BYTES);
+    let mut chars = marker.chars();
+    if chars.next() != Some(MARKER_START) {
+        return None;
+    }
+    let mut id = 0;
+    for _ in 0..MARKER_DIGITS {
+        let tag = chars.next()? as u32;
+        let ascii = u8::try_from(tag.checked_sub(TAG_BASE)?).ok()?;
+        let digit = match ascii {
+            b'0'..=b'9' => ascii - b'0',
+            b'A'..=b'F' => ascii - b'A' + 10,
+            _ => return None,
+        };
+        id = (id << 4) | u32::from(digit);
+    }
+    Some((id, visible))
+}
+
+fn adjacent(previous: (u16, u16, &Cell), current: (u16, u16, &Cell)) -> bool {
+    let (px, py, previous) = previous;
+    let (x, y, _) = current;
+    let Some((_, visible)) = split_marker(previous.symbol()) else {
+        return false;
+    };
+    y == py && x == px + visible.width().max(1) as u16
+}
+
+fn coalesce_cells<'a>(content: impl Iterator<Item = (u16, u16, &'a Cell)>) -> Vec<(u16, u16, Cell)> {
+    let input: Vec<_> = content.collect();
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        let (x, y, cell) = input[index];
+        let Some((id, _)) = split_marker(cell.symbol()) else {
+            output.push((x, y, cell.clone()));
+            index += 1;
+            continue;
+        };
+        let mut end = index + 1;
+        while end < input.len()
+            && split_marker(input[end].2.symbol()).is_some_and(|(next, _)| next == id)
+            && adjacent(input[end - 1], input[end])
+        {
+            end += 1;
+        }
+        let url = hyperlink(id);
+        for (item, &(x, y, cell)) in input.iter().enumerate().take(end).skip(index) {
+            let (_, visible) = split_marker(cell.symbol()).expect("the run contains marked cells");
+            let mut symbol = String::new();
+            if let Some(url) = &url {
+                if item == index {
+                    symbol.push_str(&osc8_start(url));
+                }
+                symbol.push_str(visible);
+                if item + 1 == end {
+                    symbol.push_str(OSC8_END);
+                }
+            } else {
+                symbol.push_str(visible);
+            }
+            let mut cell = cell.clone();
+            cell.set_symbol(&symbol);
+            output.push((x, y, cell));
+        }
+        index = end;
+    }
+    output
+}
+
+/// Coalesces per-cell hyperlink markers before they reach the terminal.
+///
+/// Ratatui cells cannot carry hyperlink metadata, so the view stores compact zero-width markers in
+/// the buffer. This backend expands a contiguous diff run to one OSC 8 open/close pair instead of
+/// repeating the full target in every visible character.
+pub struct HyperlinkBackend<B> {
+    inner: B,
+}
+
+impl<B> HyperlinkBackend<B> {
+    pub fn new(inner: B) -> Self {
+        Self { inner }
+    }
+}
+
+impl<B: Backend> Backend for HyperlinkBackend<B> {
+    type Error = B::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        let cells = coalesce_cells(content);
+        self.inner.draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)))
+    }
+
+    fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
+        self.inner.append_lines(n)
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.inner.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+        self.inner.get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
+        self.inner.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> Result<Size, Self::Error> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_are_zero_width_and_round_trip() {
+        begin_hyperlink_frame();
+        let id = register_hyperlink("https://example.com".into());
+        let marked = format!("あ{}", hyperlink_marker(id));
+        assert_eq!(marked.width(), 2);
+        assert_eq!(split_marker(&marked), Some((id, "あ")));
+    }
+
+    #[test]
+    fn contiguous_marked_cells_share_one_target_payload() {
+        begin_hyperlink_frame();
+        let url: Arc<str> = "https://example.com/a/rather/long/path".into();
+        let id = register_hyperlink(url.clone());
+        let marker = hyperlink_marker(id);
+        let cells: Vec<Cell> = ["a", "b", "c"]
+            .into_iter()
+            .map(|text| {
+                let mut cell = Cell::default();
+                cell.set_symbol(&format!("{text}{marker}"));
+                cell
+            })
+            .collect();
+        let input = cells.iter().enumerate().map(|(x, cell)| (x as u16, 0, cell));
+        let output = coalesce_cells(input);
+        let symbols: Vec<_> = output.iter().map(|(_, _, cell)| cell.symbol()).collect();
+        assert_eq!(symbols[0].matches(url.as_ref()).count(), 1);
+        assert!(symbols[1].starts_with('b'));
+        assert!(symbols[1].matches(url.as_ref()).count() == 0);
+        assert!(symbols[2].ends_with(OSC8_END));
+    }
+}

@@ -1,12 +1,13 @@
 use crate::{
     app::{APPROVAL_OPTIONS, App, Link, Overlay, filtered_models},
     form::{Control, Form},
+    hyperlink::{begin_hyperlink_frame, hyperlink_marker, register_hyperlink},
     markdown::markdown_mapped,
     text::{CopyText, MappedLine, TextLink, plain, trim_url_end, url_pattern, wrap_mapped},
 };
 use ratatui::{
     Frame,
-    buffer::{CellDiffOption, CellWidth},
+    buffer::CellWidth,
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span, Text},
@@ -19,7 +20,7 @@ use rholet_protocol::{
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
-    num::NonZeroU16,
+    sync::Arc,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -813,12 +814,6 @@ fn elicitation_lines(
     }
 }
 
-const OSC8_END: &str = "\x1b]8;;\x07";
-
-fn osc8_start(url: &str) -> String {
-    format!("\x1b]8;;{url}\x07")
-}
-
 #[derive(Clone)]
 struct LogicalSegment {
     row: usize,
@@ -889,7 +884,7 @@ struct HyperlinkRange {
     row: usize,
     from: usize,
     to: usize,
-    url: String,
+    url: Arc<str>,
 }
 
 fn supported_link_target(url: &str) -> bool {
@@ -906,7 +901,7 @@ fn append_link_ranges(
     line: &LogicalLine,
     start_column: usize,
     end_column: usize,
-    url: &str,
+    url: &Arc<str>,
 ) {
     for segment in &line.segments {
         let start = start_column.max(segment.start);
@@ -921,7 +916,7 @@ fn append_link_ranges(
                 row: segment.row,
                 from,
                 to,
-                url: url.to_owned(),
+                url: Arc::clone(url),
             });
         }
     }
@@ -969,7 +964,8 @@ fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
             if url.is_empty() || !url.is_ascii() {
                 continue;
             }
-            append_link_ranges(&mut ranges, &line, raw_start, raw_start + url.width(), url);
+            let url: Arc<str> = url.into();
+            append_link_ranges(&mut ranges, &line, raw_start, raw_start + url.width(), &url);
         }
         for link in renderer_links {
             append_link_ranges(&mut ranges, &line, link.start, link.end, &link.url);
@@ -978,22 +974,14 @@ fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
     ranges
 }
 
-fn reset_diff_options(frame: &mut Frame, area: Rect) {
-    for y in area.y..area.y + area.height {
-        for x in area.x..area.x + area.width {
-            if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
-                cell.set_diff_option(CellDiffOption::None);
-            }
-        }
-    }
-}
-
 fn mark_hyperlinks(frame: &mut Frame, area: Rect, rows: &[Option<CopyText>]) {
+    begin_hyperlink_frame();
     for range in hyperlink_ranges(rows) {
         let (row, from, to, url) = (range.row, range.from, range.to, range.url);
         if row >= area.height as usize {
             continue;
         }
+        let marker = hyperlink_marker(register_hyperlink(url));
         let y = area.y + row as u16;
         let end = to.min(area.width as usize);
         if end <= from {
@@ -1008,18 +996,10 @@ fn mark_hyperlinks(frame: &mut Frame, area: Rect, rows: &[Option<CopyText>]) {
                 continue;
             };
             let text = cell.symbol().to_owned();
-            let width = text.cell_width().max(1) as usize;
-            skip_until = column + width;
-            // Keep every cell independent. Consolidating separate characters into one
-            // forced-width cell would make diffing skip their columns, while a genuinely
-            // wide grapheme keeps its own width so its trailing cell is not overwritten.
-            let mut symbol = osc8_start(&url);
-            symbol.push_str(&text);
-            symbol.push_str(OSC8_END);
+            skip_until = column + text.cell_width().max(1) as usize;
+            let mut symbol = text;
+            symbol.push_str(&marker);
             cell.set_symbol(&symbol);
-            if let Some(width) = NonZeroU16::new(width as u16) {
-                cell.set_diff_option(CellDiffOption::ForcedWidth(width));
-            }
         }
     }
 }
@@ -1214,7 +1194,6 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             highlight_row(row, start, end)
         })
         .collect();
-    reset_diff_options(frame, body);
     frame.render_widget(Paragraph::new(visible_lines), body);
     mark_hyperlinks(frame, body, &app.copy_rows);
 
@@ -1390,6 +1369,7 @@ fn draw_overlay(overlay: &mut Overlay, current_model: Option<&str>, frame: &mut 
 mod tests {
     use super::*;
     use crate::connection::{Connection, Message};
+    use crate::hyperlink::is_hyperlink_marked;
     use crossterm::event::{Event, KeyCode, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
     use rholet_client::{RpcClient, Wire};
@@ -1519,7 +1499,7 @@ mod tests {
             .collect();
         let ranges = hyperlink_ranges(&rows);
         assert!(ranges.len() > 1);
-        assert!(ranges.iter().all(|range| range.url == url));
+        assert!(ranges.iter().all(|range| range.url.as_ref() == url));
         assert!(ranges.windows(2).all(|pair| pair[0].row + 1 == pair[1].row));
         assert_eq!(
             ranges.iter().map(|range| range.to - range.from).sum::<usize>(),
@@ -1555,7 +1535,7 @@ mod tests {
         ] {
             let ranges = hyperlink_ranges(&rows);
             assert!(!ranges.is_empty());
-            assert!(ranges.iter().all(|range| range.url == url));
+            assert!(ranges.iter().all(|range| range.url.as_ref() == url));
         }
     }
 
@@ -1572,26 +1552,10 @@ mod tests {
         let cells = f.terminal.backend().buffer().content();
         let starts: Vec<_> = cells
             .iter()
-            .filter(|cell| cell.symbol().contains(&osc8_start(url)))
+            .filter(|cell| is_hyperlink_marked(cell.symbol()))
             .collect();
         assert!(starts.len() > 1);
-        assert!(
-            starts
-                .iter()
-                .all(|cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(_)))
-        );
-        assert!(
-            starts.iter().all(
-                |cell| matches!(cell.diff_option, CellDiffOption::ForcedWidth(width) if width.get() == 1)
-            )
-        );
-        assert_eq!(
-            cells
-                .iter()
-                .filter(|cell| cell.symbol().contains(OSC8_END))
-                .count(),
-            starts.len()
-        );
+        assert!(cells.iter().all(|cell| !cell.symbol().contains(url)));
     }
 
     #[tokio::test]
@@ -1607,13 +1571,10 @@ mod tests {
         let cells = f.terminal.backend().buffer().content();
         let wide = cells
             .iter()
-            .position(|cell| cell.symbol().contains(&osc8_start(url)) && cell.symbol().contains('あ'))
+            .position(|cell| is_hyperlink_marked(cell.symbol()) && cell.symbol().contains('あ'))
             .expect("the wide character is linked");
-        assert!(matches!(
-            cells[wide].diff_option,
-            CellDiffOption::ForcedWidth(width) if width.get() == 2
-        ));
-        assert!(!cells[wide + 1].symbol().contains("]8;;"));
+        assert_eq!(cells[wide].symbol().width(), 2);
+        assert!(!is_hyperlink_marked(cells[wide + 1].symbol()));
     }
 
     #[tokio::test]
@@ -1636,7 +1597,7 @@ mod tests {
         let cells = f.terminal.backend().buffer().content();
         let starts = cells
             .iter()
-            .filter(|cell| cell.symbol().contains(&osc8_start(url)))
+            .filter(|cell| is_hyperlink_marked(cell.symbol()))
             .count();
         assert!(starts > ranges.len());
     }
@@ -1650,7 +1611,7 @@ mod tests {
             .collect();
         let ranges = hyperlink_ranges(&rows);
         assert!(!ranges.is_empty());
-        assert!(ranges.iter().all(|range| range.url == url));
+        assert!(ranges.iter().all(|range| range.url.as_ref() == url));
     }
 
     #[test]
@@ -1664,8 +1625,16 @@ mod tests {
         .map(|mapped| Some(mapped.copy))
         .collect();
         let ranges = hyperlink_ranges(&rows);
-        assert!(ranges.iter().any(|range| range.url == "https://example.com/a"));
-        assert!(ranges.iter().any(|range| range.url == "https://example.com/a."));
+        assert!(
+            ranges
+                .iter()
+                .any(|range| range.url.as_ref() == "https://example.com/a")
+        );
+        assert!(
+            ranges
+                .iter()
+                .any(|range| range.url.as_ref() == "https://example.com/a.")
+        );
     }
 
     #[test]
@@ -1677,8 +1646,8 @@ mod tests {
             .map(|mapped| Some(mapped.copy))
             .collect();
         let ranges = hyperlink_ranges(&rows);
-        assert!(ranges.iter().any(|range| range.url == outer));
-        assert!(ranges.iter().all(|range| range.url != image));
+        assert!(ranges.iter().any(|range| range.url.as_ref() == outer));
+        assert!(ranges.iter().all(|range| range.url.as_ref() != image));
     }
 
     #[test]
@@ -1690,9 +1659,17 @@ mod tests {
             .map(|mapped| Some(mapped.copy))
             .collect();
         let ranges = hyperlink_ranges(&rows);
-        assert!(ranges.iter().any(|range| range.row == 0 && range.url == outer));
-        assert!(ranges.iter().any(|range| range.row == 1 && range.url == outer));
-        assert!(ranges.iter().all(|range| range.url != image));
+        assert!(
+            ranges
+                .iter()
+                .any(|range| range.row == 0 && range.url.as_ref() == outer)
+        );
+        assert!(
+            ranges
+                .iter()
+                .any(|range| range.row == 1 && range.url.as_ref() == outer)
+        );
+        assert!(ranges.iter().all(|range| range.url.as_ref() != image));
     }
 
     #[test]
@@ -1712,7 +1689,7 @@ mod tests {
             .map(|mapped| Some(mapped.copy))
             .collect();
         let ranges = hyperlink_ranges(&rows);
-        assert!(ranges.iter().any(|range| range.url == image));
+        assert!(ranges.iter().any(|range| range.url.as_ref() == image));
     }
 
     #[test]
@@ -1725,7 +1702,7 @@ mod tests {
                 .collect();
         let ranges = hyperlink_ranges(&rows);
         assert!(!ranges.is_empty());
-        assert!(ranges.iter().all(|range| range.url == url));
+        assert!(ranges.iter().all(|range| range.url.as_ref() == url));
     }
 
     #[test]
@@ -1741,7 +1718,7 @@ mod tests {
         .collect();
         let ranges = hyperlink_ranges(&rows);
         assert_eq!(ranges.len(), 1);
-        assert_eq!(ranges[0].url, "https://example.com/a");
+        assert_eq!(ranges[0].url.as_ref(), "https://example.com/a");
 
         let rows: Vec<_> = wrap_mapped(
             vec![Span::raw("https://example.com/a_(b)".to_owned())],
@@ -1752,7 +1729,10 @@ mod tests {
         .into_iter()
         .map(|mapped| Some(mapped.copy))
         .collect();
-        assert_eq!(hyperlink_ranges(&rows)[0].url, "https://example.com/a_(b)");
+        assert_eq!(
+            hyperlink_ranges(&rows)[0].url.as_ref(),
+            "https://example.com/a_(b)"
+        );
     }
 
     #[test]
