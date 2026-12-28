@@ -435,9 +435,13 @@ fn api_answer(tools: &[CodemodeTool], args: &[Value]) -> Result<Value, String> {
                 }
             }
             Value::Object(object) => {
-                let query = object["query"].as_str().unwrap_or_default();
-                let namespace = object["namespace"].as_str();
-                let limit = object["limit"].as_u64().unwrap_or(6).clamp(1, 20) as usize;
+                let query = object.get("query").and_then(Value::as_str).unwrap_or_default();
+                let namespace = object.get("namespace").and_then(Value::as_str);
+                let limit = object
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(6)
+                    .clamp(1, 20) as usize;
                 if query.is_empty() && namespace.is_none() {
                     return Err("an api() object needs query or namespace".into());
                 }
@@ -1077,7 +1081,7 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
         .name("codemode".into())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            let outcome = run_worker(WorkerConfig {
+            let config = WorkerConfig {
                 code,
                 tools: worker_tool_list,
                 tools_json: worker_tools,
@@ -1086,7 +1090,23 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
                 calls: call_tx,
                 cancel: thread_cancel,
                 timeout,
-            });
+            };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker(config)))
+                .unwrap_or_else(|panic| {
+                    let message = if let Some(text) = panic.downcast_ref::<&str>() {
+                        *text
+                    } else if let Some(text) = panic.downcast_ref::<String>() {
+                        text.as_str()
+                    } else {
+                        "unknown panic"
+                    };
+                    WorkerOutcome {
+                        done: None,
+                        error: Some(format!("the codemode worker panicked: {message}")),
+                        output: Vec::new(),
+                        wall_time: Duration::ZERO,
+                    }
+                });
             let _ = done_tx.send(outcome);
         })
         .map_err(PluginError::new)?;

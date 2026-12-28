@@ -99,7 +99,7 @@ async fn codemode_discovers_tools_and_runs_calls_in_parallel() {
     let mut client = home.session().await;
 
     let answer = client
-        .ask(r#"call codemode {"script":"const docs = await api('read'); const values = await Promise.all([tools.read({path: 'one.txt'}), tools.read({path: 'two.txt'})]); return docs.includes('declare function read') + ':' + values.join('/')"}"#)
+        .ask(r#"call codemode {"script":"const docs = await api({query: 'read'}); const values = await Promise.all([tools.read({path: 'one.txt'}), tools.read({path: 'two.txt'})]); return docs.includes('declare function read') + ':' + values.join('/')"}"#)
         .await;
     assert!(answer.contains("true:1\tone/1\ttwo"), "{answer}");
 }
