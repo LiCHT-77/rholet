@@ -629,12 +629,8 @@ impl App {
         match form.key(key) {
             FormKey::Submit if incomplete => {
                 form.error = Some(match form.mode {
-                    ElicitationMode::Url { .. } => {
-                        "The whole address does not fit here. Make the terminal larger, or decline it.".into()
-                    }
-                    ElicitationMode::Form { .. } => {
-                        "The form does not fit here. Make the terminal larger, or decline it.".into()
-                    }
+                    ElicitationMode::Url { .. } => "Address hidden: widen the terminal or decline.".into(),
+                    ElicitationMode::Form { .. } => "Form hidden: widen the terminal or decline.".into(),
                 });
             }
             FormKey::Submit => match form.submission() {
@@ -642,9 +638,7 @@ impl App {
                 Err(error) => form.error = Some(error),
             },
             FormKey::Open if incomplete => {
-                form.error = Some(
-                    "The whole address does not fit here. Make the terminal larger, or decline it.".into(),
-                );
+                form.error = Some("Address hidden: widen the terminal or decline.".into());
             }
             FormKey::Open => {
                 let ElicitationMode::Url { url } = &form.mode else {

@@ -487,7 +487,8 @@ impl Form {
             }
         }
         let value = Value::Object(content);
-        validate_content(requested_schema, &value).map_err(|error| error.replace("content.", ""))?;
+        validate_content(requested_schema, &value)
+            .map_err(|error| error.replace("content.", "").replace("content: ", ""))?;
         let Value::Object(content) = value else {
             unreachable!("content is built as an object")
         };

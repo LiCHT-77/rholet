@@ -420,6 +420,29 @@ fn horizontal_options(options: Vec<Vec<Span<'static>>>) -> Line<'static> {
     Line::from(keys)
 }
 
+fn packed_options(options: Vec<Vec<Span<'static>>>, width: usize) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut current_width = 0;
+    for spans in options {
+        let option_width = spans_width(&spans);
+        if !current.is_empty() && current_width + 3 + option_width > width {
+            rows.push(Line::from(std::mem::take(&mut current)).into());
+            current_width = 0;
+        }
+        if !current.is_empty() {
+            current.push("   ".into());
+            current_width += 3;
+        }
+        current_width += option_width;
+        current.extend(spans);
+    }
+    if !current.is_empty() {
+        rows.push(Line::from(current).into());
+    }
+    rows
+}
+
 fn approval_option_rows(width: usize, selected: usize) -> Vec<Row> {
     let options: Vec<_> = APPROVAL_OPTIONS
         .iter()
@@ -646,10 +669,7 @@ fn form_action_rows(form: &Form, width: usize) -> Vec<Row> {
     if options_width(&options) <= width {
         return vec![horizontal_options(options).into()];
     }
-    options
-        .into_iter()
-        .map(|spans| Line::from(spans).into())
-        .collect()
+    packed_options(options, width)
 }
 
 fn address_rows(address: &str, width: usize) -> Vec<Row> {
@@ -786,15 +806,15 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
     if let Some(address) = address {
         (focus_start, focus_end) = address;
     }
-    if let Some(error) = &form.error {
-        rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
-    }
     if more > 0 {
         rows.push(Line::styled(format!("  {more} more waiting"), DIM).into());
     }
     let tail_start = rows.len();
+    if let Some(error) = &form.error {
+        rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
+    }
     if action_focused {
-        focus_start = tail_start;
+        focus_start = rows.len();
     }
     rows.extend(form_action_rows(form, width));
     if action_focused {
@@ -2240,6 +2260,36 @@ mod tests {
         let request = f.request().await;
         assert_eq!(request["method"], "elicitation.respond");
         assert_eq!(request["params"]["action"], "decline");
+    }
+
+    fn required_text_event() -> serde_json::Value {
+        json!({
+            "type": "elicitation.requested",
+            "elicitation": {
+                "id": "e",
+                "message": "Need input",
+                "requested_schema": {
+                    "type": "object",
+                    "properties": {
+                        "api_key": {"type": "string", "title": "API key"}
+                    },
+                    "required": ["api_key"]
+                },
+                "created_at": 1
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_short_form_keeps_a_validation_error_visible() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(required_text_event());
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.server.rx.try_recv().is_err());
+        let screen = f.screen();
+        assert!(screen.contains("api_key is required"), "{screen}");
+        assert!(screen.contains("[ Decline ]"), "{screen}");
     }
 
     #[test]
