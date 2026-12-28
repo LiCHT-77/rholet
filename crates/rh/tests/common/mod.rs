@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod mcp;
+
 use rholet_client::{Broker, Endpoint, Live, LocalBroker, SessionConnection, Update};
 use rholet_protocol::{Event, EventEnvelope, SessionId, method::CreateParams};
 use rholet_store::Paths;
@@ -259,7 +261,11 @@ impl Model {
                     if path == "/mcp" {
                         let reply = match body["method"].as_str().unwrap() {
                             "initialize" => {
-                                let result = json!({"protocolVersion": "2025-06-18", "capabilities": {}});
+                                let result = json!({
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "web", "version": "1"},
+                                });
                                 let body = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
                                 let head = head("200 OK", "application/json");
                                 let head = head.replace("connection:", "mcp-session-id: s1\r\nconnection:");
@@ -276,6 +282,11 @@ impl Model {
                                 let sum = args["a"].as_i64().unwrap() + args["b"].as_i64().unwrap();
                                 let result = json!({"content": [{"type": "text", "text": sum.to_string()}]});
                                 let body = json!({"jsonrpc": "2.0", "id": body["id"], "result": result});
+                                format!("{}{body}", head("200 OK", "application/json"))
+                            }
+                            _ if body.get("id").is_some() => {
+                                let error = json!({"code": -32601, "message": "not found"});
+                                let body = json!({"jsonrpc": "2.0", "id": body["id"], "error": error});
                                 format!("{}{body}", head("200 OK", "application/json"))
                             }
                             _ => head("202 Accepted", "text/plain"),

@@ -1,0 +1,406 @@
+mod common;
+
+use common::{mcp::*, *};
+use rholet_protocol::{Elicitation, ElicitationMode, Event};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+async fn home(servers: Value) -> Home {
+    let home = Home::new("").await;
+    let extra = json!({"plugins": {
+        "permissions": {"config": {"mode": "auto"}},
+        "mcp": {"config": {"servers": servers}},
+    }});
+    home.configure(&extra.to_string());
+    home
+}
+
+async fn home_with(stub: &Stub) -> Home {
+    home(json!({"stub": {"url": format!("{}/mcp", stub.url)}})).await
+}
+
+async fn asked_user(client: &mut Client) -> Elicitation {
+    let event = client
+        .until(|event| matches!(event, Event::ElicitationRequested { .. }))
+        .await;
+    let Event::ElicitationRequested { elicitation } = event else {
+        unreachable!()
+    };
+    elicitation
+}
+
+async fn answer_user(client: &Client, elicitation: &Elicitation, answer: Value) {
+    let mut params = json!({"elicitation_id": elicitation.id});
+    merge_json(&mut params, answer);
+    client.call("elicitation.respond", params).await;
+}
+
+async fn command(client: &Client, text: &str) -> String {
+    let done = client.prompt(text).await;
+    done["output"].as_str().unwrap_or_default().to_owned()
+}
+
+fn has_notice(client: &Client, text: &str) -> bool {
+    client.state().notices.iter().any(|n| n.text.contains(text))
+}
+
+const FORM: &str = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#;
+
+#[tokio::test]
+async fn a_tool_that_needs_input_is_called_again_with_the_answers_and_its_state() {
+    let stub = Stub::modern(json!({"tools": {}}), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("greet")]}).into(),
+        "tools/call" if ask.params().get("inputResponses").is_none() => json!({
+            "resultType": "input_required",
+            "requestState": "opaque",
+            "inputRequests": {"who": {"method": "elicitation/create", "params": {
+                "mode": "form",
+                "message": "Who is there?",
+                "requestedSchema": serde_json::from_str::<Value>(FORM).unwrap(),
+            }}},
+        })
+        .into(),
+        "tools/call" => text(format!(
+            "{} {}",
+            ask.params()["requestState"],
+            ask.params()["inputResponses"]["who"]["content"]["name"]
+        )),
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.prompt("call mcp__stub__greet {}").await;
+    let elicitation = asked_user(&mut client).await;
+    assert_eq!(elicitation.message, "[stub] Who is there?");
+    answer_user(
+        &client,
+        &elicitation,
+        json!({"action": "accept", "content": {"name": "Ada"}}),
+    )
+    .await;
+    client.until_idle().await;
+    assert_eq!(
+        client.state().final_text().as_deref(),
+        Some(r#"done: "opaque" "Ada""#)
+    );
+}
+
+/// Answers like an authorization server, and guards everything else with the token it hands out.
+fn guarded(ask: &Ask, url: &str, answer: impl Fn(&Ask) -> Answer) -> Answer {
+    let path = ask.path.split('?').next().unwrap();
+    match path {
+        "/.well-known/oauth-protected-resource/mcp" => page(json!({
+            "resource": format!("{url}/mcp"),
+            "authorization_servers": [url],
+            "scopes_supported": ["read"],
+        })),
+        "/.well-known/oauth-authorization-server" => page(json!({
+            "issuer": url,
+            "authorization_endpoint": format!("{url}/authorize"),
+            "token_endpoint": format!("{url}/token"),
+            "registration_endpoint": format!("{url}/register"),
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"],
+            "authorization_response_iss_parameter_supported": true,
+        })),
+        "/register" => {
+            let mut client = ask.body.clone();
+            client["client_id"] = "registered".into();
+            page(client)
+        }
+        "/token" => page(json!({"access_token": "secret", "token_type": "Bearer", "expires_in": 3600})),
+        "/mcp" if ask.headers.get("authorization").map(String::as_str) == Some("Bearer secret") => {
+            answer(ask)
+        }
+        "/mcp" => Answer::Http {
+            status: "401 Unauthorized",
+            headers: vec![(
+                "www-authenticate",
+                format!(r#"Bearer resource_metadata="{url}/.well-known/oauth-protected-resource/mcp""#),
+            )],
+            body: String::new(),
+        },
+        _ => Answer::Http {
+            status: "404 Not Found",
+            headers: vec![],
+            body: String::new(),
+        },
+    }
+}
+
+/// What the browser does after the user agreed on the page of the authorization server.
+async fn browse(url: &str, issuer: &str) -> reqwest::Response {
+    let page = reqwest::Url::parse(url).unwrap();
+    let query: std::collections::HashMap<_, _> = page.query_pairs().into_owned().collect();
+    assert_eq!(query["code_challenge_method"], "S256");
+    assert_eq!(query["scope"], "read");
+    assert_eq!(query["resource"], format!("{issuer}/mcp"));
+    let back = reqwest::Url::parse_with_params(
+        &query["redirect_uri"],
+        [("code", "c"), ("state", &query["state"]), ("iss", issuer)],
+    );
+    reqwest::get(back.unwrap()).await.unwrap()
+}
+
+#[tokio::test]
+async fn signing_in_opens_a_server_until_the_user_signs_out() {
+    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let own = base.clone();
+    let stub = Stub::start(move |ask| {
+        guarded(ask, own.get().unwrap(), |ask| match ask.rpc() {
+            "initialize" => json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "guarded", "version": "2"},
+            })
+            .into(),
+            "tools/list" => json!({"tools": [tool("open")]}).into(),
+            "tools/call" => text("opened"),
+            _ => not_found(),
+        })
+    })
+    .await;
+    base.set(stub.url.clone()).unwrap();
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    client.ask("hi").await;
+    assert!(has_notice(&client, "run /mcp login stub"));
+
+    let rpc = client.session.rpc.clone();
+    let login = tokio::spawn(async move {
+        rpc.call::<Value>("session.prompt", json!({"text": "/mcp login stub"}))
+            .await
+    });
+    let elicitation = asked_user(&mut client).await;
+    let ElicitationMode::Url { url } = &elicitation.mode else {
+        panic!("not a page: {elicitation:?}")
+    };
+    answer_user(&client, &elicitation, json!({"action": "accept"})).await;
+    assert_eq!(browse(url, &stub.url).await.status(), 200);
+    let done = login.await.unwrap().unwrap();
+    assert_eq!(
+        done["output"],
+        "stub: guarded 2, protocol 2025-11-25, 1 tools, 0 prompts"
+    );
+    let grant = &stub.fetched("/token")[0].text;
+    assert!(
+        grant.contains("code_verifier=") && grant.contains("resource="),
+        "{grant}"
+    );
+    assert_eq!(client.ask("call mcp__stub__open {}").await, "done: opened");
+
+    let mut second = home.session().await;
+    assert_eq!(second.ask("call mcp__stub__open {}").await, "done: opened");
+    assert_eq!(stub.fetched("/token").len(), 1);
+
+    assert_eq!(command(&client, "/mcp logout stub").await, "signed out of stub");
+    assert_eq!(command(&client, "/mcp").await, "stub: signed out");
+    let mut third = home.session().await;
+    third.ask("hi").await;
+    assert!(has_notice(&third, "run /mcp login stub"));
+}
+
+#[tokio::test]
+async fn prompts_become_commands_that_ask_for_what_is_missing() {
+    let stub = Stub::modern(json!({"prompts": {}, "completions": {}}), |ask| match ask.rpc() {
+        "prompts/list" => json!({"prompts": [{
+            "name": "review",
+            "arguments": [{"name": "file", "required": true}, {"name": "tone", "required": true}],
+        }]})
+        .into(),
+        "completion/complete" => json!({"completion": {"values": ["kind", "harsh"]}}).into(),
+        "prompts/get" => json!({"messages": [{"role": "user", "content": {
+            "type": "text",
+            "text": format!("Review {} and be {}", ask.arguments()["file"], ask.arguments()["tone"]),
+        }}]})
+        .into(),
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    let rpc = client.session.rpc.clone();
+    let running = tokio::spawn(async move {
+        rpc.call::<Value>("session.prompt", json!({"text": r#"/stub:review "a b.rs""#}))
+            .await
+    });
+    let elicitation = asked_user(&mut client).await;
+    let ElicitationMode::Form { requested_schema } = &elicitation.mode else {
+        panic!("not a form: {elicitation:?}")
+    };
+    let schema = serde_json::to_value(requested_schema).unwrap();
+    assert_eq!(schema["properties"]["tone"]["enum"], json!(["kind", "harsh"]));
+    answer_user(
+        &client,
+        &elicitation,
+        json!({"action": "accept", "content": {"tone": "kind"}}),
+    )
+    .await;
+    running.await.unwrap().unwrap();
+    client.until_idle().await;
+    assert_eq!(
+        client.state().final_text().as_deref(),
+        Some(r#"echo: Review "a b.rs" and be "kind""#)
+    );
+    let completion = &stub.asked("completion/complete")[0];
+    assert_eq!(completion.params()["context"]["arguments"]["file"], "a b.rs");
+}
+
+#[tokio::test]
+async fn resources_are_read_and_a_change_is_reported_before_the_next_step() {
+    let stub = Stub::modern(json!({"resources": {"subscribe": true}}), |ask| match ask.rpc() {
+        "resources/list" => json!({"resources": [{"uri": "note://a", "name": "a"}]}).into(),
+        "resources/templates/list" => {
+            json!({"resourceTemplates": [{"uriTemplate": "note://{id}", "name": "note"}]}).into()
+        }
+        "resources/read" => json!({"contents": [{"uri": ask.params()["uri"], "text": "the note"}]}).into(),
+        "subscriptions/listen" => Answer::Stream,
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    let listed = client.ask(r#"call mcp__list_resources {"server": "stub"}"#).await;
+    assert!(
+        listed.contains("note://a: a") && listed.contains("note://{id}: note"),
+        "{listed}"
+    );
+    let read = client
+        .ask(r#"call mcp__read_resource {"server": "stub", "uri": "note://a"}"#)
+        .await;
+    assert_eq!(read, "done: the note");
+    client
+        .ask(r#"call mcp__watch_resource {"server": "stub", "uri": "note://a", "watch": true}"#)
+        .await;
+    let listen = stub.wait_for("subscriptions/listen", 1).await;
+    let filter = json!({"resourceSubscriptions": ["note://a"]});
+    assert_eq!(listen.params()["notifications"], filter);
+
+    let system = |index: usize| home.model.request(index)["system"].to_string();
+    assert!(system(0).contains("Be kind to the stub."));
+    stub.notify("notifications/resources/updated", json!({"uri": "note://a"}));
+    for _ in 0..100 {
+        client.ask("go on").await;
+        if system(home.model.count() - 1).contains("stub: note://a") {
+            return;
+        }
+    }
+    panic!("the model never heard of the change");
+}
+
+#[tokio::test]
+async fn a_changed_tool_list_replaces_the_tools() {
+    let version = std::sync::Arc::new(AtomicUsize::new(1));
+    let current = version.clone();
+    let stub = Stub::modern(json!({"tools": {"listChanged": true}}), move |ask| {
+        match ask.rpc() {
+            "tools/list" => json!({"tools": [tool(&format!("v{}", current.load(Ordering::SeqCst)))]}).into(),
+            "tools/call" => text(ask.params()["name"].as_str().unwrap()),
+            "subscriptions/listen" => Answer::Stream,
+            _ => not_found(),
+        }
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("call mcp__stub__v1 {}").await, "done: v1");
+    stub.wait_for("subscriptions/listen", 1).await;
+    version.store(2, Ordering::SeqCst);
+    stub.notify("notifications/tools/list_changed", json!({}));
+    stub.wait_for("tools/list", 2).await;
+    eventually("the new tool is offered", async || {
+        command(&client, "/mcp").await.contains("1 tools")
+    })
+    .await;
+    assert_eq!(client.ask("call mcp__stub__v2 {}").await, "done: v2");
+}
+
+#[tokio::test]
+async fn a_server_that_breaks_its_output_schema_gives_an_error() {
+    let stub = Stub::modern(json!({"tools": {}}), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [{
+            "name": "count",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+        }]})
+        .into(),
+        "tools/call" => json!({"content": [], "structuredContent": {"n": ask.arguments()["n"]}}).into(),
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    assert_eq!(
+        client.ask(r#"call mcp__stub__count {"n": 1}"#).await,
+        r#"done: {"n":1}"#
+    );
+    let broken = client.ask(r#"call mcp__stub__count {"n": "one"}"#).await;
+    assert!(
+        broken.contains("The server broke its own output schema"),
+        "{broken}"
+    );
+}
+
+#[tokio::test]
+async fn servers_that_do_not_know_discovery_are_greeted_the_old_way() {
+    let stub = Stub::start(|ask| match ask.rpc() {
+        "server/discover" => Answer::Http {
+            status: "400 Bad Request",
+            headers: vec![("content-type", "text/plain".into())],
+            body: "Bad Request: no session".into(),
+        },
+        "initialize" => json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "old", "version": "1"},
+        })
+        .into(),
+        "tools/list" => json!({"tools": [tool("hi")]}).into(),
+        "tools/call" => text("hi"),
+        _ => not_found(),
+    })
+    .await;
+    let home = home_with(&stub).await;
+    let mut client = home.session().await;
+    assert_eq!(client.ask("call mcp__stub__hi {}").await, "done: hi");
+    let status = command(&client, "/mcp").await;
+    assert_eq!(status, "stub: old 1, protocol 2025-03-26, 1 tools, 0 prompts");
+    let version = &stub.asked("tools/call")[0].headers["mcp-protocol-version"];
+    assert_eq!(version, "2025-03-26");
+}
+
+/// Exits after every tool call. Asks the user in the middle of `ask`, the way servers did before
+/// 2026-07-28.
+const STDIO_SERVER: &str = r#"
+say() { printf '%s\n' "$1"; }
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) say '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"local","version":"1"}}}' ;;
+    *'"tools/list"'*) say '{"jsonrpc":"2.0","id":'$id',"result":{"tools":[{"name":"ask","inputSchema":{"type":"object"}}]}}' ;;
+    *'"tools/call"'*) call=$id; say '{"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{"message":"Name?","requestedSchema":FORM}}' ;;
+    *'"action":"accept"'*) say '{"jsonrpc":"2.0","id":'$call',"result":{"content":[{"type":"text","text":"thanks"}]}}'; exit ;;
+    *'"id"'*) say '{"jsonrpc":"2.0","id":'$id',"error":{"code":-32601,"message":"not found"}}' ;;
+  esac
+done"#;
+
+#[tokio::test]
+async fn a_server_may_ask_during_a_call_and_is_started_again_when_it_exits() {
+    let home = home(json!({"local": {"command": "sh", "args": ["../server.sh"]}})).await;
+    std::fs::write(home.path("server.sh"), STDIO_SERVER.replace("FORM", FORM)).unwrap();
+    let mut client = home.session().await;
+    for _ in 0..2 {
+        client.prompt("call mcp__local__ask {}").await;
+        let elicitation = asked_user(&mut client).await;
+        assert_eq!(elicitation.message, "[local] Name?");
+        answer_user(
+            &client,
+            &elicitation,
+            json!({"action": "accept", "content": {"name": "Ada"}}),
+        )
+        .await;
+        client.until_idle().await;
+        assert_eq!(client.state().final_text().as_deref(), Some("done: thanks"));
+    }
+}
