@@ -23,7 +23,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 const TERM_GRACE: Duration = Duration::from_secs(2);
 const PIPE_GRACE: Duration = Duration::from_millis(300);
@@ -35,7 +35,7 @@ pub struct ExecProcess {
     info: Mutex<Exec>,
     log: Mutex<Option<File>>,
     output_bytes: AtomicU64,
-    notify: Notify,
+    version: watch::Sender<u64>,
     stop_requested: AtomicBool,
     active_pumps: AtomicUsize,
     group: i32,
@@ -47,7 +47,7 @@ impl ExecProcess {
             info: Mutex::new(info),
             log: Mutex::new(Some(log)),
             output_bytes: AtomicU64::new(0),
-            notify: Notify::new(),
+            version: watch::channel(0).0,
             stop_requested: AtomicBool::new(false),
             active_pumps: AtomicUsize::new(2),
             group: 0,
@@ -61,7 +61,7 @@ impl ExecProcess {
             info: Mutex::new(info),
             log: Mutex::new(None),
             output_bytes: AtomicU64::new(output_bytes),
-            notify: Notify::new(),
+            version: watch::channel(0).0,
             stop_requested: AtomicBool::new(false),
             active_pumps: AtomicUsize::new(0),
             group,
@@ -78,6 +78,10 @@ impl ExecProcess {
 
     fn output_len(&self) -> u64 {
         self.output_bytes.load(Ordering::Relaxed)
+    }
+
+    fn bump(&self) {
+        self.version.send_modify(|version| *version += 1);
     }
 
     fn note_log_error(&self, error: std::io::Error) {
@@ -141,14 +145,14 @@ fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: s
         };
         if written {
             process.output_bytes.fetch_add(read as u64, Ordering::Relaxed);
-            process.notify.notify_waiters();
+            process.bump();
         }
     }
     if process.active_pumps.fetch_sub(1, Ordering::AcqRel) == 1 {
         process.log.lock().unwrap().take();
     }
     let _ = done.send(());
-    process.notify.notify_waiters();
+    process.bump();
 }
 
 #[cfg(target_os = "linux")]
@@ -453,11 +457,12 @@ impl Session {
             info.exit_signal = exit_signal;
             info.finished_at = Some(finished_at);
         }
-        process.notify.notify_waiters();
+        process.bump();
     }
 
     pub async fn wait_exec(self: &Arc<Self>, params: ExecWaitParams) -> OpResult<ExecWaitResult> {
         let process = self.exec_process(&params.exec_id)?;
+        let mut version = process.version.subscribe();
         let prompt = self.hub.wait_for(|state| (!state.queue.is_empty()).then_some(()));
         tokio::pin!(prompt);
         let timeout = tokio::time::sleep(Duration::from_millis(
@@ -473,7 +478,7 @@ impl Session {
                 break (info, ExecWaitReason::Output);
             }
             tokio::select! {
-                _ = process.notify.notified() => continue,
+                _ = version.changed() => continue,
                 _ = &mut prompt => break (process.info(), ExecWaitReason::Prompt),
                 _ = &mut timeout => break (process.info(), ExecWaitReason::Timeout),
             }
