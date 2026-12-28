@@ -1,6 +1,7 @@
 import type { Block, Rholet } from "@rholet/sdk";
 import { resourceBlock } from "./content";
 import type { Server } from "./server";
+import type { Skills } from "./skills";
 
 /** What a server is asked to report on its own, across the core protocol and its extensions. */
 export class Watch {
@@ -81,7 +82,12 @@ const describe = (item: any) => {
 };
 
 /** Tools with which the model uses the resources of all servers. */
-export const registerResourceTools = (rholet: Rholet, find: (name: string) => Server, watches: Map<string, Watch>) => {
+export const registerResourceTools = (
+  rholet: Rholet,
+  find: (name: string) => Server,
+  watches: Map<string, Watch>,
+  skills: Skills,
+) => {
   const server = { type: "string", description: "Name of the MCP server" };
   const access = (action: string) => (input: any) =>
     ({ kind: "other", title: `${input.server}: ${action} ${input.uri ?? ""}`.trim() }) as const;
@@ -121,7 +127,7 @@ export const registerResourceTools = (rholet: Rholet, find: (name: string) => Se
       permission: access("read"),
       async run({ server, uri }, { signal, callId, output }) {
         const options = { signal, callId, progress: output };
-        const { contents = [] } = await find(server).request("resources/read", { uri }, options);
+        const contents = await skills.read(find(server), uri, options);
         const several = contents.length > 1;
         return {
           content: contents.flatMap((part: any): Block[] => [

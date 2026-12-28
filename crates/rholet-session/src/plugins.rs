@@ -376,7 +376,7 @@ impl Session {
                     }
                 }
                 Ok(_) => {}
-                Err(e) if matches!(name, "prompt.submit" | "tool.before") => {
+                Err(e) if matches!(name, "prompt.submit" | "tool.before" | "tool.access") => {
                     return Err(format!("a {name} hook of {} failed: {e}", hook.plugin));
                 }
                 Err(e) if e.is_abort() => {}

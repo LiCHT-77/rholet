@@ -290,11 +290,11 @@ export class Server {
   }
 
   /** All pages of a list. */
-  async list(method: string, key: string, options: RequestOptions = {}): Promise<any[]> {
+  async list(method: string, key: string, options: RequestOptions = {}, params: object = {}): Promise<any[]> {
     const items: any[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < MAX_PAGES; page++) {
-      const result = await this.request(method, cursor === undefined ? {} : { cursor }, options);
+      const result = await this.request(method, cursor === undefined ? params : { ...params, cursor }, options);
       items.push(...(result[key] ?? []));
       cursor = result.nextCursor ?? undefined;
       if (cursor === undefined) return items;

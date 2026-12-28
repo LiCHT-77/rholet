@@ -380,6 +380,7 @@
     },
     signIn: async (request, { signal } = {}) => new McpSignIn(await op("mcp.sign_in", request, signal)),
     signOut: (server) => op("mcp.sign_out", { server }),
+    verifySkillFile: (skill, contents) => opSync("mcp.verify_skill_file", { skill, contents }) ?? undefined,
   };
 
   const exec = {

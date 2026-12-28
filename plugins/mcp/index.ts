@@ -2,6 +2,7 @@ import { type McpServer, type Rholet, definePlugin } from "@rholet/sdk";
 import { Prompts } from "./prompts";
 import { Watch, registerResourceTools } from "./resources";
 import { Server, SignInRequired } from "./server";
+import { SKILLS, Skills, registerSkillTools } from "./skills";
 import { TASKS, Tasks } from "./tasks";
 import { Tools } from "./tools";
 
@@ -11,7 +12,9 @@ const USAGE = `/mcp                      show the servers
 /mcp login <server>       sign in, in the browser
 /mcp login <server> <url> finish a sign-in with the address the browser ended up at
 /mcp logout <server>      forget the sign-in
-/mcp reconnect <server>   connect again`;
+/mcp reconnect <server>   connect again
+/mcp skill <server>       list the skills of a server
+/mcp skill <server> <uri> read a skill before the model may load it`;
 
 /** Values of the form `{ "env": "NAME" }` keep secrets out of the configuration file. */
 const withSecrets = (rholet: Rholet, value: any): any => {
@@ -41,6 +44,7 @@ export default definePlugin((rholet) => {
   const watches = new Map<string, Watch>();
   const changed = new Set<string>();
   const tasks = new Tasks(rholet);
+  const skills = new Skills(rholet);
 
   const find = (name: string) => {
     const server = servers.get(name);
@@ -48,10 +52,12 @@ export default definePlugin((rholet) => {
     throw new Error(`there is no MCP server ${name}; the servers are ${[...servers.keys()].join(", ")}`);
   };
 
-  let resourceTools: { dispose(): void } | undefined;
-  const offerResources = () => {
-    if (resourceTools || ![...servers.values()].some((server) => server.offers.resources || server.offers.completions)) return;
-    resourceTools = registerResourceTools(rholet, find, watches);
+  const offered = new Set<string>();
+  /** Registers tools that work for all servers once the first server needs them. */
+  const offer = (what: string, needed: unknown, register: () => void) => {
+    if (!needed || offered.has(what)) return;
+    offered.add(what);
+    register();
   };
 
   const add = (name: string, config: McpServer) => {
@@ -73,16 +79,20 @@ export default definePlugin((rholet) => {
     server.onConnect = async () => {
       await own.tools.refresh();
       await own.prompts.refresh();
-      offerResources();
+      await skills.refresh(server);
+      const { resources, completions } = server.offers;
+      offer("resources", resources || completions, () => registerResourceTools(rholet, find, watches, skills));
+      offer("skills", server.extension(SKILLS), () => registerSkillTools(rholet, find, skills));
       if (server.modern) own.watch.restart();
       else for (const uri of own.watch.resources) await server.request("resources/subscribe", { uri });
       tasks.resume(server, own.watch);
     };
-    const refresh = (part: { refresh(): Promise<void> }) =>
-      part.refresh().catch((error) => rholet.ui.notify(`MCP server ${name}: ${error.message}`, "warning"));
+    const report = (refreshed: Promise<void>) =>
+      refreshed.catch((error) => rholet.ui.notify(`MCP server ${name}: ${error.message}`, "warning"));
     server.onNotification((method, params) => {
-      if (method === "notifications/tools/list_changed") refresh(own.tools);
-      if (method === "notifications/prompts/list_changed") refresh(own.prompts);
+      if (method === "notifications/tools/list_changed") report(own.tools.refresh());
+      if (method === "notifications/prompts/list_changed") report(own.prompts.refresh());
+      if (method === "notifications/resources/list_changed") report(skills.refresh(server));
       if (method === "notifications/resources/updated") changed.add(`${name}: ${params.uri}`);
     });
     return server;
@@ -93,6 +103,7 @@ export default definePlugin((rholet) => {
     if (!connection) return `${name}: ${server.problem ?? "not connected"}`;
     const { serverInfo, protocolVersion } = connection.server;
     const counts = [`${tools.get(name)!.count} tools`, `${prompts.get(name)!.count} prompts`];
+    if (server.extension(SKILLS)) counts.push(`${skills.count(name)} skills`);
     const title = serverInfo ? `${serverInfo.title ?? serverInfo.name} ${serverInfo.version}, ` : "";
     return `${name}: ${title}protocol ${protocolVersion}, ${counts.join(", ")}`;
   };
@@ -103,8 +114,9 @@ export default definePlugin((rholet) => {
     async run(args, { signal }) {
       const [action, name, address] = args.trim().split(/\s+/);
       if (!action) return [...servers.values()].map(describe).join("\n") || "no MCP servers are configured";
-      if (!["login", "logout", "reconnect"].includes(action) || !name) return USAGE;
+      if (!["login", "logout", "reconnect", "skill"].includes(action) || !name) return USAGE;
       const server = find(name);
+      if (action === "skill") return address ? skills.inspect(server, address, { signal }) : skills.describe(name);
       if (action === "login" && address) {
         await server.paste(address);
         return "the address was handed to the waiting sign-in";
@@ -115,6 +127,7 @@ export default definePlugin((rholet) => {
         await server.disconnect();
         tools.get(name)!.clear();
         prompts.get(name)!.clear();
+        skills.clear(name);
         server.problem = "signed out";
         return removed ? `signed out of ${name}` : `there was no sign-in to ${name}`;
       }
@@ -130,9 +143,16 @@ export default definePlugin((rholet) => {
       return instructions ? [`## ${name}\n${instructions.slice(0, MAX_INSTRUCTIONS)}`] : [];
     });
     if (parts.length > 0) parts.unshift("# Notes from MCP servers on how to use their tools");
+    const catalog = skills.catalog();
+    if (catalog) parts.push(catalog);
     if (changed.size > 0) parts.push(`# Watched resources that changed\n${[...changed].join("\n")}`);
     changed.clear();
     if (parts.length > 0) return { system: [payload.system, ...parts].join("\n\n") };
+  });
+
+  rholet.hooks.on("tool.access", async ({ name, access }, { signal }) => {
+    const deny = await skills.refuseExecution(name, access, signal);
+    if (deny) return { deny };
   });
 
   const connected = Promise.all(

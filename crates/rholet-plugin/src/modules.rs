@@ -27,6 +27,7 @@ const EMBEDDED: &[(&str, &str)] = embedded![
     "mcp/prompts.ts",
     "mcp/resources.ts",
     "mcp/server.ts",
+    "mcp/skills.ts",
     "mcp/tasks.ts",
     "mcp/tools.ts",
 ];

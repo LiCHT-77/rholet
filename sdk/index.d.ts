@@ -186,6 +186,18 @@ export interface Mcp {
   signIn(request: { server: McpServer; challenge?: string }, options?: CallOptions): Promise<McpSignIn>;
   /** Forgets the sign-in. `false` means there was none. */
   signOut(server: McpServer): Promise<boolean>;
+  /**
+   * Explains how a file, as `resources/read` returned it, differs from what the entry of its skill says.
+   * For SKILL.md that includes the frontmatter.
+   */
+  verifySkillFile(skill: McpSkill, contents: { uri: string; text?: string; blob?: string }): string | undefined;
+}
+
+export interface McpSkill {
+  /** Address of its SKILL.md. */
+  uri: string;
+  frontmatter: { name: string; description: string; [key: string]: unknown };
+  resources: { uri: string; digest: string; size: number }[] | "dynamic";
 }
 
 export interface McpError {
@@ -575,6 +587,11 @@ export interface Hooks {
   "tool.before": {
     payload: { call_id: string; name: string; input: any };
     patch: { input?: any; deny?: string };
+  };
+  /** Runs once it is known what a call would touch, before the permission policy decides. */
+  "tool.access": {
+    payload: { call_id: string; name: string; input: any; access: Access };
+    patch: { deny?: string };
   };
   "tool.after": {
     payload: { call_id: string; name: string; input: any; content: Block[]; is_error: boolean };
