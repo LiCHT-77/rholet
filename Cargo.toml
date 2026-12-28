@@ -30,6 +30,7 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 globset = "0.4"
 ignore = "0.4"
+jsonschema = { version = "0.68", default-features = false }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 oxc = { version = "0.164", features = ["codegen", "semantic", "transformer"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
