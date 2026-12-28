@@ -82,6 +82,9 @@ export default definePlugin((rholet) => {
 
   const finishedResult = async (exec: any) => {
     const text = await outputSnapshot(exec.id);
+    if (exec.log_error) {
+      return { content: finishText(text, exec.log_error), is_error: true };
+    }
     const status =
       exec.status === "stopped"
         ? "stopped"

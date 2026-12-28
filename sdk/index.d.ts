@@ -581,6 +581,8 @@ export interface ExecInfo {
   cwd: string;
   log_path: string;
   status: ExecStatus;
+  /** First output persistence failure. Output after it is not in the log. */
+  log_error?: string;
   exit_code?: number;
   exit_signal?: number;
   started_at: number;

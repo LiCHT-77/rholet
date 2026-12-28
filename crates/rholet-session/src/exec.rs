@@ -79,6 +79,13 @@ impl ExecProcess {
     fn output_len(&self) -> u64 {
         self.output_bytes.load(Ordering::Relaxed)
     }
+
+    fn note_log_error(&self, error: std::io::Error) {
+        let mut info = self.info.lock().unwrap();
+        if info.log_error.is_none() {
+            info.log_error = Some(format!("the output log could not be written: {error}"));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -120,13 +127,22 @@ fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: s
         if read == 0 {
             break;
         }
-        if let Some(log) = process.log.lock().unwrap().as_mut()
-            && log.write_all(&buffer[..read]).is_err()
-        {
-            break;
+        let written = {
+            let mut guard = process.log.lock().unwrap();
+            match guard.as_mut().map(|log| log.write_all(&buffer[..read])) {
+                Some(Ok(())) => true,
+                Some(Err(error)) => {
+                    process.note_log_error(error);
+                    guard.take();
+                    false
+                }
+                None => false,
+            }
+        };
+        if written {
+            process.output_bytes.fetch_add(read as u64, Ordering::Relaxed);
+            process.notify.notify_waiters();
         }
-        process.output_bytes.fetch_add(read as u64, Ordering::Relaxed);
-        process.notify.notify_waiters();
     }
     if process.active_pumps.fetch_sub(1, Ordering::AcqRel) == 1 {
         process.log.lock().unwrap().take();
@@ -285,6 +301,7 @@ impl Session {
             cwd: cwd.to_string_lossy().into_owned(),
             log_path: log_path.to_string_lossy().into_owned(),
             status: ExecStatus::Running,
+            log_error: None,
             exit_code: None,
             exit_signal: None,
             started_at: now_ms(),
