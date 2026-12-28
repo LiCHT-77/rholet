@@ -950,13 +950,16 @@ async fn tasks_of_two_servers_with_one_id_both_survive_a_crash_and_keep_their_im
 
 #[tokio::test]
 async fn a_finished_task_is_kept_until_its_result_is_stored() {
-    let stub = Stub::modern(tasks_capability(), |ask| match ask.rpc() {
+    let completions = std::sync::Arc::new(AtomicUsize::new(0));
+    let served = completions.clone();
+    let stub = Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
         "tools/list" => json!({"tools": [tool("build")]}).into(),
         "tools/call" => task("working", json!({"resultType": "task"})),
-        "tasks/get" => task(
+        "tasks/get" if served.fetch_add(1, Ordering::SeqCst) == 0 => task(
             "completed",
             json!({"result": {"content": [{"type": "text", "text": "built"}]}}),
         ),
+        "tasks/get" => Answer::Error(json!({"code": -32602, "message": "the task is gone"})),
         "subscriptions/listen" => Answer::Stream,
         _ => not_found(),
     })
@@ -978,8 +981,10 @@ async fn a_finished_task_is_kept_until_its_result_is_stored() {
         home.ok(&["list"]).await.contains("stopped")
     })
     .await;
+    stub.stop();
     let mut client = home.attach(&id).await;
     client.until_idle().await;
     let text = client.state().final_text().unwrap();
     assert!(text.contains("build of the MCP server stub]\nbuilt"), "{text}");
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
 }
