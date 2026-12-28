@@ -2,7 +2,7 @@ import { type McpServer, type Rholet, definePlugin } from "@rholet/sdk";
 import { Prompts } from "./prompts";
 import { Watch, registerResourceTools } from "./resources";
 import { Server, SignInRequired } from "./server";
-import { Tools } from "./tools";
+import { Tools, safeNames } from "./tools";
 
 const MAX_INSTRUCTIONS = 4000;
 
@@ -52,11 +52,16 @@ export default definePlugin((rholet) => {
     resourceTools = registerResourceTools(rholet, find, watches);
   };
 
+  const configured: Record<string, any> = rholet.config.servers ?? {};
+  const labels = safeNames(Object.keys(configured));
+
   const add = (name: string, config: McpServer) => {
     const server = new Server(rholet, name, config, CAPABILITIES);
     const own = {
-      tools: new Tools(server, (server, tool, input, options) =>
-        server.request("tools/call", { name: tool.name, arguments: input }, options),
+      tools: new Tools(
+        server,
+        (server, tool, input, options) => server.request("tools/call", { name: tool.name, arguments: input }, options),
+        labels.get(name)!,
       ),
       prompts: new Prompts(server),
       watch: new Watch(server),
@@ -68,16 +73,25 @@ export default definePlugin((rholet) => {
 
     server.onConnect = async () => {
       await own.tools.refresh();
-      await own.prompts.refresh();
+      await attempt("prompts", own.prompts.refresh());
       offerResources();
-      if (server.modern) own.watch.restart();
-      else for (const uri of own.watch.resources) await server.request("resources/subscribe", { uri });
+      await own.watch.resume();
     };
-    const refresh = (part: { refresh(): Promise<void> }) =>
-      part.refresh().catch((error) => rholet.ui.notify(`MCP server ${name}: ${error.message}`, "warning"));
+    const problems = new Map<string, string>();
+    /** Lets the rest of the server work when it refuses one part, and tells the user once. */
+    const attempt = async (part: string, refreshed: Promise<void>) => {
+      try {
+        await refreshed;
+        problems.delete(part);
+      } catch (error: any) {
+        if (problems.get(part) === error.message) return;
+        problems.set(part, error.message);
+        rholet.ui.notify(`MCP server ${name} does not list its ${part}: ${error.message}`, "warning");
+      }
+    };
     server.onNotification((method, params) => {
-      if (method === "notifications/tools/list_changed") refresh(own.tools);
-      if (method === "notifications/prompts/list_changed") refresh(own.prompts);
+      if (method === "notifications/tools/list_changed") attempt("tools", own.tools.refresh());
+      if (method === "notifications/prompts/list_changed") attempt("prompts", own.prompts.refresh());
       if (method === "notifications/resources/updated") changed.add(`${name}: ${params.uri}`);
     });
     return server;
@@ -131,7 +145,7 @@ export default definePlugin((rholet) => {
   });
 
   const connected = Promise.all(
-    Object.entries<any>(rholet.config.servers ?? {}).map(async ([name, config]) => {
+    Object.entries(configured).map(async ([name, config]) => {
       try {
         await add(name, readConfig(rholet, config)).connect();
       } catch (error: any) {

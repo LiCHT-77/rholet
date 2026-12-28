@@ -3,7 +3,7 @@ use crate::{
     config::{Endpoint, HttpEndpoint, ServerConfig},
     http::{self, RoutedClient, RoutingHeaders},
 };
-use futures_util::future::BoxFuture;
+use futures_util::future::{self, BoxFuture};
 use rholet_store::Paths;
 use rmcp::{
     model::{
@@ -43,6 +43,9 @@ use tokio_util::sync::CancellationToken;
 const EVENT_BUFFER: usize = 1024;
 /// Progress keeps a request alive for this many times its timeout.
 const MAX_PROGRESS_EXTENSIONS: u32 = 60;
+
+/// How long the SDK waits for the answer to `server/discover` before it sends `initialize`.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The newest version that starts with `initialize`.
 const NEWEST_LEGACY: ProtocolVersion = ProtocolVersion::V_2025_11_25;
@@ -296,7 +299,8 @@ impl Connection {
 
     /// Servers from before `server/discover` may answer it with anything, or exit. The SDK only
     /// recognizes the ones that answer with a JSON-RPC error, so the others get a second connection
-    /// that starts with `initialize`.
+    /// that starts with `initialize`. So do the ones that stay silent when the timeout is too short
+    /// for the SDK to notice; the first connection goes on meanwhile, as it may just be slow.
     async fn open_untimed(
         name: &str,
         config: &ServerConfig,
@@ -305,14 +309,27 @@ impl Connection {
         paths: &Paths,
     ) -> Result<Self, ConnectError> {
         let version = configured_version(config)?;
-        let opened = Self::open_with(name, config, features.clone(), cwd, paths, version.as_ref()).await;
+        let open = |version| Self::open_with(name, config, features.clone(), cwd, paths, version);
+        if version.is_some() {
+            return open(version.as_ref()).await;
+        }
+        let mut probe = Box::pin(open(None));
+        let patience = match config.timeout() / 2 {
+            half if half < PROBE_TIMEOUT => half,
+            _ => Duration::MAX,
+        };
+        let Ok(opened) = tokio::time::timeout(patience, &mut probe).await else {
+            let legacy = Box::pin(open(Some(&NEWEST_LEGACY)));
+            let (first, other) = future::select(probe, legacy).await.factor_first();
+            return match first {
+                Err(ConnectError::Failed(_)) => other.await,
+                first => first,
+            };
+        };
         let Err(ConnectError::Failed(modern)) = opened else {
             return opened;
         };
-        if version.is_some() {
-            return Err(ConnectError::Failed(modern));
-        }
-        let opened = Self::open_with(name, config, features, cwd, paths, Some(&NEWEST_LEGACY)).await;
+        let opened = open(Some(&NEWEST_LEGACY)).await;
         opened.map_err(|e| match e {
             ConnectError::Failed(legacy) if legacy != modern => {
                 ConnectError::Failed(format!("{modern}; with initialize: {legacy}"))
@@ -597,6 +614,9 @@ async fn http_transport(
 ) -> Result<StreamableHttpClientTransport<AuthClient<RoutedClient>>, ConnectError> {
     let mut headers = HashMap::new();
     for (name, value) in &server.headers {
+        if http::is_sent_anyway(name, value).map_err(ConnectError::Failed)? {
+            continue;
+        }
         let (Ok(name), Ok(value)) = (name.parse(), value.parse()) else {
             return Err(ConnectError::Failed(format!("the header {name} is not valid")));
         };

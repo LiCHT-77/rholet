@@ -34,6 +34,28 @@ fn encode(value: &str) -> String {
     }
 }
 
+/// Whether a configured header repeats what the transport sends. It cannot send anything else in
+/// these headers, so other values are an error.
+pub fn is_sent_anyway(name: &str, value: &str) -> Result<bool, String> {
+    let has = |wanted| {
+        value
+            .split(',')
+            .any(|part| part.split(';').next().unwrap().trim() == wanted)
+    };
+    let repeats = match &*name.to_ascii_lowercase() {
+        "accept" => has("*/*") || (has("application/json") && has("text/event-stream")),
+        "content-type" => has("application/json"),
+        "mcp-session-id" | "last-event-id" => false,
+        _ => return Ok(false),
+    };
+    if repeats {
+        return Ok(true);
+    }
+    Err(format!(
+        "MCP decides the header {name}; remove it from the configuration"
+    ))
+}
+
 /// Redirects stay on the configured origin, because the configured headers often carry a key.
 pub fn client() -> reqwest::Result<reqwest::Client> {
     let same_origin = redirect::Policy::custom(|attempt| {
@@ -154,6 +176,21 @@ impl StreamableHttpClient for RoutedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headers_of_the_transport_may_only_be_repeated() {
+        assert_eq!(is_sent_anyway("X-Key", "a"), Ok(false));
+        assert_eq!(
+            is_sent_anyway("Accept", "application/json, text/event-stream"),
+            Ok(true)
+        );
+        assert_eq!(
+            is_sent_anyway("content-type", "application/json; charset=utf-8"),
+            Ok(true)
+        );
+        assert!(is_sent_anyway("accept", "application/json").is_err());
+        assert!(is_sent_anyway("Mcp-Session-Id", "a").is_err());
+    }
 
     #[test]
     fn header_values_that_would_be_altered_are_encoded() {
