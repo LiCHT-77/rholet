@@ -1,6 +1,4 @@
-use crate::text::{
-    CopyText, MappedLine, plain, plain_with_tab_stops, wrap_mapped, wrap_mapped_with_copy_prefix,
-};
+use crate::text::{CopyText, MappedLine, plain, plain_with_tab_stops, wrap_mapped_with_copy_prefix_and_urls};
 use comrak::{
     Arena, Node, Options,
     nodes::{ListDelimType, ListType, NodeList, NodeTable, NodeValue, TableAlignment},
@@ -19,6 +17,7 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 const CODE: Color = Color::Cyan;
 
 type Spans = Vec<Span<'static>>;
+type TableLine = (Spans, Vec<String>);
 
 pub fn markdown_mapped(text: &str, width: usize, base: Style) -> Vec<MappedLine> {
     let source = plain_with_tab_stops(text);
@@ -53,6 +52,7 @@ struct Marker {
 struct InlineLine {
     indent: String,
     spans: Spans,
+    urls: Vec<String>,
 }
 
 struct Renderer<'s> {
@@ -157,7 +157,7 @@ impl Renderer<'_> {
 
     fn inline_block(&mut self, node: Node<'_>, style: Style) {
         for line in self.inline_lines(node, style) {
-            self.emit(line.spans, &line.indent);
+            self.emit_with_urls(line.spans, &line.indent, line.urls);
         }
     }
 
@@ -165,6 +165,7 @@ impl Renderer<'_> {
         let mut lines = vec![InlineLine {
             indent: String::new(),
             spans: Vec::new(),
+            urls: Vec::new(),
         }];
         for child in node.children() {
             self.inline(child, style, 0, &mut lines);
@@ -198,6 +199,7 @@ impl Renderer<'_> {
                 return lines.push(InlineLine {
                     indent: indent.to_owned(),
                     spans: Vec::new(),
+                    urls: Vec::new(),
                 });
             }
             NodeValue::Emph(_) => style.add_modifier(Modifier::ITALIC),
@@ -233,6 +235,9 @@ impl Renderer<'_> {
                 .collect();
             let url = plain(&link.url);
             let line = lines.last_mut().expect("there is always a line");
+            if !url.is_empty() {
+                line.urls.push(url.clone());
+            }
             if label.is_empty() {
                 line.spans.push(Span::styled(url, style));
             } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(&url) {
@@ -242,7 +247,7 @@ impl Renderer<'_> {
     }
 
     fn table(&mut self, node: Node<'_>, table: &NodeTable) {
-        let rows: Vec<Vec<Vec<Spans>>> = node
+        let rows: Vec<Vec<Vec<TableLine>>> = node
             .children()
             .enumerate()
             .map(|(row, node)| {
@@ -254,7 +259,7 @@ impl Renderer<'_> {
                 node.children()
                     .map(|cell| {
                         let lines = self.inline_lines(cell, style);
-                        lines.into_iter().map(|line| line.spans).collect()
+                        lines.into_iter().map(|line| (line.spans, line.urls)).collect()
                     })
                     .collect()
             })
@@ -265,7 +270,7 @@ impl Renderer<'_> {
             .saturating_sub(self.prefix.width() + 3 * columns.saturating_sub(1));
         let mut widths = vec![1; columns];
         for (column, cell) in rows.iter().flat_map(|row| row.iter().enumerate()) {
-            let natural = cell.iter().map(|line| spans_width(line)).max().unwrap_or(0);
+            let natural = cell.iter().map(|line| spans_width(&line.0)).max().unwrap_or(0);
             widths[column] = widths[column].max(natural.min(available));
         }
         while widths.iter().sum::<usize>() > available {
@@ -275,15 +280,17 @@ impl Renderer<'_> {
             }
         }
 
-        let cells: Vec<Vec<Vec<Spans>>> = rows
+        let cells: Vec<Vec<Vec<TableLine>>> = rows
             .into_iter()
             .map(|row| {
                 row.into_iter()
                     .zip(&widths)
                     .map(|(cell, width)| {
                         cell.into_iter()
-                            .flat_map(|line| wrap_mapped(line, *width, "", ""))
-                            .map(|mapped| mapped.line.spans)
+                            .flat_map(|(spans, urls)| {
+                                wrap_mapped_with_copy_prefix_and_urls(spans, *width, "", "", "", &urls)
+                            })
+                            .map(|mapped| (mapped.line.spans, mapped.copy.urls))
                             .collect()
                     })
                     .collect()
@@ -305,12 +312,18 @@ impl Renderer<'_> {
             }
             for line in 0..height {
                 let mut spans = Vec::new();
+                let mut urls = Vec::new();
                 for (column, width) in widths.iter().enumerate() {
                     if column > 0 {
                         spans.push(Span::styled(" │ ", DIM));
                     }
                     let content = row.get(column).and_then(|cell| cell.get(line));
-                    let content = content.cloned().unwrap_or_default();
+                    let (content, content_urls) = content.cloned().unwrap_or_default();
+                    for url in content_urls {
+                        if !urls.contains(&url) {
+                            urls.push(url);
+                        }
+                    }
                     let space = width.saturating_sub(spans_width(&content));
                     let left = match table.alignments[column] {
                         TableAlignment::Right => space,
@@ -324,17 +337,17 @@ impl Renderer<'_> {
                     }
                 }
                 let copied = spans.iter().map(|span| span.content.as_ref()).collect();
-                self.push_verbatim(spans, copied);
+                self.push_verbatim_with_urls(spans, copied, urls);
             }
         }
     }
 
-    fn table_as_records(&mut self, rows: Vec<Vec<Vec<Spans>>>) {
+    fn table_as_records(&mut self, rows: Vec<Vec<Vec<TableLine>>>) {
         let mut rows = rows.into_iter();
         let header = rows.next().unwrap_or_default();
         if rows.len() == 0 {
-            for line in header.into_iter().flatten() {
-                self.emit(line, "");
+            for (spans, urls) in header.into_iter().flatten() {
+                self.emit_with_urls(spans, "", urls);
             }
             return;
         }
@@ -343,10 +356,16 @@ impl Renderer<'_> {
                 self.emit(Vec::new(), "");
             }
             for (name, value) in header.iter().zip(row) {
-                let mut spans = join_lines(name);
+                let (mut spans, mut urls) = join_lines(name);
                 spans.push(Span::styled(": ", self.base));
-                spans.extend(join_lines(&value));
-                self.emit(spans, "");
+                let (value_spans, value_urls) = join_lines(&value);
+                spans.extend(value_spans);
+                for url in value_urls {
+                    if !urls.contains(&url) {
+                        urls.push(url);
+                    }
+                }
+                self.emit_with_urls(spans, "", urls);
             }
         }
     }
@@ -372,7 +391,11 @@ impl Renderer<'_> {
         }
     }
 
-    fn emit(&mut self, mut spans: Spans, indent: &str) {
+    fn emit(&mut self, spans: Spans, indent: &str) {
+        self.emit_with_urls(spans, indent, Vec::new());
+    }
+
+    fn emit_with_urls(&mut self, mut spans: Spans, indent: &str, urls: Vec<String>) {
         let rest = format!("{}{indent}", self.prefix);
         let (first, outer) = match self.marker.take() {
             Some(marker) => {
@@ -384,7 +407,7 @@ impl Renderer<'_> {
             None => (rest.clone(), rest.clone()),
         };
         let copied = if self.quoted { "" } else { &outer };
-        self.push_wrapped(spans, &first, &rest, copied);
+        self.push_wrapped_with_urls(spans, &first, &rest, copied, &urls);
     }
 
     fn emit_code(&mut self, text: &str) {
@@ -394,7 +417,18 @@ impl Renderer<'_> {
     }
 
     fn push_wrapped(&mut self, spans: Spans, first: &str, rest: &str, copied: &str) {
-        let mut lines = wrap_mapped_with_copy_prefix(spans, self.width, first, rest, copied);
+        self.push_wrapped_with_urls(spans, first, rest, copied, &[]);
+    }
+
+    fn push_wrapped_with_urls(
+        &mut self,
+        spans: Spans,
+        first: &str,
+        rest: &str,
+        copied: &str,
+        urls: &[String],
+    ) {
+        let mut lines = wrap_mapped_with_copy_prefix_and_urls(spans, self.width, first, rest, copied, urls);
         if self.quoted {
             for mapped in &mut lines {
                 mapped.line.spans[0].style = DIM;
@@ -403,7 +437,11 @@ impl Renderer<'_> {
         self.lines.extend(lines);
     }
 
-    fn push_verbatim(&mut self, mut spans: Spans, copied: String) {
+    fn push_verbatim(&mut self, spans: Spans, copied: String) {
+        self.push_verbatim_with_urls(spans, copied, Vec::new());
+    }
+
+    fn push_verbatim_with_urls(&mut self, mut spans: Spans, copied: String, urls: Vec<String>) {
         let prefix_width = if copied.is_empty() {
             self.width
         } else {
@@ -420,13 +458,27 @@ impl Renderer<'_> {
                 continues_below: false,
                 leading: String::new(),
                 text: copied,
+                urls,
             },
         });
     }
 }
 
-fn join_lines(lines: &[Spans]) -> Spans {
-    lines.join(&Span::raw(" "))
+fn join_lines(lines: &[TableLine]) -> (Spans, Vec<String>) {
+    let mut spans = Vec::new();
+    let mut urls = Vec::new();
+    for (index, (line, line_urls)) in lines.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(" "));
+        }
+        spans.extend(line.iter().cloned());
+        for url in line_urls {
+            if !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+    }
+    (spans, urls)
 }
 
 fn spans_width(spans: &[Span<'_>]) -> usize {

@@ -838,6 +838,7 @@ struct LogicalLine {
     text: String,
     segments: Vec<LogicalSegment>,
     truncated_below: bool,
+    urls: Vec<String>,
 }
 
 fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
@@ -854,6 +855,7 @@ fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
                 text: String::new(),
                 segments: Vec::new(),
                 truncated_below: false,
+                urls: Vec::new(),
             });
         }
         let line = lines.last_mut().expect("a line was just started");
@@ -864,6 +866,11 @@ fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
         line.text.push_str(&copy.text);
         let end = line.text.width();
         line.truncated_below = copy.continues_below;
+        for url in &copy.urls {
+            if !line.urls.contains(url) {
+                line.urls.push(url.clone());
+            }
+        }
         line.segments.push(LogicalSegment {
             row,
             start,
@@ -881,6 +888,18 @@ fn visual_column(copy: &CopyText, logical_column: usize) -> usize {
     } else {
         logical_column + generated_width
     }
+}
+
+fn renderer_url(raw: &str, urls: &[String]) -> Option<String> {
+    urls.iter()
+        .filter(|url| raw.starts_with(url.as_str()))
+        .filter(|url| {
+            raw[url.len()..]
+                .chars()
+                .all(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}'))
+        })
+        .max_by_key(|url| url.len())
+        .cloned()
 }
 
 fn trim_url_end(mut url: &str) -> &str {
@@ -910,7 +929,8 @@ fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
             if line.truncated_below && found.end() == line.text.len() {
                 continue;
             }
-            let url = trim_url_end(found.as_str());
+            let raw = found.as_str();
+            let url = renderer_url(raw, &line.urls).unwrap_or_else(|| trim_url_end(raw).to_owned());
             if url.is_empty() || !url.is_ascii() {
                 continue;
             }
@@ -929,7 +949,7 @@ fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
                         row: segment.row,
                         from,
                         to,
-                        url: url.to_owned(),
+                        url: url.clone(),
                     });
                 }
             }
@@ -1487,6 +1507,7 @@ mod tests {
             continues_below: false,
             leading: String::new(),
             text: "  https://example.com".into(),
+            urls: Vec::new(),
         })];
         let ranges = hyperlink_ranges(&rows);
         assert_eq!(ranges[0].from, 4);
@@ -1564,6 +1585,31 @@ mod tests {
     }
 
     #[test]
+    fn markdown_links_keep_punctuation_that_is_part_of_the_destination() {
+        let url = "https://example.com/a.";
+        let rows: Vec<_> = markdown_mapped(&format!("[docs]({url})"), 20, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(!ranges.is_empty());
+        assert!(ranges.iter().all(|range| range.url == url));
+    }
+
+    #[test]
+    fn markdown_table_links_keep_their_exact_destination() {
+        let url = "https://example.com/a.";
+        let rows: Vec<_> =
+            markdown_mapped(&format!("| link |\n| --- |\n| [docs]({url}) |"), 80, Style::new())
+                .into_iter()
+                .map(|mapped| Some(mapped.copy))
+                .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(!ranges.is_empty());
+        assert!(ranges.iter().all(|range| range.url == url));
+    }
+
+    #[test]
     fn hyperlinks_do_not_include_markdown_closing_punctuation() {
         let rows: Vec<_> = wrap_mapped(
             vec![Span::raw("docs (https://example.com/a).".to_owned())],
@@ -1601,6 +1647,7 @@ mod tests {
                 continues_below: false,
                 leading: String::new(),
                 text: "abc".into(),
+                urls: Vec::new(),
             }),
         };
         let line = highlight_row(row, 0, usize::MAX);

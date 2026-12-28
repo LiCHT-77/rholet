@@ -63,6 +63,8 @@ pub struct CopyText {
     pub continues_below: bool,
     pub leading: String,
     pub text: String,
+    /// Link destinations supplied by the renderer for this logical line.
+    pub urls: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -76,6 +78,7 @@ struct CopyState {
     continuation: bool,
     leading: String,
     text: String,
+    urls: Vec<String>,
 }
 
 fn flush_wrapped(
@@ -95,6 +98,7 @@ fn flush_wrapped(
             continues_below: true,
             leading: std::mem::take(&mut copy.leading),
             text: std::mem::take(&mut copy.text),
+            urls: copy.urls.clone(),
         },
     });
 }
@@ -110,6 +114,17 @@ pub fn wrap_mapped_with_copy_prefix(
     rest: &str,
     copy_prefix: &str,
 ) -> Vec<MappedLine> {
+    wrap_mapped_with_copy_prefix_and_urls(spans, width, first, rest, copy_prefix, &[])
+}
+
+pub fn wrap_mapped_with_copy_prefix_and_urls(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    first: &str,
+    rest: &str,
+    copy_prefix: &str,
+    urls: &[String],
+) -> Vec<MappedLine> {
     debug_assert!(first.starts_with(copy_prefix));
     let width = width.max(first.width().max(rest.width()) + 2);
     let mut lines = Vec::new();
@@ -121,6 +136,7 @@ pub fn wrap_mapped_with_copy_prefix(
         continuation: false,
         leading: String::new(),
         text: copy_prefix.to_owned(),
+        urls: urls.to_vec(),
     };
     let mut fresh = true;
     for span in spans {
@@ -169,6 +185,7 @@ pub fn wrap_mapped_with_copy_prefix(
             continues_below: false,
             leading: copy.leading,
             text: copy.text,
+            urls: copy.urls,
         },
     });
     lines
