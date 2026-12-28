@@ -637,6 +637,57 @@ async fn external_plugins_replace_tools_providers_and_the_loop() {
 }
 
 #[tokio::test]
+async fn config_reload_restarts_plugins_with_the_new_configuration() {
+    let home = Home::new(r#"{"plugins":{"probe":{"path":"probe.ts","config":{"value":"before"}}}}"#).await;
+    fs::write(
+        home.path("config/rholet/probe.ts"),
+        r#"export default (rholet) => {
+          rholet.state.set("value", rholet.config.value);
+        }"#,
+    )
+    .unwrap();
+    let client = home.session().await;
+    let value = async || {
+        client.call("session.get", json!({})).await["state"]["plugin_state"]["probe"]["value"].clone()
+    };
+    eventually("the probe loads with the initial configuration", async || {
+        value().await == json!("before")
+    })
+    .await;
+
+    home.configure(r#"{"plugins":{"probe":{"path":"probe.ts","config":{"value":"after"}}}}"#);
+    client.call("config.reload", json!({})).await;
+
+    assert_eq!(value().await, json!("after"));
+    let probe = client
+        .call("plugin.list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["name"] == "probe")
+        .cloned()
+        .unwrap();
+    assert_eq!(probe["state"], json!("active"));
+
+    home.configure(
+        r#"{"plugins":{"probe":{"enabled":false,"path":"probe.ts","config":{"value":"disabled"}}}}"#,
+    );
+    client.call("config.reload", json!({})).await;
+    let probe = client
+        .call("plugin.list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["name"] == "probe")
+        .cloned()
+        .unwrap();
+    assert_eq!(probe["state"], json!("disabled"));
+    assert_eq!(value().await, json!("after"));
+}
+
+#[tokio::test]
 async fn exhausting_the_loop_step_limit_is_incomplete_instead_of_successful() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"agent-loop":{"config":{"max_steps":1}}}}"#,

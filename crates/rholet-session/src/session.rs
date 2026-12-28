@@ -17,7 +17,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -31,7 +31,7 @@ pub struct Session {
     pub config: Mutex<Arc<Config>>,
     pub specs: Mutex<BTreeMap<String, PluginSpec>>,
     pub registry: Mutex<Registry>,
-    pub host: OnceLock<PluginHost>,
+    pub host: Mutex<Option<PluginHost>>,
     pub loading: tokio::sync::Mutex<()>,
     pub turn: Mutex<Option<ActiveTurn>>,
     pub submissions: Mutex<(usize, CancellationToken)>,

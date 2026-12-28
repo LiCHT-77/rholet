@@ -28,7 +28,7 @@ const MAX_DETAIL_ROWS: usize = 16;
 const PREVIEW_ROWS: usize = 6;
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
-const KEYS: [(&str, &str); 16] = [
+const KEYS: [(&str, &str); 17] = [
     ("Enter", "send"),
     ("Alt+Enter, Ctrl+J", "new line"),
     ("Esc", "cancel the turn"),
@@ -39,6 +39,7 @@ const KEYS: [(&str, &str); 16] = [
     ("Ctrl+O", "show or hide full tool output"),
     ("Ctrl+S, /sessions", "open another session"),
     ("/model", "choose or set the model"),
+    ("/reload", "reload the configuration"),
     ("/new", "start another session here"),
     ("Tab", "complete a command"),
     ("Shift+Tab", "cycle effort"),
@@ -1892,6 +1893,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_calls_config_reload_and_reports_completion() {
+        let mut f = Fixture::new(50, 14).await;
+        f.type_text("/reload");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], json!("config.reload"));
+        f.server
+            .tx
+            .send(json!({"jsonrpc": "2.0", "id": request["id"], "result": null}).to_string())
+            .await
+            .unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        assert!(matches!(message, Message::Output(ref text) if text == "configuration reloaded"));
+        f.app.on_message(message);
+        assert!(f.screen().contains("configuration reloaded"));
+    }
+
+    #[tokio::test]
     async fn suspend_leaves_without_stopping_the_session() {
         let mut f = Fixture::new(50, 14).await;
         f.type_text("/suspend");
@@ -1917,7 +1936,7 @@ mod tests {
         assert!(f.screen().contains("→ /keys"));
         f.key(KeyCode::Up, KeyModifiers::NONE);
         f.key(KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(f.app.selected_suggestion(), 6);
+        assert_eq!(f.app.selected_suggestion(), 7);
         assert!(f.screen().contains("→ /zzz"));
         f.key(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(f.app.editor.text(), "/zzz ");
@@ -1933,10 +1952,10 @@ mod tests {
         f.app
             .on_message(Message::Commands(serde_json::from_value(commands).unwrap()));
         f.type_text("/");
-        for _ in 0..6 {
+        for _ in 0..7 {
             f.key(KeyCode::Down, KeyModifiers::NONE);
         }
-        assert_eq!(f.app.selected_suggestion(), 6);
+        assert_eq!(f.app.selected_suggestion(), 7);
         assert!(f.screen().contains("→ /zzz"));
     }
 
@@ -1958,6 +1977,7 @@ mod tests {
         let mut f = Fixture::new(60, 16).await;
         f.app.overlay = Some(Overlay::Help { scroll: 0 });
         assert!(!f.screen().contains("/quit"));
+        f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Down, KeyModifiers::NONE);

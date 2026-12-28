@@ -79,6 +79,11 @@ impl Session {
         });
     }
 
+    fn set_plugin_info_state(&self, mut plugin: PluginInfo, state: PluginState) {
+        plugin.state = state;
+        let _ = self.hub.commit(Event::PluginUpdated { plugin });
+    }
+
     pub fn available(&self) -> Vec<PluginSpec> {
         let config = self.config();
         let configured = |name: &str| {
@@ -94,9 +99,9 @@ impl Session {
             .collect()
     }
 
-    fn host(self: &Arc<Self>) -> OpResult<&PluginHost> {
-        if let Some(host) = self.host.get() {
-            return Ok(host);
+    fn host(self: &Arc<Self>) -> OpResult<PluginHost> {
+        if let Some(host) = self.host.lock().unwrap().as_ref() {
+            return Ok(host.clone());
         }
         let limits = self.config().limits.clone();
         let limits = Limits {
@@ -105,7 +110,12 @@ impl Session {
         };
         let cwd = self.hub.read(|s| s.meta.cwd.clone());
         let host = PluginHost::spawn(cwd.into(), limits, self.clone())?;
-        Ok(self.host.get_or_init(|| host))
+        let mut current = self.host.lock().unwrap();
+        if let Some(existing) = current.as_ref() {
+            return Ok(existing.clone());
+        }
+        *current = Some(host.clone());
+        Ok(host)
     }
 
     pub async fn activate(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
@@ -239,9 +249,91 @@ impl Session {
 
     async fn unload(&self, name: &str) {
         self.forget(name);
-        if let Some(host) = self.host.get() {
+        let host = self.host.lock().unwrap().as_ref().cloned();
+        if let Some(host) = host {
             let _ = host.unload(name).await;
         }
+    }
+
+    pub fn apply_config_defaults(&self) -> Result<(), String> {
+        let config = self.config();
+        let (model, effort) = self.hub.read(|s| {
+            (
+                if s.meta.model.is_none() {
+                    config.model.clone()
+                } else {
+                    None
+                },
+                if s.meta.effort.is_none() {
+                    config.effort.clone()
+                } else {
+                    None
+                },
+            )
+        });
+        if model.is_some() || effort.is_some() {
+            self.hub.commit(Event::SessionUpdated {
+                title: None,
+                model,
+                effort,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub async fn reload_config(self: &Arc<Self>) -> RpcResult<()> {
+        let submitting = self.submissions.lock().unwrap().0 > 0;
+        if submitting || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty()) {
+            return Err(ErrorObject::new(
+                ErrorObject::CONFLICT,
+                "wait for the current turn to finish before reloading the configuration",
+            ));
+        }
+        let before = self.hub.read(|s| s.plugins.clone());
+        let was_active: Vec<String> = before
+            .iter()
+            .filter(|plugin| plugin.state == PluginState::Active)
+            .map(|plugin| plugin.name.clone())
+            .collect();
+        {
+            let _loading = self.loading.lock().await;
+            self.refresh_catalog()
+                .map_err(|e| ErrorObject::internal(format!("{e:#}")))?;
+            for name in &was_active {
+                self.unload(name).await;
+            }
+            let config = self.config();
+            let specs: Vec<_> = self.specs.lock().unwrap().values().cloned().collect();
+            let catalog: std::collections::HashSet<_> =
+                specs.iter().map(|spec| spec.manifest.name.clone()).collect();
+            for spec in &specs {
+                let enabled = config
+                    .plugins
+                    .get(&spec.manifest.name)
+                    .is_none_or(|plugin| plugin.enabled);
+                self.set_plugin_state(
+                    spec,
+                    if enabled {
+                        PluginState::Inactive
+                    } else {
+                        PluginState::Disabled
+                    },
+                );
+            }
+            for plugin in before
+                .into_iter()
+                .filter(|plugin| was_active.contains(&plugin.name) && !catalog.contains(&plugin.name))
+            {
+                self.set_plugin_info_state(plugin, PluginState::Disabled);
+            }
+            self.host.lock().unwrap().take();
+        }
+        self.activate(|spec| {
+            spec.manifest.activate == Activate::Startup || was_active.contains(&spec.manifest.name)
+        })
+        .await;
+        self.apply_config_defaults().map_err(ErrorObject::internal)?;
+        Ok(())
     }
 
     pub async fn restart_plugin(self: &Arc<Self>, name: &str, enabled: bool) -> RpcResult<PluginInfo> {
@@ -299,8 +391,8 @@ impl Session {
             .handlers
             .get(handler)
             .ok_or_else(|| PluginError::new(format!("{} has no {handler} handler", entry.offer.name)))?;
-        self.host()?
-            .invoke_serialized(&entry.plugin, *id, args, cancel.child_token())
+        let host = self.host()?;
+        host.invoke_serialized(&entry.plugin, *id, args, cancel.child_token())
             .await
     }
 

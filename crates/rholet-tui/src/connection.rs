@@ -222,6 +222,17 @@ impl Connection {
         });
     }
 
+    pub fn reload_config(&self, rpc: &RpcClient) {
+        let (rpc, messages) = (rpc.clone(), self.messages.clone());
+        tokio::spawn(async move {
+            let message = match rpc.call::<Value>(methods::CONFIG_RELOAD, Empty {}).await {
+                Ok(_) => Message::Output("configuration reloaded".into()),
+                Err(e) => Message::Error(e.message),
+            };
+            let _ = messages.send(message);
+        });
+    }
+
     pub fn call(&self, rpc: &RpcClient, method: &'static str, params: Value) {
         let (rpc, messages) = (rpc.clone(), self.messages.clone());
         tokio::spawn(async move {

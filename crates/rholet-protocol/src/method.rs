@@ -14,6 +14,7 @@ pub mod session {
     pub const PROMPT: &str = "session.prompt";
     pub const CANCEL: &str = "session.cancel";
     pub const UPDATE: &str = "session.update";
+    pub const CONFIG_RELOAD: &str = "config.reload";
     pub const WAIT: &str = "session.wait";
     pub const SHUTDOWN: &str = "session.shutdown";
     pub const APPROVAL_LIST: &str = "approval.list";
@@ -45,6 +46,7 @@ pub mod session {
         PROMPT,
         CANCEL,
         UPDATE,
+        CONFIG_RELOAD,
         WAIT,
         SHUTDOWN,
         APPROVAL_LIST,

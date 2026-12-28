@@ -723,6 +723,13 @@ impl App {
                 self.take_input();
                 self.connection.list_sessions();
             }
+            (false, "/reload") => {
+                self.take_input();
+                match &self.link {
+                    Link::Up(rpc) => self.connection.reload_config(rpc),
+                    _ => self.say(NoticeLevel::Error, "not connected to the session".into()),
+                }
+            }
             (_, "/model") => {
                 self.take_input();
                 self.open_models();
@@ -987,6 +994,7 @@ impl App {
             ("keys", "Show the keyboard shortcuts"),
             ("new", "Start another session here"),
             ("quit", "Stop the session and leave"),
+            ("reload", "Reload the configuration"),
             ("sessions", "Open another session"),
             ("suspend", "Leave; the session goes on"),
         ];
