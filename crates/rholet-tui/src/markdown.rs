@@ -236,7 +236,7 @@ impl Renderer<'_> {
                 .flat_map(|(i, line)| &line.spans[if i == 0 { first_span } else { 0 }..])
                 .map(|span| span.content.as_ref())
                 .collect();
-            let url = plain(&link.url);
+            let url: std::sync::Arc<str> = plain(&link.url).into();
             let line_index = lines.len() - 1;
             if !url.is_empty() {
                 for (index, line) in lines.iter_mut().enumerate().take(line_index + 1).skip(first_line) {
@@ -254,12 +254,12 @@ impl Renderer<'_> {
             let line = lines.last_mut().expect("there is always a line");
             if label.is_empty() {
                 let start = spans_width(&line.spans);
-                line.spans.push(Span::styled(url.clone(), style));
+                line.spans.push(Span::styled(url.to_string(), style));
                 let end = spans_width(&line.spans);
                 if !url.is_empty() && start < end {
                     line.links.push(TextLink { start, end, url });
                 }
-            } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(&url) {
+            } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(url.as_ref()) {
                 let start = spans_width(&line.spans) + 2;
                 let end = start + url.width();
                 line.spans.push(Span::styled(format!(" ({url})"), DIM));

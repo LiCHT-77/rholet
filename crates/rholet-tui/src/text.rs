@@ -1,6 +1,6 @@
 use ratatui::text::{Line, Span};
 use regex::Regex;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -45,6 +45,8 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
                 out.push('\n');
                 column = 0;
             }
+            // Invisible tag characters are reserved for rholet's internal hyperlink markers.
+            '\u{e0000}'..='\u{e007f}' => {}
             c if c.is_control() => {}
             c => {
                 out.push(c);
@@ -92,7 +94,7 @@ fn detect_bare_links(spans: &[Span<'static>], supplied: &[TextLink]) -> Vec<Text
         detected.push(TextLink {
             start: raw_start,
             end: raw_start + url.width(),
-            url: url.to_owned(),
+            url: url.into(),
         });
     }
     detected
@@ -103,7 +105,7 @@ pub struct TextLink {
     /// Start and end are display columns within the accompanying text.
     pub start: usize,
     pub end: usize,
-    pub url: String,
+    pub url: Arc<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,7 +369,7 @@ mod tests {
             &[TextLink {
                 start,
                 end: start + url.len(),
-                url: url.to_owned(),
+                url: url.into(),
             }],
         );
         let fragments: String = lines
@@ -381,6 +383,21 @@ mod tests {
             })
             .collect();
         assert_eq!(fragments, url);
+    }
+
+    #[test]
+    fn wrapped_bare_link_rows_share_one_target_allocation() {
+        let url = "https://example.com/a/rather/long/path";
+        let lines = wrap_mapped(vec![Span::raw(format!("see {url} now"))], 12, "", "");
+        let urls: Vec<_> = lines
+            .iter()
+            .flat_map(|line| line.copy.links.iter().map(|link| &link.url))
+            .collect();
+        assert!(urls.len() > 1);
+        assert!(
+            urls.windows(2)
+                .all(|pair| std::sync::Arc::ptr_eq(pair[0], pair[1]))
+        );
     }
 
     #[test]
