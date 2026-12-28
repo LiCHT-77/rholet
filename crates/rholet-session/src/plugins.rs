@@ -120,6 +120,10 @@ impl Session {
 
     pub async fn activate(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
         let _reload = self.reload_lock.read().await;
+        self.activate_loads(wanted).await;
+    }
+
+    async fn activate_loads(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
         let missing = || {
             let mut specs = self.available();
             specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
@@ -398,7 +402,7 @@ impl Session {
             );
         }
         if enabled {
-            self.activate(|spec| spec.manifest.name == name).await;
+            self.activate_loads(|spec| spec.manifest.name == name).await;
         }
         self.hub
             .read(|s| s.plugins.iter().find(|p| p.name == name).cloned())
