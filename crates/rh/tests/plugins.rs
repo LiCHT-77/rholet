@@ -787,6 +787,13 @@ async fn config_reload_clears_only_config_derived_defaults_when_removed() {
     assert_eq!(meta().await["model"], json!("bench/two"));
     assert!(meta().await["effort"].is_null());
 
+    let id = client.session.id.clone();
+    home.ok(&["stop", id.as_str()]).await;
+    drop(client);
+    let client = home.attach(&id).await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+    assert!(meta().await["effort"].is_null());
+
     client.call("session.update", json!({"effort": "medium"})).await;
     client.call("config.reload", json!({})).await;
     assert_eq!(meta().await["effort"], json!("medium"));
