@@ -947,17 +947,35 @@ fn append_link_ranges(
     }
 }
 
+fn links_overlap(a: &TextLink, b: &TextLink) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn renderer_links(line: &LogicalLine) -> Vec<&TextLink> {
+    let mut selected = Vec::new();
+    for link in &line.links {
+        if link.url.is_empty() || !link.url.is_ascii() || !supported_link_target(&link.url) {
+            continue;
+        }
+        // Markdown is nested inside-out: an image inside a link is emitted before the
+        // surrounding link. When ranges overlap, the later outer range therefore wins.
+        selected.retain(|existing: &&TextLink| !links_overlap(existing, link));
+        selected.push(link);
+    }
+    selected
+}
+
 fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
     let mut ranges = Vec::new();
     for line in logical_lines(rows) {
+        let renderer_links = renderer_links(&line);
         for found in url_pattern().find_iter(&line.text) {
             if line.truncated_below && found.end() == line.text.len() {
                 continue;
             }
             let raw_start = line.text[..found.start()].width();
             let raw_end = raw_start + found.as_str().width();
-            let renderer_supplied = line
-                .links
+            let renderer_supplied = renderer_links
                 .iter()
                 .any(|link| link.start < raw_end && raw_start < link.end);
             if renderer_supplied {
@@ -969,10 +987,7 @@ fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
             }
             append_link_ranges(&mut ranges, &line, raw_start, raw_start + url.width(), url);
         }
-        for link in &line.links {
-            if link.url.is_empty() || !link.url.is_ascii() || !supported_link_target(&link.url) {
-                continue;
-            }
+        for link in renderer_links {
             append_link_ranges(&mut ranges, &line, link.start, link.end, &link.url);
         }
     }
@@ -1674,6 +1689,17 @@ mod tests {
         let ranges = hyperlink_ranges(&rows);
         assert!(ranges.iter().any(|range| range.url == outer));
         assert!(ranges.iter().all(|range| range.url != image));
+    }
+
+    #[test]
+    fn images_inside_relative_links_keep_their_exact_image_url() {
+        let image = "https://example.com/image.";
+        let rows: Vec<_> = markdown_mapped(&format!("[![alt]({image})](relative/page)"), 120, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges = hyperlink_ranges(&rows);
+        assert!(ranges.iter().any(|range| range.url == image));
     }
 
     #[test]

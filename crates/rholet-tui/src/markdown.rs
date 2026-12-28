@@ -170,12 +170,12 @@ impl Renderer<'_> {
             links: Vec::new(),
         }];
         for child in node.children() {
-            self.inline(child, style, 0, false, &mut lines);
+            self.inline(child, style, 0, &mut lines);
         }
         lines
     }
 
-    fn inline(&self, node: Node<'_>, style: Style, depth: usize, in_link: bool, lines: &mut Vec<InlineLine>) {
+    fn inline(&self, node: Node<'_>, style: Style, depth: usize, lines: &mut Vec<InlineLine>) {
         let mut push = |text: &str, style: Style| {
             // Entities such as `&#27;` can bring control characters back.
             let text = plain(text).replace('\n', " ");
@@ -226,9 +226,8 @@ impl Renderer<'_> {
         }
         let (first_line, first_span) = (lines.len() - 1, lines.last().map_or(0, |line| line.spans.len()));
         let first_width = lines.last().map_or(0, |line| spans_width(&line.spans));
-        let child_in_link = in_link || matches!(data.value, NodeValue::Link(_));
         for child in node.children() {
-            self.inline(child, style, depth + 1, child_in_link, lines);
+            self.inline(child, style, depth + 1, lines);
         }
         if let NodeValue::Link(link) | NodeValue::Image(link) = &data.value {
             let label: String = lines[first_line..]
@@ -240,7 +239,7 @@ impl Renderer<'_> {
             let url = plain(&link.url);
             let line_index = lines.len() - 1;
             let line = lines.last_mut().expect("there is always a line");
-            if !in_link && !url.is_empty() && first_line == line_index {
+            if !url.is_empty() && first_line == line_index {
                 let end = spans_width(&line.spans);
                 if first_width < end {
                     line.links.push(TextLink {
@@ -254,16 +253,14 @@ impl Renderer<'_> {
                 let start = spans_width(&line.spans);
                 line.spans.push(Span::styled(url.clone(), style));
                 let end = spans_width(&line.spans);
-                if !in_link && !url.is_empty() && start < end {
+                if !url.is_empty() && start < end {
                     line.links.push(TextLink { start, end, url });
                 }
             } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(&url) {
                 let start = spans_width(&line.spans) + 2;
                 let end = start + url.width();
                 line.spans.push(Span::styled(format!(" ({url})"), DIM));
-                if !in_link {
-                    line.links.push(TextLink { start, end, url });
-                }
+                line.links.push(TextLink { start, end, url });
             }
         }
     }
