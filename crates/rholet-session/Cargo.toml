@@ -17,6 +17,7 @@ rholet-mcp.workspace = true
 rholet-plugin.workspace = true
 rholet-protocol.workspace = true
 rholet-store.workspace = true
+rquickjs.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

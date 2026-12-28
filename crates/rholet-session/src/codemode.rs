@@ -1,0 +1,1130 @@
+use crate::{session::Session, tools::ToolCall};
+use rholet_plugin::{PluginError, host::OpResult};
+use rholet_protocol::{Block, CallId};
+use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value as JsValue};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+const PRELUDE: &str = include_str!("codemode_prelude.js");
+const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+const STACK_SIZE: usize = 512 * 1024;
+const THREAD_STACK: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+const CHARS_PER_TOKEN: usize = 4;
+const WAIT_SLICE: Duration = Duration::from_millis(20);
+const MAX_TIMEOUT_MS: u64 = i32::MAX as u64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Options {
+    max_output_tokens: Option<usize>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Clone)]
+struct CodemodeTool {
+    name: String,
+    js_name: String,
+    description: String,
+    parameters: Value,
+}
+
+#[derive(Clone, Debug)]
+enum OutputItem {
+    Text { text: String, console: bool },
+    Image { data: String, mime_type: String },
+}
+
+#[derive(Clone, Debug)]
+enum VmEvent {
+    Output(OutputItem),
+    Call {
+        target: String,
+        id: u32,
+        name: String,
+        args: Option<String>,
+    },
+    Done {
+        ok: bool,
+        payload: Option<String>,
+        writes: Option<String>,
+    },
+}
+
+struct ToolRequest {
+    id: u32,
+    name: String,
+    args: Option<String>,
+    reply: std::sync::mpsc::Sender<ToolResponse>,
+}
+
+struct ToolResponse {
+    id: u32,
+    result: Result<Option<String>, String>,
+}
+
+struct Done {
+    ok: bool,
+    payload: Option<String>,
+    writes: Option<String>,
+}
+
+struct WorkerOutcome {
+    done: Option<Done>,
+    error: Option<String>,
+    output: Vec<OutputItem>,
+    wall_time: Duration,
+}
+
+fn error_text(error: impl ToString) -> String {
+    error.to_string()
+}
+
+fn js_string(value: &JsValue) -> rquickjs::Result<Option<String>> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let Some(string) = value.as_string() else {
+        return Err(rquickjs::Error::Unknown);
+    };
+    string.to_string().map(Some)
+}
+
+fn js_error_text(value: &JsValue) -> String {
+    if let Ok(Some(text)) = js_string(value) {
+        return text;
+    }
+    if let Some(object) = value.as_object() {
+        let read = |key: &str| -> Option<String> {
+            let value = object.get::<_, JsValue>(key).ok()?;
+            js_string(&value).ok().flatten()
+        };
+        if let Some(stack) = read("stack").filter(|stack| !stack.trim().is_empty()) {
+            return stack;
+        }
+        let name = read("name").unwrap_or_else(|| "Error".into());
+        if let Some(message) = read("message").filter(|message| !message.trim().is_empty()) {
+            return format!("{name}: {message}");
+        }
+        return name;
+    }
+    "a queued job threw an exception".into()
+}
+
+fn take_string(value: &JsValue, what: &str) -> rquickjs::Result<String> {
+    js_string(value)?
+        .ok_or(rquickjs::Error::Unknown)
+        .map_err(|error| {
+            tracing::warn!("codemode bridge expected {what}: {error}");
+            rquickjs::Error::Unknown
+        })
+}
+
+fn install_bridge<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    events: Rc<RefCell<Vec<VmEvent>>>,
+) -> rquickjs::Result<Function<'js>> {
+    Function::new(
+        ctx.clone(),
+        move |kind: String, a: JsValue, b: JsValue, c: JsValue| {
+            let event = match kind.as_str() {
+                "output" => {
+                    let kind = take_string(&a, "an output kind")?;
+                    let data = take_string(&b, "output data")?;
+                    let item = match kind.as_str() {
+                        "image" => OutputItem::Image {
+                            data,
+                            mime_type: take_string(&c, "an image type")?,
+                        },
+                        "console" => OutputItem::Text {
+                            text: data,
+                            console: true,
+                        },
+                        _ => OutputItem::Text {
+                            text: data,
+                            console: false,
+                        },
+                    };
+                    VmEvent::Output(item)
+                }
+                "call" | "global" => VmEvent::Call {
+                    target: kind.clone(),
+                    id: a.as_number().unwrap_or_default() as u32,
+                    name: take_string(&b, "a call name")?,
+                    args: js_string(&c)?,
+                },
+                "done" => VmEvent::Done {
+                    ok: a.as_bool().unwrap_or(false),
+                    payload: js_string(&b)?,
+                    writes: js_string(&c)?,
+                },
+                _ => return Err(rquickjs::Error::Unknown),
+            };
+            events.borrow_mut().push(event);
+            Ok(())
+        },
+    )
+}
+
+fn identifier(name: &str) -> String {
+    let mut out = String::new();
+    for char in name.chars() {
+        let valid = if out.is_empty() {
+            char.is_ascii_alphabetic() || char == '_' || char == '$'
+        } else {
+            char.is_ascii_alphanumeric() || char == '_' || char == '$'
+        };
+        out.push(if valid { char } else { '_' });
+    }
+    if out.is_empty() { "_".into() } else { out }
+}
+
+fn comparable(name: &str) -> String {
+    name.chars()
+        .filter(|char| char.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn first_sentence(text: &str) -> &str {
+    let end = text
+        .find(['.', '!', '?', '\n'])
+        .map(|index| index + 1)
+        .unwrap_or(text.len());
+    text[..end].trim()
+}
+
+fn resolve_ref<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Value {
+    if depth > 4 {
+        return schema;
+    }
+    let Some(reference) = schema["$ref"].as_str() else {
+        return schema;
+    };
+    let Some(path) = reference.strip_prefix('#') else {
+        return schema;
+    };
+    let mut current = root;
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        current = &current[part.replace("~1", "/").replace("~0", "~")];
+    }
+    resolve_ref(current, root, depth + 1)
+}
+
+fn ts_type(schema: &Value, root: &Value, depth: usize) -> String {
+    if depth > 3 {
+        return "unknown".into();
+    }
+    let schema = resolve_ref(schema, root, 0);
+    if let Some(values) = schema["enum"].as_array() {
+        return values
+            .iter()
+            .map(|value| match value {
+                Value::String(text) => json!(text).to_string(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    for union in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema[union].as_array() {
+            return variants
+                .iter()
+                .map(|variant| ts_type(variant, root, depth + 1))
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
+    }
+    match schema["type"].as_str() {
+        Some("string") => "string".into(),
+        Some("number") | Some("integer") => "number".into(),
+        Some("boolean") => "boolean".into(),
+        Some("null") => "null".into(),
+        Some("array") => format!("{}[]", ts_type(&schema["items"], root, depth + 1)),
+        Some("object") => {
+            let mut fields = Vec::new();
+            if let Some(properties) = schema["properties"].as_object() {
+                let required: HashSet<&str> = schema["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                for (name, property) in properties.iter().take(12) {
+                    let optional = if required.contains(name.as_str()) { "" } else { "?" };
+                    let comment = property["description"]
+                        .as_str()
+                        .map(|text| format!(" /* {} */", first_sentence(text).replace("*/", "* /")))
+                        .unwrap_or_default();
+                    fields.push(format!(
+                        "{name}{optional}: {}{comment}",
+                        ts_type(property, root, depth + 1)
+                    ));
+                }
+            }
+            if fields.is_empty() {
+                "Record<string, unknown>".into()
+            } else {
+                format!("{{ {} }}", fields.join("; "))
+            }
+        }
+        _ => "unknown".into(),
+    }
+}
+
+fn declaration(tool: &CodemodeTool, full: bool) -> String {
+    let description = if full {
+        tool.description.trim()
+    } else {
+        first_sentence(tool.description.trim())
+    };
+    let input = ts_type(&tool.parameters, &tool.parameters, 0);
+    format!(
+        "{}{}declare function {}(input: {}): Promise<unknown>;",
+        if description.is_empty() {
+            String::new()
+        } else {
+            format!("{description}\n\n")
+        },
+        if tool.js_name == tool.name {
+            String::new()
+        } else {
+            format!("// tool name: {}\n", tool.name)
+        },
+        tool.js_name,
+        input
+    )
+}
+
+fn namespace_of(name: &str) -> Option<String> {
+    let mut parts = name.split("__");
+    match (parts.next(), parts.next()) {
+        (Some("mcp"), Some(server)) if !server.is_empty() => Some(format!("mcp__{server}")),
+        _ => None,
+    }
+}
+
+fn search_score(query: &str, text: &str) -> usize {
+    let query = query.to_lowercase();
+    let text = text.to_lowercase();
+    if query.is_empty() {
+        return 0;
+    }
+    let mut score = if text.contains(&query) { 20 } else { 0 };
+    for word in query.split_whitespace() {
+        if text.contains(word) {
+            score += 5 + word.len().min(8);
+        }
+    }
+    score
+}
+
+fn search_tools(tools: &[CodemodeTool], query: &str, limit: usize, namespace: Option<&str>) -> Vec<Value> {
+    let mut scored: Vec<_> = tools
+        .iter()
+        .filter(|tool| {
+            namespace.is_none_or(|namespace| {
+                namespace_of(&tool.name).is_some_and(|found| comparable(&found) == comparable(namespace))
+            })
+        })
+        .map(|tool| {
+            (
+                search_score(query, &format!("{} {}", tool.name, tool.description)),
+                tool,
+            )
+        })
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    scored.sort_by(|(a, left), (b, right)| b.cmp(a).then_with(|| left.name.cmp(&right.name)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, tool)| json!({"name": tool.js_name, "description": declaration(tool, false)}))
+        .collect()
+}
+
+fn find_tool<'a>(tools: &'a [CodemodeTool], name: &str) -> Option<&'a CodemodeTool> {
+    if let Some(tool) = tools
+        .iter()
+        .find(|tool| tool.js_name == name || tool.name == name)
+    {
+        return Some(tool);
+    }
+    let wanted = comparable(name);
+    let mut matches = tools
+        .iter()
+        .filter(|tool| comparable(&tool.name) == wanted || comparable(&tool.js_name) == wanted);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn namespace_answer(tools: &[CodemodeTool], namespace: &str) -> Option<String> {
+    let wanted = comparable(namespace);
+    let found: Vec<_> = tools
+        .iter()
+        .filter(|tool| {
+            namespace_of(&tool.name).is_some_and(|name| {
+                comparable(&name) == wanted || comparable(name.trim_start_matches("mcp__")) == wanted
+            })
+        })
+        .collect();
+    if found.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!("namespace {namespace}")];
+    for tool in found {
+        lines.push(format!(
+            "- `{}`: {}",
+            tool.js_name,
+            first_sentence(&tool.description)
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+fn api_answer(tools: &[CodemodeTool], args: &[Value]) -> Result<Value, String> {
+    let mut flat = Vec::new();
+    for arg in args {
+        if let Value::Array(inner) = arg {
+            flat.extend(inner.iter().cloned());
+        } else {
+            flat.push(arg.clone());
+        }
+    }
+    if flat.is_empty() {
+        return Err("api() expects at least one namespace, tool name, or search object".into());
+    }
+    let mut answers = Vec::new();
+    for arg in flat {
+        let answer = match &arg {
+            Value::String(name) => {
+                if let Some(tool) = find_tool(tools, name) {
+                    declaration(tool, true)
+                } else if let Some(namespace) = namespace_answer(tools, name) {
+                    namespace
+                } else {
+                    let results = search_tools(tools, name, 6, None);
+                    if results.is_empty() {
+                        format!("no tools match {name:?}")
+                    } else {
+                        results
+                            .iter()
+                            .map(|hit| {
+                                format!(
+                                    "- `{}`: {}",
+                                    hit["name"].as_str().unwrap(),
+                                    hit["description"].as_str().unwrap()
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                }
+            }
+            Value::Object(object) => {
+                let query = object["query"].as_str().unwrap_or_default();
+                let namespace = object["namespace"].as_str();
+                let limit = object["limit"].as_u64().unwrap_or(6).clamp(1, 20) as usize;
+                if query.is_empty() && namespace.is_none() {
+                    return Err("an api() object needs query or namespace".into());
+                }
+                if query.is_empty() {
+                    namespace_answer(tools, namespace.unwrap_or_default()).unwrap_or_else(|| {
+                        format!("no namespace matches {:?}", namespace.unwrap_or_default())
+                    })
+                } else {
+                    let results = search_tools(tools, query, limit, namespace);
+                    if results.is_empty() {
+                        format!("no tools match {query:?}")
+                    } else {
+                        let mut text = Vec::new();
+                        for hit in results.iter().take(2) {
+                            if let Some(tool) = find_tool(tools, hit["name"].as_str().unwrap_or_default()) {
+                                text.push(declaration(tool, false));
+                            }
+                        }
+                        for hit in results.iter().skip(2) {
+                            text.push(format!(
+                                "- `{}`: {}",
+                                hit["name"].as_str().unwrap(),
+                                hit["description"].as_str().unwrap()
+                            ));
+                        }
+                        text.join("\n\n")
+                    }
+                }
+            }
+            _ => return Err("api() arguments must be strings or objects".into()),
+        };
+        answers.push(answer);
+    }
+    Ok(Value::String(answers.join("\n\n")))
+}
+
+fn execute_global(name: &str, args_json: Option<&str>, tools: &[CodemodeTool]) -> Result<Value, String> {
+    let args: Vec<Value> = match args_json {
+        Some(json) => {
+            serde_json::from_str(json).map_err(|_| "the global arguments are not valid JSON".to_owned())?
+        }
+        None => Vec::new(),
+    };
+    match name {
+        "api" => api_answer(tools, &args),
+        "searchTools" => {
+            let query = args.first().and_then(Value::as_str).unwrap_or_default();
+            let options = args.get(1);
+            let limit = options
+                .and_then(|value| value["limit"].as_u64())
+                .unwrap_or(8)
+                .clamp(1, 50) as usize;
+            let namespace = options.and_then(|value| value["namespace"].as_str());
+            Ok(json!(search_tools(tools, query, limit, namespace)))
+        }
+        "describeTool" => {
+            let name = args.first().and_then(Value::as_str).unwrap_or_default();
+            Ok(find_tool(tools, name)
+                .map(|tool| Value::String(declaration(tool, true)))
+                .unwrap_or(Value::Null))
+        }
+        "describeNamespace" => {
+            let name = args.first().and_then(Value::as_str).unwrap_or_default();
+            let wanted = comparable(name);
+            let members: Vec<Value> = tools
+                .iter()
+                .filter(|tool| {
+                    namespace_of(&tool.name).is_some_and(|namespace| {
+                        comparable(&namespace) == wanted
+                            || comparable(namespace.trim_start_matches("mcp__")) == wanted
+                    })
+                })
+                .map(|tool| Value::String(tool.js_name.clone()))
+                .collect();
+            Ok(if members.is_empty() {
+                Value::Null
+            } else {
+                json!({"name": name, "tools": members})
+            })
+        }
+        _ => Err(format!("Unknown global {name:?}")),
+    }
+}
+
+fn split_options(script: &str) -> Result<(String, Options), String> {
+    if script.trim().is_empty() {
+        return Err("expected JavaScript source text".into());
+    }
+    if let Some((index, _)) = script
+        .lines()
+        .enumerate()
+        .skip(1)
+        .find(|(_, line)| line.trim_start().starts_with("// @options:"))
+    {
+        return Err(format!(
+            "a codemode options line must be the first line; found one on line {}",
+            index + 1
+        ));
+    }
+    let first_end = script.find('\n').unwrap_or(script.len());
+    let first = script[..first_end].trim_end_matches('\r');
+    let trimmed = first.trim_start();
+    if let Some(options) = trimmed.strip_prefix("// @options:") {
+        let options: Options = serde_json::from_str(options.trim())
+            .map_err(|error| format!("invalid codemode options: {error}"))?;
+        if options
+            .timeout_ms
+            .is_some_and(|timeout| timeout == 0 || timeout > MAX_TIMEOUT_MS)
+        {
+            return Err(format!(
+                "codemode timeout_ms must be a positive integer up to {MAX_TIMEOUT_MS}"
+            ));
+        }
+        let code = script[first_end..].to_owned();
+        if code.trim().is_empty() {
+            return Err("the codemode options line must be followed by JavaScript source".into());
+        }
+        return Ok((code, options));
+    }
+    Ok((
+        script.to_owned(),
+        Options {
+            max_output_tokens: None,
+            timeout_ms: None,
+        },
+    ))
+}
+
+fn serialize_store(store: &Value) -> Map<String, Value> {
+    let mut serialized = Map::new();
+    for (key, value) in store.as_object().into_iter().flatten() {
+        serialized.insert(key.clone(), Value::String(value.to_string()));
+    }
+    serialized
+}
+
+fn content_value(content: &[Block]) -> Value {
+    if let [Block::Text { text }] = content {
+        return Value::String(text.clone());
+    }
+    Value::Array(
+        content
+            .iter()
+            .map(|block| match block {
+                Block::Text { text } => json!({"type": "text", "text": text}),
+                Block::Image { media_type, data } => {
+                    json!({"type": "image", "mimeType": media_type, "data": data})
+                }
+                Block::Thinking { text, .. } => json!({"type": "text", "text": text}),
+                Block::ToolCall { name, input, .. } => {
+                    json!({"type": "tool_call", "name": name, "input": input})
+                }
+            })
+            .collect(),
+    )
+}
+
+fn content_error(content: &[Block]) -> String {
+    let text: Vec<_> = content
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if text.is_empty() {
+        serde_json::to_string(&content_value(content)).unwrap_or_else(|_| "the tool failed".into())
+    } else {
+        text.join("\n")
+    }
+}
+
+fn truncate_middle(text: &mut String, max_chars: usize) {
+    if text.chars().count() <= max_chars {
+        return;
+    }
+    let omitted = text.chars().count() - max_chars;
+    let keep = max_chars.saturating_sub(80) / 2;
+    let head: String = text.chars().take(keep).collect();
+    let tail: String = text.chars().skip(text.chars().count() - keep).collect();
+    *text = format!("{head}\n(... {omitted} characters omitted ...)\n{tail}");
+}
+
+fn error_from_json(json: Option<&str>) -> String {
+    let Some(json) = json else {
+        return "the script failed".into();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(json) else {
+        return json.to_owned();
+    };
+    value["stack"]
+        .as_str()
+        .or_else(|| value["message"].as_str())
+        .unwrap_or(json)
+        .to_owned()
+}
+
+fn format_result(outcome: WorkerOutcome, max_output_chars: usize) -> Value {
+    let returned = done_value(&outcome);
+    let mut output = outcome.output;
+    if let Some(value) = returned {
+        output.push(OutputItem::Text {
+            text: value,
+            console: false,
+        });
+    }
+    let success = outcome.error.is_none() && outcome.done.as_ref().is_some_and(|done| done.ok);
+    let mut body = format!(
+        "Script {} in {:.2}s",
+        if success { "completed" } else { "failed" },
+        outcome.wall_time.as_secs_f32()
+    );
+    if let Some(error) = outcome.error.as_deref() {
+        body.push_str("\nScript error: ");
+        body.push_str(error);
+    } else if let Some(done) = &outcome.done
+        && !done.ok
+    {
+        body.push_str("\nScript error: ");
+        body.push_str(&error_from_json(done.payload.as_deref()));
+    } else if outcome.done.is_none() {
+        body.push_str("\nScript error: the sandbox ended before the script finished");
+    }
+
+    let texts: Vec<_> = output
+        .iter()
+        .filter_map(|item| match item {
+            OutputItem::Text { text, console: false } => Some(text),
+            _ => None,
+        })
+        .collect();
+    if texts.is_empty() {
+        body.push_str("\n(no output)");
+    } else {
+        for (index, text) in texts.iter().enumerate() {
+            body.push('\n');
+            if texts.len() > 1 {
+                body.push_str(&format!("\n==> text {}/{} <==\n", index + 1, texts.len()));
+            }
+            body.push_str(text);
+        }
+    }
+    let console: Vec<_> = output
+        .iter()
+        .filter_map(|item| match item {
+            OutputItem::Text { text, console: true } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !console.is_empty() {
+        body.push_str("\n<console_output>\n");
+        body.push_str(&console.join("\n"));
+        body.push_str("\n</console_output>");
+    }
+    truncate_middle(&mut body, max_output_chars);
+    let mut blocks = vec![Block::Text { text: body }];
+    blocks.extend(output.into_iter().filter_map(|item| match item {
+        OutputItem::Image { data, mime_type } => Some(Block::Image {
+            media_type: mime_type,
+            data,
+        }),
+        _ => None,
+    }));
+    json!({"content": blocks, "is_error": !success})
+}
+
+fn done_value(outcome: &WorkerOutcome) -> Option<String> {
+    let done = outcome.done.as_ref().filter(|done| done.ok)?;
+    let payload = done.payload.as_deref()?;
+    let value = serde_json::from_str::<Value>(payload).ok()?;
+    Some(match value {
+        Value::String(text) => text,
+        other => other.to_string(),
+    })
+}
+
+fn apply_store_writes(session: &Session, plugin: &str, done: Option<&Done>) -> OpResult<()> {
+    let Some(writes) = done
+        .filter(|done| done.ok)
+        .and_then(|done| done.writes.as_deref())
+    else {
+        return Ok(());
+    };
+    let entries: Vec<Value> = serde_json::from_str(writes).map_err(PluginError::from)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut writes = Vec::new();
+    for entry in entries {
+        let pair = entry
+            .as_array()
+            .ok_or_else(|| PluginError::new("malformed codemode store write"))?;
+        let key = pair
+            .first()
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| PluginError::new("malformed codemode store key"))?
+            .to_owned();
+        if pair.len() == 1 {
+            writes.push((key, None));
+        } else {
+            let json = pair.get(1).and_then(Value::as_str).unwrap_or("null");
+            writes.push((key, Some(serde_json::from_str(json).map_err(PluginError::from)?)));
+        }
+    }
+    session
+        .hub
+        .commit_if(|state| {
+            let current = state
+                .plugin_state
+                .get(plugin)
+                .and_then(|plugin| plugin.get("store"))
+                .unwrap_or(&Value::Null);
+            let mut store = current.as_object().cloned().unwrap_or_default();
+            for (key, value) in writes {
+                match value {
+                    Some(value) => {
+                        store.insert(key, value);
+                    }
+                    None => {
+                        store.remove(&key);
+                    }
+                }
+            }
+            let value = Value::Object(store);
+            (current != &value).then(|| rholet_protocol::Event::PluginStateChanged {
+                plugin: plugin.into(),
+                key: "store".into(),
+                value,
+            })
+        })
+        .map_err(PluginError::new)?;
+    Ok(())
+}
+
+fn parse_tools(value: Value) -> Vec<CodemodeTool> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool["name"] != "codemode")
+        .map(|tool| {
+            let name = tool["name"].as_str().unwrap_or_default().to_owned();
+            CodemodeTool {
+                js_name: identifier(&name),
+                name,
+                description: tool["description"].as_str().unwrap_or_default().to_owned(),
+                parameters: tool["parameters"].clone(),
+            }
+        })
+        .collect()
+}
+
+fn host_interrupt_error(error: String, cancel: &CancellationToken, timeout: Duration) -> String {
+    if !error.contains("interrupted") {
+        return error;
+    }
+    if cancel.is_cancelled() {
+        "cancelled by the user".into()
+    } else {
+        format!("the script timed out after {} ms", timeout.as_millis())
+    }
+}
+
+struct WorkerConfig {
+    code: String,
+    tools: Vec<CodemodeTool>,
+    tools_json: String,
+    globals_json: String,
+    store_json: String,
+    calls: mpsc::UnboundedSender<ToolRequest>,
+    cancel: CancellationToken,
+    timeout: Duration,
+}
+
+fn run_worker(config: WorkerConfig) -> WorkerOutcome {
+    let WorkerConfig {
+        code,
+        tools,
+        tools_json,
+        globals_json,
+        store_json,
+        calls,
+        cancel,
+        timeout,
+    } = config;
+    let started = Instant::now();
+    let mut output = Vec::new();
+    let fail = |error: String| WorkerOutcome {
+        done: None,
+        error: Some(error),
+        output: output.clone(),
+        wall_time: started.elapsed(),
+    };
+    let runtime = match Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => return fail(error_text(error)),
+    };
+    runtime.set_memory_limit(MEMORY_LIMIT);
+    runtime.set_max_stack_size(STACK_SIZE);
+    let deadline = started + timeout;
+    let interrupt_cancel = cancel.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        interrupt_cancel.is_cancelled() || Instant::now() >= deadline
+    })));
+    let context = match Context::full(&runtime) {
+        Ok(context) => context,
+        Err(error) => return fail(error_text(error)),
+    };
+    context.with(|ctx| {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let inner = (|| -> Result<(Function, Function, Function), String> {
+            let bridge = install_bridge(&ctx, events.clone()).map_err(error_text)?;
+            let prelude: Function = ctx.eval(PRELUDE).catch(&ctx).map_err(error_text)?;
+            let api: Object = prelude
+                .call((bridge, tools_json, globals_json, store_json, "[]"))
+                .catch(&ctx)
+                .map_err(error_text)?;
+            Ok((
+                api.get("settle").map_err(error_text)?,
+                api.get("run").map_err(error_text)?,
+                api.get("stalled").map_err(error_text)?,
+            ))
+        })();
+        let (settle, run, stalled) = match inner {
+            Ok(functions) => functions,
+            Err(error) => {
+                return WorkerOutcome {
+                    done: None,
+                    error: Some(error),
+                    output,
+                    wall_time: started.elapsed(),
+                };
+            }
+        };
+        let source = format!("(async () => {{{code}\n}})");
+        let user: JsValue = match ctx.eval(source).catch(&ctx) {
+            Ok(user) => user,
+            Err(error) => {
+                return WorkerOutcome {
+                    done: None,
+                    error: Some(error_text(error)),
+                    output,
+                    wall_time: started.elapsed(),
+                };
+            }
+        };
+        if let Err(error) = run.call::<_, ()>((user,)).catch(&ctx) {
+            return WorkerOutcome {
+                done: None,
+                error: Some(host_interrupt_error(error_text(error), &cancel, timeout)),
+                output,
+                wall_time: started.elapsed(),
+            };
+        }
+
+        let (responses_tx, responses) = std::sync::mpsc::channel();
+        let mut pending = HashSet::new();
+        let mut done = None;
+        let mut engine_error = None;
+        loop {
+            let mut settled_global = false;
+            if let Err(error) = ctx.drain_jobs() {
+                let text = match error.into_value(&ctx) {
+                    Ok(value) => js_error_text(&value),
+                    Err(_) => "a queued job threw an exception".into(),
+                };
+                engine_error = Some(host_interrupt_error(text, &cancel, timeout));
+                break;
+            }
+            for event in std::mem::take(&mut *events.borrow_mut()) {
+                match event {
+                    VmEvent::Output(item) => output.push(item),
+                    VmEvent::Done { ok, payload, writes } => {
+                        let interrupted = payload.as_deref().is_some_and(|payload| payload.contains("interrupted"));
+                        let payload = if !ok && interrupted && cancel.is_cancelled() {
+                            Some(json!({"name": "Error", "message": "cancelled by the user"}).to_string())
+                        } else if !ok && interrupted {
+                            Some(json!({"name": "Error", "message": format!("the script timed out after {} ms", timeout.as_millis())}).to_string())
+                        } else {
+                            payload
+                        };
+                        done = Some(Done { ok, payload, writes });
+                    }
+                    VmEvent::Call { target, id, name, args } => {
+                        if target == "global" {
+                            let result = execute_global(&name, args.as_deref(), &tools);
+                            let (ok, payload) = match result {
+                                Ok(value) => (true, Some(value.to_string())),
+                                Err(error) => (false, Some(error)),
+                            };
+                            let none: Option<String> = None;
+                            if let Err(error) = settle.call::<_, ()>((id, ok, payload, none)).catch(&ctx) {
+                                engine_error = Some(error_text(error));
+                                break;
+                            }
+                            settled_global = true;
+                        } else {
+                            pending.insert(id);
+                            let request = ToolRequest {
+                                id,
+                                name,
+                                args,
+                                reply: responses_tx.clone(),
+                            };
+                            if calls.send(request).is_err() {
+                                pending.remove(&id);
+                                engine_error = Some("the session stopped while the script was starting a tool".into());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if done.is_some() || engine_error.is_some() {
+                break;
+            }
+            if settled_global {
+                continue;
+            }
+            if pending.is_empty() {
+                match stalled.call::<_, bool>(()).catch(&ctx) {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        engine_error = Some("the script ended without reporting its result".into());
+                        break;
+                    }
+                    Err(error) => {
+                        engine_error = Some(error_text(error));
+                        break;
+                    }
+                }
+            }
+            if cancel.is_cancelled() {
+                engine_error = Some("cancelled by the user".into());
+                break;
+            }
+            if Instant::now() >= deadline {
+                cancel.cancel();
+                engine_error = Some(format!("the script timed out after {} ms", timeout.as_millis()));
+                break;
+            }
+            match responses.recv_timeout(WAIT_SLICE) {
+                Ok(response) => {
+                    pending.remove(&response.id);
+                    let (ok, payload) = match response.result {
+                        Ok(payload) => (true, payload),
+                        Err(error) => (false, Some(error)),
+                    };
+                    let none: Option<String> = None;
+                    if let Err(error) = settle.call::<_, ()>((response.id, ok, payload, none)).catch(&ctx) {
+                        engine_error = Some(error_text(error));
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    engine_error = Some("the session stopped while tool calls were running".into());
+                    break;
+                }
+            }
+        }
+        WorkerOutcome {
+            done,
+            error: engine_error,
+            output,
+            wall_time: started.elapsed(),
+        }
+    })
+}
+
+async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpResult<Value> {
+    let (code, options) = split_options(&script).map_err(PluginError::new)?;
+    let tools = parse_tools(session.tool_definitions());
+    let max_output_chars = options
+        .max_output_tokens
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+        .saturating_mul(CHARS_PER_TOKEN);
+    let store = session.hub.read(|state| {
+        state
+            .plugin_state
+            .get(&plugin)
+            .and_then(|plugin| plugin.get("store").cloned())
+            .unwrap_or_else(|| json!({}))
+    });
+    let store_json = serde_json::to_string(&serialize_store(&store))?;
+    let tools_json = serde_json::to_string(
+        &tools
+            .iter()
+            .map(|tool| json!({"name": tool.name, "jsName": tool.js_name, "description": tool.description}))
+            .collect::<Vec<_>>(),
+    )?;
+    let globals_json = serde_json::to_string(&json!([
+        {"name": "api", "spread": true},
+        {"name": "searchTools", "spread": true},
+        {"name": "describeTool", "spread": true},
+        {"name": "describeNamespace", "spread": true},
+    ]))?;
+    let cancel = session
+        .turn
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|turn| turn.cancel.clone())
+        .unwrap_or_else(|| session.shutdown.clone());
+    let worker_cancel = cancel.child_token();
+    let _worker_guard = worker_cancel.clone().drop_guard();
+    let (call_tx, mut call_rx) = mpsc::unbounded_channel::<ToolRequest>();
+    let (done_tx, done_rx) = oneshot::channel::<WorkerOutcome>();
+    let thread_cancel = worker_cancel.clone();
+    let timeout = options
+        .timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_TIMEOUT);
+    let worker_tools = tools_json.clone();
+    thread::Builder::new()
+        .name("codemode".into())
+        .stack_size(THREAD_STACK)
+        .spawn(move || {
+            let outcome = run_worker(WorkerConfig {
+                code,
+                tools,
+                tools_json: worker_tools,
+                globals_json,
+                store_json,
+                calls: call_tx,
+                cancel: thread_cancel,
+                timeout,
+            });
+            let _ = done_tx.send(outcome);
+        })
+        .map_err(PluginError::new)?;
+
+    let mut done_rx = done_rx;
+    loop {
+        tokio::select! {
+            request = call_rx.recv() => {
+                let Some(request) = request else {
+                    continue;
+                };
+                if request.name == "codemode" {
+                    let _ = request.reply.send(ToolResponse {
+                        id: request.id,
+                        result: Err("scripts cannot start other codemode scripts".into()),
+                    });
+                    continue;
+                }
+                let session = session.clone();
+                let cancel = worker_cancel.clone();
+                tokio::spawn(async move {
+                    let input = match request.args.as_deref() {
+                        Some(json) => match serde_json::from_str(json) {
+                            Ok(input) => input,
+                            Err(error) => {
+                                let _ = request.reply.send(ToolResponse {
+                                    id: request.id,
+                                    result: Err(format!("the tool arguments are not valid JSON: {error}")),
+                                });
+                                return;
+                            }
+                        },
+                        None => json!({}),
+                    };
+                    let call = ToolCall::new(CallId::generate(), request.name.clone(), input);
+                    let result = session.run_tool(call, &cancel).await;
+                    let response = match result {
+                        Ok(result) if !result.is_error => Ok(Some(content_value(&result.content).to_string())),
+                        Ok(result) => Err(content_error(&result.content)),
+                        Err(error) => Err(error.message),
+                    };
+                    let _ = request.reply.send(ToolResponse {
+                        id: request.id,
+                        result: response,
+                    });
+                });
+            }
+            outcome = &mut done_rx => {
+                let outcome = outcome.map_err(|_| PluginError::new("the codemode worker stopped"))?;
+                apply_store_writes(&session, &plugin, outcome.done.as_ref())?;
+                return Ok(format_result(outcome, max_output_chars));
+            }
+        }
+    }
+}
+
+pub async fn run(session: Arc<Session>, plugin: String, args: Value) -> OpResult<Value> {
+    let script = args["script"]
+        .as_str()
+        .ok_or_else(|| PluginError::new("script must be a string"))?
+        .to_owned();
+    execute(session, plugin, script).await
+}

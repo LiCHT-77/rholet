@@ -41,6 +41,10 @@ export interface Rholet {
     register(tool: Tool): Disposable;
     list(): ToolDefinition[];
   };
+  /** Runs one JavaScript script in the codemode sandbox. */
+  readonly codemode: {
+    run(request: { script: string }, options?: CallOptions): Promise<{ content: Block[]; is_error: boolean }>;
+  };
   readonly providers: { register(provider: Provider): Disposable };
   /** Active only when `slots.loop` in config.json names this plugin. A loop reports a limit it
    * deliberately stopped at by throwing an Error named `TurnIncompleteError` with a stable reason

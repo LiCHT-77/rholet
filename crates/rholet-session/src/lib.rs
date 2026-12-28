@@ -1,3 +1,4 @@
+mod codemode;
 mod exec;
 mod hub;
 mod mcp;
