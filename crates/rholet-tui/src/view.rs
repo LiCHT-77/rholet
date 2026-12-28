@@ -6,7 +6,7 @@ use crate::{
 };
 use ratatui::{
     Frame,
-    buffer::CellDiffOption,
+    buffer::{CellDiffOption, CellWidth},
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span, Text},
@@ -1000,18 +1000,27 @@ fn mark_hyperlinks(frame: &mut Frame, area: Rect, rows: &[Option<CopyText>]) {
         if end <= from {
             continue;
         }
+        let mut skip_until = from;
         for column in from..end {
+            if column < skip_until {
+                continue;
+            }
             let Some(cell) = frame.buffer_mut().cell_mut((area.x + column as u16, y)) else {
                 continue;
             };
-            // Keep every cell independent. Consolidating one fragment into a forced-width cell
-            // would make diffing skip the covered columns, leaving stale text under popups or
-            // after the transcript changes.
+            let text = cell.symbol().to_owned();
+            let width = text.cell_width().max(1) as usize;
+            skip_until = column + width;
+            // Keep every cell independent. Consolidating separate characters into one
+            // forced-width cell would make diffing skip their columns, while a genuinely
+            // wide grapheme keeps its own width so its trailing cell is not overwritten.
             let mut symbol = osc8_start(&url);
-            symbol.push_str(cell.symbol());
+            symbol.push_str(&text);
             symbol.push_str(OSC8_END);
             cell.set_symbol(&symbol);
-            cell.set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap()));
+            if let Some(width) = NonZeroU16::new(width as u16) {
+                cell.set_diff_option(CellDiffOption::ForcedWidth(width));
+            }
         }
     }
 }
@@ -1578,6 +1587,28 @@ mod tests {
                 .count(),
             starts.len()
         );
+    }
+
+    #[tokio::test]
+    async fn wide_link_characters_do_not_emit_a_linked_trailing_blank() {
+        let mut f = Fixture::new(40, 8).await;
+        let url = "https://example.com";
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": format!("[あ]({url})")}]),
+        ));
+        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let cells = f.terminal.backend().buffer().content();
+        let wide = cells
+            .iter()
+            .position(|cell| cell.symbol().contains(&osc8_start(url)) && cell.symbol().contains('あ'))
+            .expect("the wide character is linked");
+        assert!(matches!(
+            cells[wide].diff_option,
+            CellDiffOption::ForcedWidth(width) if width.get() == 2
+        ));
+        assert!(!cells[wide + 1].symbol().contains("]8;;"));
     }
 
     #[tokio::test]
