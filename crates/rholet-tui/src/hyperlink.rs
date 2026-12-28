@@ -61,7 +61,11 @@ fn split_marker(symbol: &str) -> Option<(u32, &str)> {
     if symbol.len() < MARKER_BYTES {
         return None;
     }
-    let (visible, marker) = symbol.split_at(symbol.len() - MARKER_BYTES);
+    let boundary = symbol.len() - MARKER_BYTES;
+    if !symbol.is_char_boundary(boundary) {
+        return None;
+    }
+    let (visible, marker) = symbol.split_at(boundary);
     let mut chars = marker.chars();
     if chars.next() != Some(MARKER_START) {
         return None;
@@ -209,6 +213,13 @@ mod tests {
         let marked = format!("あ{}", hyperlink_marker(id));
         assert_eq!(marked.width(), 2);
         assert_eq!(split_marker(&marked), Some((id, "あ")));
+    }
+
+    #[test]
+    fn unmarked_multibyte_symbols_do_not_panic() {
+        let symbol = format!("é{}", "a".repeat(35));
+        assert_eq!(split_marker(&symbol), None);
+        assert_eq!(split_marker("👨‍👩‍👧‍👦"), None);
     }
 
     #[test]
