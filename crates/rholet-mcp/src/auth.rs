@@ -6,8 +6,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use oauth2::{ClientSecret, RefreshToken, TokenResponse};
 use rholet_store::Paths;
 use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, AuthorizationRequest, ClientCredentialsConfig, JwtSigningAlgorithm,
-    OAuthClientConfig, OAuthState, WWWAuthenticateParams, default_oauth_http_client,
+    AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationRequest, AuthorizationSession,
+    ClientCredentialsConfig, JwtSigningAlgorithm, OAuthClientConfig, OAuthState, WWWAuthenticateParams,
+    default_oauth_http_client,
     enterprise::{EmaAuthorizationServer, EmaClientAuthentication, EmaExchangeRequest},
 };
 use std::{collections::BTreeSet, time::Duration};
@@ -226,6 +227,29 @@ async fn enterprise_token(
     }
 }
 
+/// Refuses a client that the authorization server cannot know. The SDK would register one
+/// dynamically, which MCP deprecated.
+fn check_client(client: &OauthClient, metadata: &AuthorizationMetadata) -> Result<()> {
+    let reads_documents = metadata
+        .additional_fields
+        .get("client_id_metadata_document_supported")
+        .is_some_and(|supported| supported == true);
+    match (&client.client_id, &client.client_metadata_url) {
+        (Some(_), _) => Ok(()),
+        (None, Some(_)) if reads_documents => Ok(()),
+        (None, Some(_)) => bail!(
+            "the authorization server does not support auth.client_metadata_url; \
+             register a client there and set auth.client_id"
+        ),
+        (None, None) if reads_documents => {
+            bail!("the sign-in needs auth.client_id or auth.client_metadata_url")
+        }
+        (None, None) => bail!(
+            "the sign-in needs a client; register one at the authorization server and set auth.client_id"
+        ),
+    }
+}
+
 /// A sign-in that waits for the user to finish it in a browser.
 pub struct SignIn {
     state: Mutex<OAuthState>,
@@ -280,10 +304,11 @@ impl SignIn {
         let mut manager = manager(address, private, client.issuer.as_deref()).await?;
         let granted = file.read()?.map(|stored| stored.granted_scopes);
         manager.set_credential_store(file);
+        let metadata = manager.resolve_metadata_from_challenge(challenge).await?.metadata;
+        check_client(client, &metadata)?;
+        manager.set_metadata(metadata);
 
-        let mut request = AuthorizationRequest::new(&redirect_uri)
-            .with_client_name("Rholet")
-            .with_initial_scope_selection();
+        let mut request = AuthorizationRequest::new(&redirect_uri).with_initial_scope_selection();
         if let Some(id) = &client.client_id {
             request = request.with_preregistered_client(id);
         }
@@ -313,12 +338,12 @@ impl SignIn {
             request = request.with_scopes(client.scopes.iter().cloned());
         }
 
-        let mut state = OAuthState::Unauthorized(manager);
-        state.start_authorization(request).await?;
-        let url = state.get_authorization_url().await?;
+        let session = AuthorizationSession::new(manager, request).await;
+        let session = session.map_err(|(_, error)| error)?;
+        let url = session.get_authorization_url().to_owned();
         let (paste, pasted) = mpsc::channel(1);
         Ok(Self {
-            state: Mutex::new(state),
+            state: Mutex::new(OAuthState::Session(session)),
             listener,
             redirect_uri: redirect_uri.parse()?,
             url,
