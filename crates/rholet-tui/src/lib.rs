@@ -8,7 +8,7 @@ mod text;
 mod view;
 
 use anyhow::Result;
-use app::App;
+use app::{App, Link};
 use connection::Connection;
 use crossterm::{
     event::{
@@ -72,9 +72,13 @@ pub async fn run(
         if let Some(resume) = &mut resume {
             resume.report(&app.connection.session);
         }
-        match &app.live {
-            Some(live) => status.report(&live.0),
-            None => status.clear(),
+        if matches!(&app.link, Link::Stopped) {
+            status.report_stopped();
+        } else {
+            match &app.live {
+                Some(live) => status.report(&live.0),
+                None => status.clear(),
+            }
         }
         terminal.draw(|frame| view::draw(&mut app, frame))?;
         tokio::select! {

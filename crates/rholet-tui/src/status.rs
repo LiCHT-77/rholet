@@ -16,7 +16,14 @@ impl ProgramStatus {
     }
 
     pub fn report(&mut self, snapshot: &Snapshot) {
-        let body = report_body(snapshot);
+        self.send(report_body(snapshot));
+    }
+
+    pub fn report_stopped(&mut self) {
+        self.send(body("idle", None, Some("session stopped")));
+    }
+
+    fn send(&mut self, body: String) {
         if self.reported.as_ref() == Some(&body) {
             return;
         }
