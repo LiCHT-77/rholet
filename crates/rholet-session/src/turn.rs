@@ -250,10 +250,10 @@ impl Session {
                 )
                 .await
                 .map_err(PluginError::new)?;
-            if let Some(mut prepared) = prepared {
-                if let Some(tools) = prepared.get_mut("tools").map(Value::take) {
-                    request.tools = serde_json::from_value(tools)?;
-                }
+            if let Some(mut prepared) = prepared
+                && let Some(tools) = prepared.get_mut("tools").map(Value::take)
+            {
+                request.tools = serde_json::from_value(tools)?;
             }
             if request.messages.is_null() {
                 let context = self
