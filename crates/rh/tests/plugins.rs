@@ -138,6 +138,29 @@ async fn codemode_only_hides_direct_tools_but_keeps_them_scriptable() {
 }
 
 #[tokio::test]
+async fn codemode_exact_tool_names_win_over_normalized_aliases() {
+    let home = Home::new(r#"{"plugins":{"aliases":{"path":"aliases.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/aliases.ts"),
+        r#"export default (rholet) => {
+          for (const [name, result] of [["collision-probe", "hyphen"], ["collision_probe", "exact"]]) {
+            rholet.tools.register({
+              name, description: "", parameters: { type: "object" },
+              permission: () => ({ kind: "none" }), run: () => result,
+            });
+          }
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"return await tools.collision_probe({})"}"#)
+        .await;
+    assert!(answer.contains("exact"), "{answer}");
+}
+
+#[tokio::test]
 async fn codemode_serializes_tools_that_do_not_allow_parallel_calls() {
     let home = Home::new(r#"{"plugins":{"probe":{"path":"probe.ts"}}}"#).await;
     fs::write(

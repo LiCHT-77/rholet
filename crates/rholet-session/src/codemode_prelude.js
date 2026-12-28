@@ -210,14 +210,17 @@
 
 	const tools = Object.create(null);
 	const allTools = [];
-	for (const { name, jsName, description } of parse(toolsJson)) {
-		const fn = caller("call", name);
-		// The first tool wins when two names normalize to the same identifier.
-		if (!(jsName in tools)) {
-			tools[jsName] = fn;
-			allTools.push(Object.freeze({ name: jsName, description }));
-		}
-		if (!(name in tools)) tools[name] = fn;
+	const entries = parse(toolsJson).map(({ name, jsName, description }) => ({
+		name,
+		jsName,
+		description,
+		fn: caller("call", name),
+	}));
+	// Exact tool names always win over normalized aliases. Only then does the first unclaimed alias win.
+	for (const { name, fn } of entries) tools[name] = fn;
+	for (const { jsName, description, fn } of entries) {
+		if (!(jsName in tools)) tools[jsName] = fn;
+		if (tools[jsName] === fn) allTools.push(Object.freeze({ name: jsName, description }));
 	}
 	Object.freeze(tools);
 	Object.freeze(allTools);
@@ -251,7 +254,8 @@
 	}
 	// A host with `api()` (pi-codemode's discovery) is pointed at it; it answers a namespace or a search alike.
 	const hasApi = parse(globalsJson).some((global) => global.name === "api");
-	const toolNames = allTools.map((tool) => tool.name);
+	const toolNames = Object.keys(tools);
+	const namespaceNames = entries.map((tool) => tool.name);
 	const toolsHint = (prefix) => (property) =>
 		hasApi ? 'await api("' + prefix + property + '") shows the APIs it may mean.' : "ALL_TOOLS lists every tool.";
 
@@ -261,14 +265,14 @@
 	// `mcp__docs__search`.
 	const segmentsOf = (name) => name.split("__").map(comparable);
 	const startsWith = (segments, start) => start.every((segment, index) => segments[index] === segment);
-	const toolSegments = toolNames.map(segmentsOf);
+	const toolSegments = namespaceNames.map(segmentsOf);
 	const namespaces = new Map();
 	function namespaceOf(prefix) {
 		if (namespaces.has(prefix)) return namespaces.get(prefix);
 		const members = () => {};
 		const keys = [];
 		const segments = segmentsOf(prefix);
-		toolNames.forEach((name, index) => {
+		namespaceNames.forEach((name, index) => {
 			if (toolSegments[index].length <= segments.length || !startsWith(toolSegments[index], segments)) return;
 			const key = name.split("__").slice(segments.length).join("__");
 			if (keys.includes(key)) return;
