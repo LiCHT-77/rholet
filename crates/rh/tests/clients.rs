@@ -135,6 +135,42 @@ async fn two_terminals_share_a_session_and_survive_each_other() {
 }
 
 #[tokio::test]
+async fn new_in_the_tui_creates_and_attaches_to_a_session() {
+    let home = Home::new("").await;
+    let tui = Terminal::open(&home, "new.sock", RH);
+    tui.shows("idle").await;
+    let sessions = home.json(&["list", "--json"]).await;
+    let initial = sessions[0]["id"].as_str().unwrap().to_owned();
+
+    tui.type_line("/new");
+    tui.shows("started a new session").await;
+    eventually("a second session was created", async || {
+        home.json(&["list", "--json"]).await.as_array().unwrap().len() == 2
+    })
+    .await;
+
+    tui.type_line("fresh session");
+    tui.shows("echo: fresh session").await;
+    let sessions = home.json(&["list", "--json"]).await;
+    let initial_summary = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"].as_str() == Some(initial.as_str()))
+        .unwrap();
+    let new_summary = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"].as_str() != Some(initial.as_str()))
+        .unwrap();
+    assert_eq!(initial_summary["message_count"], json!(0));
+    assert!(new_summary["message_count"].as_u64().unwrap() > 0);
+    assert_eq!(new_summary["model"], json!("anthropic/test"));
+    assert_eq!(new_summary["cwd"], json!(home.project().to_string_lossy()));
+}
+
+#[tokio::test]
 async fn quit_in_the_tui_ends_the_session_and_leaves() {
     let home = Home::new("").await;
     let tui = Terminal::open(&home, "quit.sock", RH);

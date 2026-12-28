@@ -23,6 +23,7 @@ pub enum Message {
     Stopped,
     Shutdown,
     Sessions(Vec<SessionSummary>),
+    Created(SessionId),
     Commands(Vec<CommandInfo>),
     Models(Vec<String>),
     Output(String),
@@ -138,22 +139,24 @@ impl Connection {
     pub fn create_session(&self, cwd: String, model: Option<String>, effort: Option<String>) {
         let (endpoint, messages) = (self.endpoint.clone(), self.messages.clone());
         tokio::spawn(async move {
-            let sessions = async {
-                let broker = endpoint.connect().await?;
-                broker
-                    .create(CreateParams {
-                        cwd: Some(cwd),
-                        model,
-                        effort,
-                        ..Default::default()
-                    })
-                    .await?;
-                anyhow::Ok(broker.list().await?)
+            let created = async {
+                anyhow::Ok(
+                    endpoint
+                        .connect()
+                        .await?
+                        .create(CreateParams {
+                            cwd: Some(cwd),
+                            model,
+                            effort,
+                            ..Default::default()
+                        })
+                        .await?,
+                )
             };
             messages.send(
-                sessions
+                created
                     .await
-                    .map_or_else(|e| Message::Error(format!("{e:#}")), Message::Sessions),
+                    .map_or_else(|e| Message::Error(format!("{e:#}")), Message::Created),
             )
         });
     }

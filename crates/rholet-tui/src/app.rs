@@ -379,6 +379,10 @@ impl App {
             Message::Stopped => self.link = Link::Stopped,
             Message::Shutdown => self.quit = true,
             Message::Sessions(list) => self.overlay = Some(Overlay::Sessions { list, selected: 0 }),
+            Message::Created(session) => {
+                self.switch(session);
+                self.say(NoticeLevel::Info, "started a new session".into());
+            }
             Message::Commands(commands) => self.commands = commands,
             Message::Models(models) => {
                 let current = self.live.as_ref().and_then(|l| l.0.state.meta.model.clone());
