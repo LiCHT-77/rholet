@@ -81,6 +81,14 @@ async fn codemode_reports_script_errors_and_keeps_state() {
         .await;
     assert!(answer.contains("Script failed"), "{answer}");
     assert!(answer.contains("broken"), "{answer}");
+    let answer = client
+        .ask(r#"call codemode {"script":"try { store('', 1) } catch (error) {}; store('valid', 2); return load('valid')"}"#)
+        .await;
+    assert!(answer.contains("Script completed"), "{answer}");
+    let answer = client
+        .ask(r#"call codemode {"script":"return load('valid')"}"#)
+        .await;
+    assert!(answer.contains("2"), "{answer}");
 }
 
 #[tokio::test]

@@ -363,6 +363,7 @@
 
 	function checkKey(name, key) {
 		if (typeof key !== "string") throw new TypeError(name + "() key must be a string");
+		if (key.length === 0) throw new TypeError(name + "() key must not be empty");
 	}
 
 	function store(key, value) {
