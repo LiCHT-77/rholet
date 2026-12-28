@@ -281,8 +281,14 @@ impl Form {
         }
         if self.focus == self.fields.len() {
             match key.code {
-                KeyCode::Left => self.action = self.action.saturating_sub(1),
-                KeyCode::Right => self.action = (self.action + 1).min(self.actions().len() - 1),
+                KeyCode::Left => {
+                    self.action = self.action.saturating_sub(1);
+                    self.error = None;
+                }
+                KeyCode::Right => {
+                    self.action = (self.action + 1).min(self.actions().len() - 1);
+                    self.error = None;
+                }
                 KeyCode::Enter => return self.actions()[self.action].1,
                 _ => return FormKey::Ignored,
             }

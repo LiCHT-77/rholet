@@ -2301,6 +2301,24 @@ mod tests {
         assert_eq!(request["params"]["action"], "decline");
     }
 
+    #[tokio::test]
+    async fn a_browser_error_can_be_dismissed_to_confirm_a_seen_page_by_hand() {
+        let mut f = Fixture::new(30, 10).await;
+        f.app.open_browser = |_| false;
+        f.event(url_event(&format!("https://mcp.example.com/{}", "a".repeat(20))));
+        f.screen();
+        assert!(!f.app.form_incomplete);
+
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = f.request().await;
+        assert_eq!(request["method"], "elicitation.respond");
+        assert_eq!(request["params"]["action"], "accept");
+    }
+
     fn required_text_event() -> serde_json::Value {
         json!({
             "type": "elicitation.requested",
