@@ -5,6 +5,7 @@ use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value as JsVa
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
+    any::Any,
     cell::RefCell,
     collections::HashSet,
     rc::Rc,
@@ -12,7 +13,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const PRELUDE: &str = include_str!("codemode_prelude.js");
@@ -38,6 +39,7 @@ struct CodemodeTool {
     js_name: String,
     description: String,
     parameters: Value,
+    parallel: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -784,9 +786,28 @@ fn parse_tools(value: Value) -> Vec<CodemodeTool> {
                 name,
                 description: tool["description"].as_str().unwrap_or_default().to_owned(),
                 parameters: tool["parameters"].clone(),
+                parallel: tool["parallel"].as_bool().unwrap_or(false),
             }
         })
         .collect()
+}
+
+async fn acquire_tool_gate(
+    gate: Arc<RwLock<()>>,
+    parallel: bool,
+    cancel: &CancellationToken,
+) -> Option<Box<dyn Any + Send>> {
+    let acquire = async move {
+        if parallel {
+            Box::new(gate.read_owned().await) as Box<dyn Any + Send>
+        } else {
+            Box::new(gate.write_owned().await) as Box<dyn Any + Send>
+        }
+    };
+    tokio::select! {
+        guard = acquire => Some(guard),
+        () = cancel.cancelled() => None,
+    }
 }
 
 fn host_interrupt_error(error: String, cancel: &CancellationToken, timeout: Duration) -> String {
@@ -1051,13 +1072,14 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_TIMEOUT);
     let worker_tools = tools_json.clone();
+    let worker_tool_list = tools.clone();
     thread::Builder::new()
         .name("codemode".into())
         .stack_size(THREAD_STACK)
         .spawn(move || {
             let outcome = run_worker(WorkerConfig {
                 code,
-                tools,
+                tools: worker_tool_list,
                 tools_json: worker_tools,
                 globals_json,
                 store_json,
@@ -1069,6 +1091,7 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
         })
         .map_err(PluginError::new)?;
 
+    let tool_gate = Arc::new(RwLock::new(()));
     let mut done_rx = done_rx;
     loop {
         tokio::select! {
@@ -1083,9 +1106,21 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
                     });
                     continue;
                 }
+                let parallel = tools
+                    .iter()
+                    .find(|tool| tool.name == request.name)
+                    .is_some_and(|tool| tool.parallel);
                 let session = session.clone();
                 let cancel = worker_cancel.clone();
+                let gate = tool_gate.clone();
                 tokio::spawn(async move {
+                    let Some(_gate) = acquire_tool_gate(gate, parallel, &cancel).await else {
+                        let _ = request.reply.send(ToolResponse {
+                            id: request.id,
+                            result: Err("cancelled by the user".into()),
+                        });
+                        return;
+                    };
                     let input = match request.args.as_deref() {
                         Some(json) => match serde_json::from_str(json) {
                             Ok(input) => input,

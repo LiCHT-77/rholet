@@ -138,6 +138,37 @@ async fn codemode_only_hides_direct_tools_but_keeps_them_scriptable() {
 }
 
 #[tokio::test]
+async fn codemode_serializes_tools_that_do_not_allow_parallel_calls() {
+    let home = Home::new(r#"{"plugins":{"probe":{"path":"probe.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/probe.ts"),
+        r#"export default (rholet) => {
+          let active = 0;
+          let overlapped = false;
+          rholet.tools.register({
+            name: "overlap_probe", description: "", parameters: { type: "object" },
+            permission: () => ({ kind: "none" }),
+            run: async () => {
+              if (active > 0) overlapped = true;
+              active++;
+              await rholet.sleep(50);
+              active--;
+              return overlapped ? "overlap" : "clean";
+            },
+          });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"const results = await Promise.all([tools.overlap_probe({}), tools.overlap_probe({})]); return results.join(',')"}"#)
+        .await;
+    assert!(answer.contains("clean,clean"), "{answer}");
+    assert!(!answer.contains("overlap"), "{answer}");
+}
+
+#[tokio::test]
 async fn codemode_nested_tools_keep_session_permissions() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"readonly"}}}}"#).await;
     let mut client = home.session().await;
