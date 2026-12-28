@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use rholet_protocol::{Event, SessionStatus, ToolStatus, TurnOutcome};
+use rholet_protocol::{Event, ExecStatus, SessionStatus, ToolStatus, TurnOutcome};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ async fn a_turn_runs_on_after_the_last_client_left_and_a_new_one_sees_all_of_it(
     let second = home.attach(&id).await;
     second.call("session.wait", json!({})).await;
     let state: rholet_protocol::Snapshot = second.session.rpc.call("session.get", json!({})).await.unwrap();
-    assert_eq!(state.state.final_text().unwrap(), "done: made\n");
+    assert_eq!(state.state.final_text().unwrap(), "done: made\n(exit code 0)");
     assert_eq!(
         state.state.title(),
         Some("call bash {\"command\": \"sleep 0.5; echo made > made.txt; cat ")
@@ -405,6 +405,172 @@ async fn prompts_sent_during_a_turn_reach_the_model_in_that_turn() {
 }
 
 #[tokio::test]
+async fn a_prompt_wakes_a_long_execution_without_stopping_it() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let started = std::time::Instant::now();
+    client.prompt(r#"call bash {"command": "sleep 4"}"#).await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    client.prompt("use the partial output").await;
+    client.until_idle().await;
+
+    assert_eq!(
+        client.state().final_text().unwrap(),
+        "echo: use the partial output"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(client.state().execs[0].status, ExecStatus::Running);
+    let exec_id = client.state().execs[0].id.as_str().to_owned();
+    client.call("exec.stop", json!({"exec_id": exec_id})).await;
+}
+
+#[tokio::test]
+async fn every_waiter_is_woken_when_an_execution_finishes() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client.prompt(r#"call bash {"command": "sleep 0.5"}"#).await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    let exec_id = client.state().execs[0].id.as_str().to_owned();
+    let other = home.attach(&id).await;
+
+    let params = || json!({"exec_id": exec_id, "timeout_ms": 2000});
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            client.call("exec.wait", params()),
+            other.call("exec.wait", params())
+        )
+    })
+    .await
+    .expect("both waiters finish before their timeout");
+    assert_eq!(first["reason"], "exited");
+    assert_eq!(second["reason"], "exited");
+}
+
+#[tokio::test]
+async fn a_timed_out_command_keeps_running_and_can_be_waited_for_later() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let answer = client
+        .ask(
+            r#"call bash {"command": "echo start; echo started > exec-progress.txt; sleep 1.2; echo finish; echo finished > exec-finished.txt", "timeout_seconds": 1}"#,
+        )
+        .await;
+    assert!(answer.contains("start"));
+    assert!(answer.contains("still running as exec"));
+    let exec_id = answer
+        .split("still running as exec ")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("the running result names its exec")
+        .to_owned();
+    assert_eq!(home.read("exec-finished.txt"), None);
+    eventually("the command finished without being restarted", async || {
+        home.read("exec-finished.txt").is_some()
+    })
+    .await;
+
+    let finished = client
+        .ask(&format!(
+            r#"call exec {{"action":"wait","exec_id":"{exec_id}","timeout_seconds":5}}"#
+        ))
+        .await;
+    assert!(finished.contains("finish"));
+    assert!(!finished.contains("still running as exec"));
+    assert_eq!(client.state().execs[0].status, ExecStatus::Exited);
+}
+
+#[tokio::test]
+async fn background_children_stay_in_the_execution_and_stop_with_it() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let answer = client
+        .ask(
+            r#"call bash {"command": "(sleep 0.3; echo bg-out; sleep 4714) & echo $! > bg.pid; echo main-done", "timeout_seconds": 1}"#,
+        )
+        .await;
+    assert!(answer.contains("main-done"));
+    assert!(answer.contains("still running as exec"));
+    let pid = home.read("bg.pid").unwrap();
+    assert!(pid_is_live(&pid));
+    let exec = client.state().execs[0].clone();
+    eventually(
+        "output from the background child still reached the log",
+        async || std::fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("bg-out")),
+    )
+    .await;
+
+    client
+        .call("exec.stop", json!({"exec_id": exec.id.as_str()}))
+        .await;
+    eventually("the background child stopped with the exec", async || {
+        !pid_is_live(&pid)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelling_preserves_the_output_captured_before_the_stop() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    client
+        .prompt(r#"call bash {"command": "echo partial-before-cancel; sleep 4713"}"#)
+        .await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    eventually("the first output reached the log", async || {
+        let exec = &client.state().execs[0];
+        std::fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("partial-before-cancel"))
+    })
+    .await;
+    client.call("session.cancel", json!({})).await;
+    client.until_idle().await;
+
+    let run = &client.state().tools[0];
+    assert_eq!(run.status, ToolStatus::Cancelled);
+    let text = run
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            rholet_protocol::Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(text.contains("partial-before-cancel"), "{text}");
+    eventually("the command died", async || !is_running("sleep 4713")).await;
+}
+
+#[tokio::test]
+async fn output_written_before_a_session_crash_is_readable_after_recovery() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .prompt(r#"call bash {"command": "echo before-crash; sleep 2"}"#)
+        .await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    let exec = client.state().execs[0].clone();
+    eventually("the output reached the log", async || {
+        std::fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("before-crash"))
+    })
+    .await;
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+
+    let client = home.attach(&id).await;
+    assert_eq!(client.state().execs[0].status, ExecStatus::Interrupted);
+    let output = client
+        .call(
+            "exec.read",
+            json!({"exec_id": exec.id.as_str(), "max_output": 4096}),
+        )
+        .await;
+    assert!(output["text"].as_str().unwrap().contains("before-crash"));
+}
+
+#[tokio::test]
 async fn cancelling_stops_the_command_and_leaves_a_usable_conversation() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
@@ -442,7 +608,8 @@ async fn a_client_that_never_reads_does_not_hold_up_the_others() {
     let answer = tokio::time::timeout(Duration::from_secs(20), client.ask(noise))
         .await
         .unwrap();
-    assert!(answer.contains("characters cut"));
+    assert!(answer.contains("bytes omitted"));
+    assert!(answer.contains("full output"));
     let started = std::time::Instant::now();
     client.call("session.get", json!({})).await;
     assert!(started.elapsed() < Duration::from_millis(500));

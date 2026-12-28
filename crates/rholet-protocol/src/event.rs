@@ -78,6 +78,18 @@ pub enum Event {
         status: ToolStatus,
         content: Vec<Block>,
     },
+    #[serde(rename = "exec.started")]
+    ExecStarted { exec: Exec },
+    #[serde(rename = "exec.finished")]
+    ExecFinished {
+        exec_id: ExecId,
+        status: ExecStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_signal: Option<i32>,
+        finished_at: u64,
+    },
     #[serde(rename = "approval.requested")]
     ApprovalRequested { approval: Approval },
     #[serde(rename = "approval.resolved")]
@@ -189,6 +201,8 @@ impl Event {
             Self::ToolStarted { .. } => "tool.started",
             Self::ToolStatusChanged { .. } => "tool.status",
             Self::ToolOutput { .. } => "tool.output",
+            Self::ExecStarted { .. } => "exec.started",
+            Self::ExecFinished { .. } => "exec.finished",
             Self::ToolFinished { .. } => "tool.finished",
             Self::ApprovalRequested { .. } => "approval.requested",
             Self::ApprovalResolved { .. } => "approval.resolved",
@@ -215,6 +229,7 @@ impl SessionState {
             persistence_error: None,
             messages: Vec::new(),
             tools: Vec::new(),
+            execs: Vec::new(),
             approvals: Vec::new(),
             elicitations: Vec::new(),
             queue: Vec::new(),
@@ -323,6 +338,24 @@ impl SessionState {
                     run.status = *status;
                     run.content.clone_from(content);
                     run.output.clear();
+                }
+            }
+            Event::ExecStarted { exec } => {
+                self.execs.retain(|existing| existing.id != exec.id);
+                self.execs.push(exec.clone());
+            }
+            Event::ExecFinished {
+                exec_id,
+                status,
+                exit_code,
+                exit_signal,
+                finished_at,
+            } => {
+                if let Some(exec) = self.execs.iter_mut().rev().find(|exec| &exec.id == exec_id) {
+                    exec.status = *status;
+                    exec.exit_code = *exit_code;
+                    exec.exit_signal = *exit_signal;
+                    exec.finished_at = Some(*finished_at);
                 }
             }
             Event::ApprovalRequested { approval } => {

@@ -538,6 +538,16 @@ pub fn kill(pid: u32, signal: &str) {
         .status();
 }
 
+pub fn pid_is_live(pid: &str) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .unwrap()
+        .stdout;
+    let status = String::from_utf8_lossy(&output).trim().to_owned();
+    !status.is_empty() && !status.starts_with('Z')
+}
+
 pub fn is_running(pattern: &str) -> bool {
     let output = Command::new("ps")
         .args(["-eo", "stat=,args="])

@@ -44,5 +44,6 @@ id!(
     ApprovalId,
     ElicitationId,
     PromptId,
-    NoticeId
+    NoticeId,
+    ExecId
 );

@@ -110,6 +110,7 @@ export interface Rholet {
   readonly accounts: { get(name: string, options?: CallOptions): Promise<Account> };
   readonly fs: FileSystem;
   readonly process: Processes;
+  readonly exec: Execs;
   readonly http: { fetch(url: string, options?: FetchOptions): Promise<Response> };
   readonly ui: { notify(text: string, level?: "info" | "warning" | "error"): void };
   /** Writes to the log file of the session process. */
@@ -209,6 +210,8 @@ export interface Access {
   /** Additional paths the call accesses. Policies evaluate every path together with `path`. */
   paths?: string[];
   command?: string;
+  /** Whether the command runs inside a sandbox/confined backend. Policies may use this to relax approval. */
+  confined?: boolean;
 }
 
 export interface PermissionRequest {
@@ -566,6 +569,49 @@ export interface ChildProcess {
   kill(): Promise<void>;
   /** Kills the process group if it still runs and releases the handle. */
   dispose(): void;
+}
+
+
+export type ExecStatus = "running" | "exited" | "stopped" | "interrupted";
+
+export interface ExecInfo {
+  id: string;
+  pid: number;
+  command: string;
+  cwd: string;
+  log_path: string;
+  status: ExecStatus;
+  /** First output persistence failure. Output after it is not in the log. */
+  log_error?: string;
+  exit_code?: number;
+  exit_signal?: number;
+  started_at: number;
+  finished_at?: number;
+}
+
+export type ExecWaitReason = "output" | "exited" | "stopped" | "interrupted" | "timeout" | "prompt";
+
+export interface ExecOutput {
+  text: string;
+  offset: number;
+  next_offset: number;
+  total_bytes: number;
+  truncated: boolean;
+}
+
+/** Session-owned executions. They keep running after a tool call stops waiting, write their full
+ * output to `log_path`, and are stopped when the session ends. */
+export interface Execs {
+  start(options: SpawnOptions): Promise<ExecInfo>;
+  /** Wakes for output after `offset`, process end, timeout, or a queued user prompt. */
+  wait(
+    execId: string,
+    options?: { timeoutMs?: number; offset?: number } & CallOptions,
+  ): Promise<{ exec: ExecInfo; reason: ExecWaitReason }>;
+  /** Reads output. Without `offset` this is a bounded head+tail snapshot of the whole log. */
+  read(execId: string, options?: { offset?: number; maxOutput?: number } & CallOptions): Promise<ExecOutput>;
+  stop(execId: string): Promise<ExecInfo>;
+  list(): Promise<ExecInfo[]>;
 }
 
 export interface FetchOptions extends CallOptions {

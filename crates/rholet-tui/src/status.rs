@@ -28,14 +28,20 @@ impl ProgramStatus {
             return;
         }
         self.reported = Some(body.clone());
-        write_sequence(&format!("\x1b]7501;{body}\x1b\\"));
+        write_sequence(&sequence(&body));
     }
 
     pub fn clear(&mut self) {
         if self.reported.take().is_some() {
-            write_sequence("\x1b]7501;state=clear\x1b\\");
+            write_sequence(&sequence("state=clear"));
         }
     }
+}
+
+fn sequence(body: &str) -> String {
+    // BEL is a valid ST for OSC 7501. It also avoids old Konsole versions losing
+    // the two-byte ST once a long OSC fills their fixed token buffer.
+    format!("\x1b]7501;{body}\x07")
 }
 
 fn write_sequence(sequence: &str) {
@@ -257,5 +263,13 @@ mod tests {
         let long = single_line(&"あ".repeat(1000), MAX_MESSAGE_BYTES);
         assert!(long.len() <= MAX_MESSAGE_BYTES);
         assert_eq!(long.chars().count(), 682);
+    }
+
+    #[test]
+    fn reports_end_with_bel_so_long_messages_do_not_confuse_old_konsole() {
+        let long = sequence(&body("done", None, Some(&"a very long result ".repeat(30))));
+        assert!(long.len() > 512);
+        assert!(long.ends_with('\x07'));
+        assert!(!long.ends_with("\x1b\\"));
     }
 }

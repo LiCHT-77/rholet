@@ -53,6 +53,39 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
 }
 
 #[tokio::test]
+async fn run_leaves_a_session_with_running_executions_alive() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let continued = home.path("continued.txt");
+    let prompt = format!(
+        r#"call bash {{"command":"sleep 1.2; echo continued > '{}'","timeout_seconds":1}}"#,
+        continued.display()
+    );
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), home.rh(&["run", &prompt]))
+        .await
+        .expect("rh run finishes while the execution continues");
+    assert!(
+        output.status.success(),
+        "rh run: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("still has running executions"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    eventually("the execution finishes after rh exits", async || {
+        fs::read_to_string(&continued).is_ok_and(|text| text.trim() == "continued")
+    })
+    .await;
+    let sessions = home.json(&["list", "--json"]).await;
+    let id = sessions[0]["id"].as_str().unwrap().to_owned();
+    let state = home.json(&["call", &id, "session.get"]).await;
+    assert!(state["state"]["id"].as_str().is_some(), "the session stays alive");
+    home.ok(&["stop", &id]).await;
+}
+
+#[tokio::test]
 async fn run_cancels_a_form_it_cannot_display() {
     let home = Home::new("").await;
     let prompt =

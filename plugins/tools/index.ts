@@ -30,6 +30,75 @@ export default definePlugin((rholet) => {
   const { fs } = rholet;
   const { shell_timeout_seconds = 120 } = rholet.config;
 
+  const liveRead = async (execId: string, offset: number, output: (text: string) => void) => {
+    const chunk = await rholet.exec.read(execId, { offset, maxOutput: 16 * 1024 });
+    if (chunk.text) output(chunk.text);
+    return chunk.next_offset;
+  };
+
+  const watchExec = async (
+    execId: string,
+    timeoutMs: number,
+    output: (text: string) => void,
+    signal: AbortSignal,
+  ) => {
+    let offset = 0;
+    const deadline = Date.now() + timeoutMs;
+    try {
+      for (;;) {
+        const remaining = deadline - Date.now();
+        const waited = await rholet.exec.wait(execId, {
+          timeoutMs: Math.max(0, remaining),
+          offset: remaining > 0 ? offset : undefined,
+          signal,
+        });
+        offset = await liveRead(execId, offset, output);
+        if (waited.reason !== "output") return waited;
+      }
+    } catch (error: any) {
+      if (!signal.aborted) throw error;
+      await rholet.exec.stop(execId);
+      const stopped = await rholet.exec.wait(execId, { timeoutMs: 3000 });
+      offset = await liveRead(execId, offset, output);
+      return { ...stopped, reason: "cancelled" as const };
+    }
+  };
+
+  const outputSnapshot = async (execId: string) =>
+    (await rholet.exec.read(execId, { maxOutput: MAX_OUTPUT })).text;
+
+  const finishText = (text: string, status: string) =>
+    `${text}${text && !text.endsWith("\n") ? "\n" : ""}(${status})`;
+
+  const runningResult = async (exec: any, reason: string) => {
+    const text = await outputSnapshot(exec.id);
+    const action = reason === "prompt" ? "a user message is pending" : `the wait reached its limit`;
+    return finishText(
+      text,
+      `${action}; still running as exec ${exec.id}; full output: ${exec.log_path}; ` +
+        `use exec {"action":"wait","exec_id":"${exec.id}"} to wait or {"action":"stop","exec_id":"${exec.id}"} to stop it`,
+    );
+  };
+
+  const finishedResult = async (exec: any) => {
+    const text = await outputSnapshot(exec.id);
+    if (exec.log_error) {
+      return { content: finishText(text, exec.log_error), is_error: true };
+    }
+    const status =
+      exec.status === "stopped"
+        ? "stopped"
+        : exec.status === "interrupted"
+          ? "interrupted; the session stopped before the process end was observed"
+          : exec.exit_code === null || exec.exit_code === undefined
+            ? `killed by signal ${exec.exit_signal}`
+            : `exit code ${exec.exit_code}`;
+    if (exec.status === "exited" && exec.exit_code === 0) {
+      return finishText(text || "(no output)", status);
+    }
+    return { content: finishText(text, status), is_error: true };
+  };
+
   rholet.tools.register({
     name: "read",
     description:
@@ -286,8 +355,9 @@ export default definePlugin((rholet) => {
   rholet.tools.register({
     name: "bash",
     description:
-      "Run a shell command in the working directory. Each call starts a new shell. Long output keeps its end. " +
-      "Processes left in the background are killed when the command returns.",
+      "Run a shell command in the working directory. Each call starts a new session-owned execution. " +
+      "If the command is still running when the wait ends or the user sends a message, this returns its exec id " +
+      "and the process keeps running; use the exec tool to wait for it or stop it. Full output is always in its log file.",
     parameters: object(
       {
         command: string("Command line for sh -c"),
@@ -295,29 +365,66 @@ export default definePlugin((rholet) => {
       },
       ["command"],
     ),
-    permission: ({ command }) => ({ kind: "execute", command, title: `$ ${command.split("\n")[0]}`, detail: command }),
+    permission: ({ command }) => ({
+      kind: "execute",
+      command,
+      title: `$ ${command.split("\n")[0]}`,
+      detail: command,
+      confined: false,
+    }),
     async run({ command, timeout_seconds = shell_timeout_seconds }, { signal, output }) {
-      let tail = "";
-      let total = 0;
-      const result = await rholet.process.run({
-        shell: command,
-        timeoutMs: timeout_seconds * 1000,
-        maxOutput: 0,
-        signal,
-        onOutput({ text }) {
-          tail = (tail + text).slice(-MAX_OUTPUT);
-          total += text.length;
-          output(text);
-        },
-      });
-      const text = total > tail.length ? `(${total - tail.length} characters cut)\n${tail}` : tail;
-      const status = result.timedOut
-        ? `timed out after ${timeout_seconds}s`
-        : result.code === null
-          ? `killed by signal ${result.signal}`
-          : `exit code ${result.code}`;
-      if (result.code === 0 && !result.timedOut) return text || "(no output)";
-      return { content: `${text}${text && !text.endsWith("\n") ? "\n" : ""}(${status})`, is_error: true };
+      const started = await rholet.exec.start({ shell: command });
+      const waited = await watchExec(started.id, timeout_seconds * 1000, output, signal);
+      if (waited.reason === "cancelled") {
+        const text = await outputSnapshot(started.id);
+        return { content: finishText(text, "cancelled by the user; the execution was stopped"), is_error: true };
+      }
+      if (waited.reason === "timeout" || waited.reason === "prompt") {
+        return runningResult(waited.exec, waited.reason);
+      }
+      return finishedResult(waited.exec);
+    },
+  });
+
+  rholet.tools.register({
+    name: "exec",
+    description:
+      "Wait for or stop a session-owned execution started by bash. Waiting returns when the process exits, " +
+      "output arrives, the timeout expires, or the user sends a message. Stopping terminates its process group.",
+    parameters: object(
+      {
+        action: { type: "string", enum: ["wait", "stop"], description: "Whether to wait for or stop the execution" },
+        exec_id: string("Execution id returned by bash"),
+        timeout_seconds: integer("Wait limit, 30 by default"),
+      },
+      ["action", "exec_id"],
+    ),
+    permission: ({ action, exec_id }) =>
+      action === "stop"
+        ? {
+            kind: "execute",
+            command: `stop exec ${exec_id}`,
+            title: `stop exec ${exec_id}`,
+            detail: `Stop the process group of ${exec_id}`,
+            confined: false,
+          }
+        : { kind: "none", title: `watch exec ${exec_id}` },
+    async run({ action, exec_id, timeout_seconds = 30 }, { signal, output }) {
+      if (action === "stop") {
+        await rholet.exec.stop(exec_id);
+        const waited = await rholet.exec.wait(exec_id, { timeoutMs: 3000 });
+        if (waited.exec.status === "running") return runningResult(waited.exec, "timeout");
+        return finishedResult(waited.exec);
+      }
+      const waited = await watchExec(exec_id, timeout_seconds * 1000, output, signal);
+      if (waited.reason === "cancelled") {
+        const text = await outputSnapshot(exec_id);
+        return { content: finishText(text, "cancelled by the user; the execution was stopped"), is_error: true };
+      }
+      if (waited.reason === "timeout" || waited.reason === "prompt") {
+        return runningResult(waited.exec, waited.reason);
+      }
+      return finishedResult(waited.exec);
     },
   });
 });

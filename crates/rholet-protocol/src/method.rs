@@ -23,6 +23,10 @@ pub mod session {
     pub const COMMAND_LIST: &str = "command.list";
     pub const COMMAND_RUN: &str = "command.run";
     pub const TOOL_LIST: &str = "tool.list";
+    pub const EXEC_LIST: &str = "exec.list";
+    pub const EXEC_WAIT: &str = "exec.wait";
+    pub const EXEC_READ: &str = "exec.read";
+    pub const EXEC_STOP: &str = "exec.stop";
     pub const MODEL_LIST: &str = "model.list";
     pub const PLUGIN_LIST: &str = "plugin.list";
     pub const PLUGIN_ENABLE: &str = "plugin.enable";
@@ -50,6 +54,10 @@ pub mod session {
         COMMAND_LIST,
         COMMAND_RUN,
         TOOL_LIST,
+        EXEC_LIST,
+        EXEC_WAIT,
+        EXEC_READ,
+        EXEC_STOP,
         MODEL_LIST,
         PLUGIN_LIST,
         PLUGIN_ENABLE,
@@ -200,6 +208,61 @@ pub struct EventsPage {
     /// page restarts at the beginning of the current generation instead of silently skipping or
     /// replaying events under a stale sequence number.
     pub cursor_reset: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecParams {
+    pub exec_id: ExecId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecWaitParams {
+    pub exec_id: ExecId,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// First unread output byte. Output arriving after it wakes the wait.
+    #[serde(default)]
+    pub offset: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecReadParams {
+    pub exec_id: ExecId,
+    /// First output byte to read. Omit it for a bounded head+tail snapshot of the whole log.
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub max_output: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecWaitReason {
+    Output,
+    Exited,
+    Stopped,
+    Interrupted,
+    Timeout,
+    /// A user prompt arrived while waiting. The execution itself was not stopped.
+    Prompt,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecWaitResult {
+    pub exec: Exec,
+    pub reason: ExecWaitReason,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecOutput {
+    pub text: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub total_bytes: u64,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
