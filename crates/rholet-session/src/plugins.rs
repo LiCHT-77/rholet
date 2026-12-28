@@ -260,18 +260,24 @@ impl Session {
             current: &Option<String>,
             from_config: Option<bool>,
             configured: &Option<String>,
-        ) -> Option<String> {
-            let configured = configured.as_ref()?;
-            if current.as_ref() == Some(configured) {
-                return None;
+        ) -> Option<Option<String>> {
+            match configured {
+                Some(configured) => {
+                    if current.as_ref() == Some(configured) {
+                        return None;
+                    }
+                    let take = match from_config {
+                        Some(from_config) => from_config,
+                        // Journals written before provenance was recorded cannot distinguish an
+                        // explicit value equal to the old default from a default. Preserve them.
+                        None => current.is_none(),
+                    };
+                    take.then(|| Some(configured.clone()))
+                }
+                // Absence clears only values known to have come from configuration. Unknown
+                // legacy values are still preserved because they may have been explicit.
+                None => (current.is_some() && from_config == Some(true)).then_some(None),
             }
-            let take = match from_config {
-                Some(from_config) => from_config,
-                // Journals written before provenance was recorded cannot distinguish an explicit
-                // value equal to the old default from a default. Preserve unknown values.
-                None => current.is_none(),
-            };
-            take.then(|| configured.clone())
         }
 
         let config = self.config();

@@ -777,6 +777,22 @@ async fn config_reload_updates_defaults_without_replacing_session_choices() {
 }
 
 #[tokio::test]
+async fn config_reload_clears_only_config_derived_defaults_when_removed() {
+    let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
+    let client = home.session().await;
+    let meta = async || client.call("session.get", json!({})).await["state"].clone();
+
+    home.configure(r#"{"model":"bench/two"}"#);
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["model"], json!("bench/two"));
+    assert!(meta().await["effort"].is_null());
+
+    client.call("session.update", json!({"effort": "medium"})).await;
+    client.call("config.reload", json!({})).await;
+    assert_eq!(meta().await["effort"], json!("medium"));
+}
+
+#[tokio::test]
 async fn inherited_config_defaults_stay_reloadable_in_created_sessions() {
     let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
     let broker = home.broker().await;
@@ -799,7 +815,7 @@ async fn inherited_config_defaults_stay_reloadable_in_created_sessions() {
     config.as_object_mut().unwrap().remove("model");
     fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
     client.call("config.reload", json!({})).await;
-    assert_eq!(meta().await["model"], json!("bench/one"));
+    assert!(meta().await["model"].is_null());
 
     home.configure(r#"{"model":"bench/two","effort":"medium"}"#);
     client.call("config.reload", json!({})).await;

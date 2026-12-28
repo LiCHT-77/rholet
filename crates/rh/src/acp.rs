@@ -987,7 +987,7 @@ fn forward_event(
                 )?;
             }
             if let Some(model) = model {
-                let immediate = build_model_config_options(Some(model), Vec::new());
+                let immediate = build_model_config_options(model.as_deref(), Vec::new());
                 if !immediate.is_empty() {
                     notify(
                         connection,

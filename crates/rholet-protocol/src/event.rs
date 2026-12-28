@@ -35,9 +35,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
+        model: Option<Option<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        effort: Option<String>,
+        effort: Option<Option<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_from_config: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,13 +285,13 @@ impl SessionState {
                 if title.is_some() {
                     self.meta.title.clone_from(title);
                 }
-                if model.is_some() {
+                if let Some(model) = model {
                     self.meta.model.clone_from(model);
                     if let Some(from_config) = model_from_config {
                         self.meta.model_from_config = Some(*from_config);
                     }
                 }
-                if effort.is_some() {
+                if let Some(effort) = effort {
                     self.meta.effort.clone_from(effort);
                     if let Some(from_config) = effort_from_config {
                         self.meta.effort_from_config = Some(*from_config);

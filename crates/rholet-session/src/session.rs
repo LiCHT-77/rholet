@@ -340,8 +340,8 @@ impl Session {
                     model_from_config: model.as_ref().map(|_| false),
                     effort_from_config: effort.as_ref().map(|_| false),
                     title,
-                    model,
-                    effort,
+                    model: model.map(Some),
+                    effort: effort.map(Some),
                 })
             })
             .map_err(ErrorObject::internal)?;
