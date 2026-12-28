@@ -319,14 +319,14 @@ impl Session {
             ));
         }
         let previous_config = self.config();
-        let before = self.hub.read(|s| s.plugins.clone());
-        let was_active: Vec<String> = before
-            .iter()
-            .filter(|plugin| plugin.state == PluginState::Active)
-            .map(|plugin| plugin.name.clone())
-            .collect();
-        {
+        let was_active = {
             let _loading = self.loading.lock().await;
+            let before = self.hub.read(|s| s.plugins.clone());
+            let was_active: Vec<String> = before
+                .iter()
+                .filter(|plugin| plugin.state == PluginState::Active)
+                .map(|plugin| plugin.name.clone())
+                .collect();
             self.refresh_catalog()
                 .map_err(|e| ErrorObject::internal(format!("{e:#}")))?;
             for name in &was_active {
@@ -357,7 +357,8 @@ impl Session {
                 self.set_plugin_info_state(plugin, PluginState::Disabled);
             }
             self.host.lock().unwrap().take();
-        }
+            was_active
+        };
         self.activate(|spec| {
             spec.manifest.activate == Activate::Startup || was_active.contains(&spec.manifest.name)
         })

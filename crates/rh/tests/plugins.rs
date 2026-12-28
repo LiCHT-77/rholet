@@ -688,6 +688,56 @@ async fn config_reload_restarts_plugins_with_the_new_configuration() {
 }
 
 #[tokio::test]
+async fn config_reload_unloads_plugins_activated_while_it_waits() {
+    let home = Home::new(r#"{"plugins":{"slow":{"path":"slow.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/slow.ts"),
+        r#"export default async (rholet) => {
+          rholet.tools.register({
+            name: "slow_tool", description: "", parameters: { type: "object" },
+            permission: () => ({ kind: "none" }), run: () => "slow",
+          });
+          await rholet.fs.writeText("loading-started", "");
+          while ((await rholet.fs.stat("release")) === null) await rholet.sleep(10);
+        }"#,
+    )
+    .unwrap();
+    let client = home.session().await;
+    eventually("the startup plugin starts loading", async || {
+        home.read("loading-started").is_some()
+    })
+    .await;
+
+    home.configure(r#"{"plugins":{"slow":{"enabled":false,"path":"slow.ts"}}}"#);
+    let rpc = client.session.rpc.clone();
+    let reload = tokio::spawn(async move { rpc.call::<Value>("config.reload", json!({})).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!reload.is_finished(), "reload must wait for the plugin to load");
+    home.write("release", "");
+    reload.await.unwrap().unwrap();
+
+    let tools = client.call("tool.list", json!({})).await;
+    assert!(
+        !tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "slow_tool"),
+        "{tools}"
+    );
+    let slow = client
+        .call("plugin.list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["name"] == "slow")
+        .cloned()
+        .unwrap();
+    assert_eq!(slow["state"], json!("disabled"));
+}
+
+#[tokio::test]
 async fn config_reload_waits_for_turn_after_hooks() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"hooks":{"config":{"hooks":[{"on":"turn.after","command":"sleep 1; touch after-done"}]}}}}"#,
