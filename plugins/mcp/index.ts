@@ -2,7 +2,7 @@ import { type McpServer, type Rholet, definePlugin } from "@rholet/sdk";
 import { Prompts } from "./prompts";
 import { Watch, registerResourceTools } from "./resources";
 import { Server, SignInRequired } from "./server";
-import { Tools, safeNames } from "./tools";
+import { ToolNames, Tools, safeNames } from "./tools";
 
 const MAX_INSTRUCTIONS = 4000;
 
@@ -36,6 +36,7 @@ const CAPABILITIES = { elicitation: { form: {}, url: {} } };
 export default definePlugin((rholet) => {
   const servers = new Map<string, Server>();
   const tools = new Map<string, Tools>();
+  const toolNames = new ToolNames();
   const prompts = new Map<string, Prompts>();
   const watches = new Map<string, Watch>();
   const changed = new Set<string>();
@@ -62,6 +63,7 @@ export default definePlugin((rholet) => {
         server,
         (server, tool, input, options) => server.request("tools/call", { name: tool.name, arguments: input }, options),
         labels.get(name)!,
+        toolNames,
       ),
       prompts: new Prompts(server),
       watch: new Watch(server),

@@ -15,7 +15,7 @@ const cleanName = (name: string, limit: number) => name.replace(/[^a-zA-Z0-9_-]/
 /**
  * Gives original tool names model-safe public names. An assignment is never reused for another
  * original during the session, so a collision that appears later cannot rename an existing tool
- * out from under its permission rules.
+ * out from under its permission rules or make one public name change servers.
  */
 export class ToolNames {
   readonly #assigned = new Map<string, string>();
@@ -76,9 +76,8 @@ export class Tools {
     readonly call: CallTool,
     /** The server's part of the tool names. */
     readonly label: string,
+    readonly names: ToolNames,
   ) {}
-
-  readonly names = new ToolNames();
 
   #fullName = (tool: any) => `mcp__${this.label}__${tool.name}`;
 

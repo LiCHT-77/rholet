@@ -398,6 +398,58 @@ async fn a_collision_that_appears_later_does_not_steal_a_denied_tool_name() {
 }
 
 #[tokio::test]
+async fn colliding_names_from_two_servers_keep_their_own_targets() {
+    let one = Stub::modern(json!({"tools": {}}), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("act")]}).into(),
+        "tools/call" => text("one"),
+        _ => not_found(),
+    })
+    .await;
+    let two = Stub::modern(json!({"tools": {}}), |ask| match ask.rpc() {
+        "tools/list" => json!({"tools": [tool("act")]}).into(),
+        "tools/call" => text("two"),
+        _ => not_found(),
+    })
+    .await;
+    let prefix = "a".repeat(70);
+    let first = format!("{prefix}x");
+    let second = format!("{prefix}y");
+    let mut servers = serde_json::Map::new();
+    servers.insert(first.clone(), json!({"url": format!("{}/mcp", one.url)}));
+    servers.insert(second.clone(), json!({"url": format!("{}/mcp", two.url)}));
+    let home = home(Value::Object(servers)).await;
+    let mut client = home.session().await;
+    client.ask("hi").await;
+    let names = |home: &Home| {
+        let mut names: Vec<String> = home.model.request(0)["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .filter(|name| name.starts_with("mcp__"))
+            .collect();
+        names.sort();
+        names
+    };
+    let names = names(&home);
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_ne!(names[0], names[1], "{names:?}");
+
+    let mut answers = Vec::new();
+    for name in &names {
+        answers.push((name.clone(), client.ask(&format!("call {name} {{}}")).await));
+    }
+    let mut targets: Vec<_> = answers.iter().map(|(_, answer)| answer.as_str()).collect();
+    targets.sort();
+    assert_eq!(targets, ["done: one", "done: two"]);
+
+    command(&client, &format!("/mcp reconnect {first}")).await;
+    for (name, answer) in answers {
+        assert_eq!(client.ask(&format!("call {name} {{}}")).await, answer);
+    }
+}
+
+#[tokio::test]
 async fn a_server_that_refuses_to_list_prompts_keeps_its_tools() {
     let stub = Stub::modern(json!({"tools": {}, "prompts": {}}), |ask| match ask.rpc() {
         "tools/list" => json!({"tools": [tool("hi")]}).into(),
