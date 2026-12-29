@@ -1,5 +1,5 @@
 name = "context"
-version = "0.3.0"
+version = "0.4.0"
 description = "System prompt, AGENTS.md files, and compaction of long conversations"
 activate = "turn"
 
