@@ -2,9 +2,14 @@ import { definePlugin } from "@rholet/sdk";
 
 type Mode = "on" | "only" | "off";
 
-const DESCRIPTION = `Run JavaScript in a sandbox: the \`script\` string is the raw body of an async function (not a code fence). Tools are \`await tools.<name>(args)\`; calls resolve to JSON values, or text for tools without an output type, and reject on failure. Only what you \`return\` or \`text()\` comes back, so filter, join and count inside the script. The sandbox is plain JavaScript without Node or browser APIs (no \`process\`, \`require\`, \`fs\`, \`fetch\` or timers): reach files, commands and the network through tools.
-Before first use, \`return await api(...)\` shows APIs: a namespace, tools by name, or \`{ query: "what you want to do", namespace? }\` to search. Ask for everything you need in one call.
-Also: \`console.log()\`, \`image(dataUrlOrImageBlock)\`, \`exit()\`, \`store(key, value)\`/\`load(key)\` across calls, an optional first line \`// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}\`.`;
+const DESCRIPTION = [
+  "Run JavaScript in a sandbox: `script` is the raw body of an async function. Tools are `await tools.<name>(args)`; calls resolve to JSON values (or text) and reject on failure. Only what you `return` or `text()` comes back, so filter, join and count inside the script. There are no Node or browser APIs (`process`, `require`, `fs`, `fetch`, timers); use tools for files, commands and the network.",
+  "Before first use, `return await api(...)` shows namespaces, tool signatures, or matches for `{ query: \"what you want to do\", namespace? }`.",
+  "Also: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`.",
+].join("\n");
+
+// Azure OpenAI rejects tool descriptions over 1024 characters.
+const MAX_DESCRIPTION_CHARS = 1000;
 
 const jsName = (name: string) => {
   const identifier = [...name]
@@ -59,10 +64,20 @@ export default definePlugin((rholet) => {
     const scriptable = [...direct, ...[...namespaces].map(([name, count]) => `\`${name}\` (${count} tools)`)].join(
       ", ",
     );
-    const guidance = `\n\nScript-callable tools: ${scriptable || "none"}. Use \`return await api(...)\` in a script for exact signatures, especially inside MCP namespaces.`;
+    const fullGuidance = `\n\nScript-callable tools: ${scriptable}.`;
+    const fallbackGuidance = "\n\nDiscover script-callable tools with `return await api(...)`.";
+    const emptyGuidance = "\n\nNo other tools are currently scriptable.";
     const tools = payload.tools
       .filter((tool) => mode !== "only" || tool.name === "codemode")
-      .map((tool) => (tool.name === "codemode" ? { ...tool, description: `${tool.description}${guidance}` } : tool));
+      .map((tool) => {
+        if (tool.name !== "codemode") return tool;
+        const guidance = !scriptable
+          ? emptyGuidance
+          : tool.description.length + fullGuidance.length <= MAX_DESCRIPTION_CHARS
+            ? fullGuidance
+            : fallbackGuidance;
+        return { ...tool, description: `${tool.description}${guidance}` };
+      });
     return { tools };
   });
 });

@@ -143,6 +143,50 @@ async fn codemode_only_hides_direct_tools_but_keeps_them_scriptable() {
     assert_eq!(tools, ["codemode"]);
     let description = request["tools"][0]["description"].as_str().unwrap();
     assert!(description.contains("Script-callable tools"), "{description}");
+    assert!(
+        description.chars().count() <= 1000,
+        "{}",
+        description.chars().count()
+    );
+}
+
+#[tokio::test]
+async fn codemode_description_stays_within_provider_limits_when_the_tool_list_is_long() {
+    let home = Home::new(r#"{"plugins":{"many":{"path":"many.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/many.ts"),
+        r#"export default (rholet) => {
+          for (let index = 0; index < 30; index++) {
+            rholet.tools.register({
+              name: "very_long_scriptable_tool_name_number_" + index,
+              description: "", parameters: { type: "object" },
+              permission: () => ({ kind: "none" }), run: () => "ok",
+            });
+          }
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    let description = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "codemode")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        description.chars().count() <= 1000,
+        "{}",
+        description.chars().count()
+    );
+    assert!(
+        description.contains("Discover script-callable tools"),
+        "{description}"
+    );
 }
 
 #[tokio::test]
