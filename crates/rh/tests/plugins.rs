@@ -169,6 +169,27 @@ async fn codemode_exact_tool_names_win_over_normalized_aliases() {
 }
 
 #[tokio::test]
+async fn codemode_case_insensitive_names_ignore_a_tools_own_alias() {
+    let home = Home::new(r#"{"plugins":{"hyphen":{"path":"hyphen.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/hyphen.ts"),
+        r#"export default (rholet) => {
+          rholet.tools.register({
+            name: "hyphen-probe", description: "", parameters: { type: "object" },
+            permission: () => ({ kind: "none" }), run: () => "hyphen",
+          });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"return await tools.HyphenProbe({})"}"#)
+        .await;
+    assert!(answer.contains("hyphen"), "{answer}");
+}
+
+#[tokio::test]
 async fn codemode_serializes_tools_that_do_not_allow_parallel_calls() {
     let home = Home::new(r#"{"plugins":{"probe":{"path":"probe.ts"}}}"#).await;
     fs::write(

@@ -239,7 +239,12 @@
 				}
 				const wanted = comparable(property);
 				const exact = names.filter((name) => comparable(name) === wanted);
-				if (exact.length === 1) return Reflect.get(object, exact[0], receiver);
+				const exactValues = [];
+				for (const name of exact) {
+					const value = Reflect.get(object, name, receiver);
+					if (!exactValues.includes(value)) exactValues.push(value);
+				}
+				if (exactValues.length === 1) return exactValues[0];
 				const found = fallback?.(property);
 				if (found !== undefined) return found;
 				const close = exact.length > 0 ? exact : names.filter((name) => wanted && (comparable(name).includes(wanted) || wanted.includes(comparable(name))));
