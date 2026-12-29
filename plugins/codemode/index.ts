@@ -41,7 +41,9 @@ export default definePlugin((rholet) => {
   }
 
   rholet.hooks.on("model.prepare", (payload) => {
-    if (mode === "off" || !payload.tools.some((tool) => tool.name === "codemode")) return undefined;
+    if (mode === "off") return undefined;
+    const hasCodemode = payload.tools.some((tool) => tool.name === "codemode");
+    if (mode !== "only" && !hasCodemode) return undefined;
     const direct: string[] = [];
     const namespaces = new Map<string, number>();
     for (const tool of rholet.tools.list().filter((tool) => tool.name !== "codemode")) {
@@ -58,9 +60,9 @@ export default definePlugin((rholet) => {
       ", ",
     );
     const section = `\n\n## codemode\nUse the \`codemode\` tool for multi-step or repetitive tool work: call tools from one JavaScript script and return only the useful result. Script-callable tools: ${scriptable || "none"}. Use \`return await api(...)\` in a script for exact signatures, especially inside MCP namespaces.`;
-    return {
-      tools: mode === "only" ? payload.tools.filter((tool) => tool.name === "codemode") : undefined,
-      system_suffix: `${payload.system_suffix}${section}`,
-    };
+    const patch: { tools?: typeof payload.tools; system_suffix?: string } = {};
+    if (mode === "only") patch.tools = payload.tools.filter((tool) => tool.name === "codemode");
+    if (hasCodemode) patch.system_suffix = `${payload.system_suffix}${section}`;
+    return patch;
   });
 });

@@ -240,6 +240,28 @@ async fn codemode_only_mode_is_not_charged_for_hidden_tools_in_the_context_budge
 }
 
 #[tokio::test]
+async fn codemode_only_still_hides_tools_when_another_hook_removes_codemode() {
+    let home = Home::new(
+        r#"{"plugins":{"codemode":{"config":{"mode":"only"}},"remove-codemode":{"path":"remove.ts"}}}"#,
+    )
+    .await;
+    fs::write(
+        home.path("config/rholet/remove.ts"),
+        r#"export default (rholet) => {
+          rholet.hooks.on("model.prepare", (payload) => ({
+            tools: payload.tools.filter((tool) => tool.name !== "codemode"),
+          }));
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    assert_eq!(request["tools"].as_array().map_or(0, Vec::len), 0);
+}
+
+#[tokio::test]
 async fn codemode_nested_tools_keep_session_permissions() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"readonly"}}}}"#).await;
     let mut client = home.session().await;
