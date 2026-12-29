@@ -222,6 +222,7 @@ impl HostOps for Session {
                     let result = rpc.call(&method, args["params"].clone()).await;
                     result.map_err(|e: ErrorObject| PluginError::new(e.message))
                 }
+                "codemode.run" => crate::codemode::run(self.clone(), plugin.clone(), args).await,
                 "sessions.next_event" => {
                     let notifications = self.connection(&plugin, &args, |c| c.notifications.clone())?;
                     let next = notifications.lock().await.recv().await;

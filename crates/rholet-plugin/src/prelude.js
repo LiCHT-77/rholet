@@ -478,6 +478,9 @@
           }),
         list: () => opSync("tools.list"),
       },
+      codemode: {
+        run: (request, { signal } = {}) => op("codemode.run", request, signal),
+      },
       providers: {
         register: ({ id, auth, api, stream, models }) =>
           register("provider", id, { auth: auth ?? null, api: api ?? null }, {

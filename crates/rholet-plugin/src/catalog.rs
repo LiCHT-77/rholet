@@ -64,6 +64,7 @@ const BUILTINS: &[(&str, &str)] = builtins![
     "agent-loop",
     "anthropic",
     "chatgpt",
+    "codemode",
     "commands",
     "context",
     "hooks",

@@ -158,11 +158,11 @@ export default definePlugin((rholet) => {
   };
 
   rholet.context.register({
-    async build({ messages, covered, turn_id }, { signal }) {
+    async build({ messages, covered, turn_id, tools }, { signal }) {
       const environment = `<environment>\nWorking directory: ${rholet.session.cwd}\nDate: ${new Date().toISOString().slice(0, 10)}\n</environment>`;
       const system = [system_prompt, environment, ...(await instructions())].join("\n\n");
       const fixedOverhead =
-        estimateText(system) + estimateText(JSON.stringify(rholet.tools.list())) + output_reserve_tokens;
+        estimateText(system) + estimateText(JSON.stringify(tools ?? rholet.tools.list())) + output_reserve_tokens;
       const contextLimit = modelContextTokens();
       if (configuredMaxTokens === undefined && fixedOverhead >= contextLimit) {
         throw new Error(

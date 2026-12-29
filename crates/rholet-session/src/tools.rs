@@ -25,6 +25,12 @@ pub struct ToolCall {
     input: Value,
 }
 
+impl ToolCall {
+    pub(crate) fn new(id: CallId, name: String, input: Value) -> Self {
+        Self { id, name, input }
+    }
+}
+
 impl Serialize for ToolCall {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

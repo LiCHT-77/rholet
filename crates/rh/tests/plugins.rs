@@ -26,6 +26,7 @@ async fn plugins_load_when_they_are_first_needed() {
         [
             "agent-loop",
             "anthropic",
+            "codemode",
             "context",
             "permissions",
             "skills",
@@ -33,6 +34,316 @@ async fn plugins_load_when_they_are_first_needed() {
             "tools"
         ]
     );
+}
+
+#[tokio::test]
+async fn codemode_runs_javascript_and_composes_tools() {
+    let home = Home::new(AUTO).await;
+    home.write("input.txt", "hello");
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"const text = await tools.read({path: 'input.txt'}); return text.trim() + ' world'"}"#)
+        .await;
+    assert!(answer.contains("Script completed"), "{answer}");
+    assert!(answer.contains("hello world"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_limits_tool_call_memory_before_it_reaches_the_host() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"const big = 'x'.repeat(1024 * 1024 + 1); await tools.write({path: 'big.txt', content: big}); return 'bad'"}"#)
+        .await;
+    assert!(answer.contains("Script failed"), "{answer}");
+    assert!(answer.contains("arguments exceed"), "{answer}");
+    assert!(!home.path("cwd/big.txt").exists());
+}
+
+#[tokio::test]
+async fn codemode_reports_script_errors_and_keeps_state() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"store('answer', 41); return load('answer') + 1"}"#)
+        .await;
+    assert!(answer.contains("Script completed"), "{answer}");
+    assert!(answer.contains("42"), "{answer}");
+    let answer = client
+        .ask(r#"call codemode {"script":"return typeof process + ':' + load('answer')"}"#)
+        .await;
+    assert!(answer.contains("undefined:41"), "{answer}");
+    let answer = client
+        .ask(r#"call codemode {"script":"throw new Error('broken')"}"#)
+        .await;
+    assert!(answer.contains("Script failed"), "{answer}");
+    assert!(answer.contains("broken"), "{answer}");
+    let answer = client
+        .ask(r#"call codemode {"script":"try { store('', 1) } catch (error) {}; store('valid', 2); return load('valid')"}"#)
+        .await;
+    assert!(answer.contains("Script completed"), "{answer}");
+    let answer = client
+        .ask(r#"call codemode {"script":"return load('valid')"}"#)
+        .await;
+    assert!(answer.contains("2"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_discovers_tools_and_runs_calls_in_parallel() {
+    let home = Home::new(AUTO).await;
+    home.write("one.txt", "one");
+    home.write("two.txt", "two");
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"const docs = await api({query: 'read'}); const values = await Promise.all([tools.read({path: 'one.txt'}), tools.read({path: 'two.txt'})]); return docs.includes('declare function read') + ':' + values.join('/')"}"#)
+        .await;
+    assert!(answer.contains("true:1\tone/1\ttwo"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_times_out_computing_scripts() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let input = json!({"script": "// @options: {\"timeout_ms\": 50}\nwhile (true) {}"});
+    let answer = client.ask(&format!("call codemode {input}")).await;
+    assert!(answer.contains("Script failed"), "{answer}");
+    assert!(answer.contains("timed out"), "{answer}");
+
+    let input = json!({"script": "// @options: {\"timeout_ms\": 50}\nwhile (true) await null"});
+    let answer = client.ask(&format!("call codemode {input}")).await;
+    assert!(answer.contains("Script failed"), "{answer}");
+    assert!(answer.contains("timed out"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_only_hides_direct_tools_but_keeps_them_scriptable() {
+    let home = Home::new(
+        r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"codemode":{"config":{"mode":"only"}}}}"#,
+    )
+    .await;
+    home.write("input.txt", "hidden");
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"return await tools.read({path: 'input.txt'})"}"#)
+        .await;
+    assert!(answer.contains("hidden"), "{answer}");
+    let request = home.model.request(0);
+    let tools: Vec<_> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["codemode"]);
+    let description = request["tools"][0]["description"].as_str().unwrap();
+    assert!(description.contains("Script-callable tools"), "{description}");
+    assert!(
+        description.chars().count() <= 1000,
+        "{}",
+        description.chars().count()
+    );
+}
+
+#[tokio::test]
+async fn codemode_description_stays_within_provider_limits_when_the_tool_list_is_long() {
+    let home = Home::new(r#"{"plugins":{"many":{"path":"many.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/many.ts"),
+        r#"export default (rholet) => {
+          for (let index = 0; index < 30; index++) {
+            rholet.tools.register({
+              name: "very_long_scriptable_tool_name_number_" + index,
+              description: "", parameters: { type: "object" },
+              permission: () => ({ kind: "none" }), run: () => "ok",
+            });
+          }
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    let description = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "codemode")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        description.chars().count() <= 1000,
+        "{}",
+        description.chars().count()
+    );
+    assert!(
+        description.contains("Discover script-callable tools"),
+        "{description}"
+    );
+}
+
+#[tokio::test]
+async fn codemode_exact_tool_names_win_over_normalized_aliases() {
+    let home = Home::new(r#"{"plugins":{"aliases":{"path":"aliases.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/aliases.ts"),
+        r#"export default (rholet) => {
+          for (const [name, result] of [["collision-probe", "hyphen"], ["collision_probe", "exact"]]) {
+            rholet.tools.register({
+              name, description: "", parameters: { type: "object" },
+              permission: () => ({ kind: "none" }), run: () => result,
+            });
+          }
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"return await tools.collision_probe({})"}"#)
+        .await;
+    assert!(answer.contains("exact"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_case_insensitive_names_ignore_a_tools_own_alias() {
+    let home = Home::new(r#"{"plugins":{"hyphen":{"path":"hyphen.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/hyphen.ts"),
+        r#"export default (rholet) => {
+          rholet.tools.register({
+            name: "hyphen-probe", description: "", parameters: { type: "object" },
+            permission: () => ({ kind: "none" }), run: () => "hyphen",
+          });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"return await tools.HyphenProbe({})"}"#)
+        .await;
+    assert!(answer.contains("hyphen"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_serializes_tools_that_do_not_allow_parallel_calls() {
+    let home = Home::new(r#"{"plugins":{"probe":{"path":"probe.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/probe.ts"),
+        r#"export default (rholet) => {
+          let active = 0;
+          let overlapped = false;
+          rholet.tools.register({
+            name: "overlap_probe", description: "", parameters: { type: "object" },
+            permission: () => ({ kind: "none" }),
+            run: async () => {
+              if (active > 0) overlapped = true;
+              active++;
+              await rholet.sleep(50);
+              active--;
+              return overlapped ? "overlap" : "clean";
+            },
+          });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"const results = await Promise.all([tools.overlap_probe({}), tools.overlap_probe({})]); return results.join(',')"}"#)
+        .await;
+    assert!(answer.contains("clean,clean"), "{answer}");
+    assert!(!answer.contains("overlap"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_only_mode_is_not_charged_for_hidden_tools_in_the_context_budget() {
+    let home = Home::new(
+        r#"{"plugins":{"codemode":{"config":{"mode":"only"}},"context":{"config":{"system_prompt":"","context_tokens":{"*":1000},"output_reserve_tokens":0}}}}"#,
+    )
+    .await;
+    let mut client = home.session().await;
+
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    let tools: Vec<_> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["codemode"]);
+}
+
+#[tokio::test]
+async fn codemode_guidance_reaches_models_with_a_custom_context_plugin() {
+    let home = Home::new(
+        r#"{"slots":{"context":"plain"},"plugins":{"plain":{"path":"plain.ts"},"codemode":{"config":{"mode":"only"}}}}"#,
+    )
+    .await;
+    fs::write(
+        home.path("config/rholet/plain.ts"),
+        r#"export default (rholet) => {
+          rholet.context.register({
+            build: ({ messages }) => ({ system: "custom system", messages }),
+          });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    let system = request["system"][0]["text"].as_str().unwrap();
+    assert!(system.starts_with("custom system"), "{system}");
+    let description = request["tools"][0]["description"].as_str().unwrap();
+    assert!(description.contains("Script-callable tools"), "{description}");
+}
+
+#[tokio::test]
+async fn codemode_only_still_hides_tools_when_another_hook_removes_codemode() {
+    let home = Home::new(
+        r#"{"plugins":{"codemode":{"config":{"mode":"only"}},"remove-codemode":{"path":"remove.ts"}}}"#,
+    )
+    .await;
+    fs::write(
+        home.path("config/rholet/remove.ts"),
+        r#"export default (rholet) => {
+          rholet.hooks.on("model.prepare", (payload) => ({
+            tools: payload.tools.filter((tool) => tool.name !== "codemode"),
+          }));
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    assert_eq!(request["tools"].as_array().map_or(0, Vec::len), 0);
+}
+
+#[tokio::test]
+async fn codemode_nested_tools_keep_session_permissions() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"readonly"}}}}"#).await;
+    let mut client = home.session().await;
+
+    let answer = client
+        .ask(r#"call codemode {"script":"await tools.write({path: 'blocked.txt', content: 'no'}); return 'bad'"}"#)
+        .await;
+    assert!(answer.contains("Script failed"), "{answer}");
+    assert!(
+        answer.contains("read-only") || answer.contains("denied"),
+        "{answer}"
+    );
+    assert!(!home.path("cwd/blocked.txt").exists());
 }
 
 #[tokio::test]
@@ -1163,12 +1474,15 @@ async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() 
     assert_eq!(
         tools,
         [
-            "ask_user", "bash", "edit", "exec", "glob", "grep", "ls", "read", "write"
+            "ask_user", "bash", "codemode", "edit", "exec", "glob", "grep", "ls", "read", "write"
         ]
     );
     client.call("plugin.disable", json!({"name": "tools"})).await;
     client.call("plugin.enable", json!({"name": "subagent"})).await;
-    assert_eq!(names(client.call("tool.list", json!({})).await), ["task"]);
+    assert_eq!(
+        names(client.call("tool.list", json!({})).await),
+        ["codemode", "task"]
+    );
     assert_eq!(client.ask("hi").await, "echo: hi");
     let broken = client
         .state()

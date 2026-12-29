@@ -3358,6 +3358,7 @@ dependencies = [
  "rholet-plugin",
  "rholet-protocol",
  "rholet-store",
+ "rquickjs",
  "rustix",
  "serde",
  "serde_json",

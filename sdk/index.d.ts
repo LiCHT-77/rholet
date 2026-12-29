@@ -41,6 +41,10 @@ export interface Rholet {
     register(tool: Tool): Disposable;
     list(): ToolDefinition[];
   };
+  /** Runs one JavaScript script in the codemode sandbox. */
+  readonly codemode: {
+    run(request: { script: string }, options?: CallOptions): Promise<{ content: Block[]; is_error: boolean }>;
+  };
   readonly providers: { register(provider: Provider): Disposable };
   /** Active only when `slots.loop` in config.json names this plugin. A loop reports a limit it
    * deliberately stopped at by throwing an Error named `TurnIncompleteError` with a stable reason
@@ -56,6 +60,8 @@ export interface Rholet {
           covered?: boolean;
           /** Turn whose context is being built, when the build belongs to one. */
           turn_id?: string;
+          /** Tool definitions that will accompany generation, after `model.prepare` hooks. */
+          tools?: ToolDefinition[];
         },
         options: { signal: AbortSignal },
       ): Promise<ContextBuild> | ContextBuild;
@@ -609,6 +615,11 @@ export interface Hooks {
   "prompt.submit": { payload: { text: string }; patch: { text?: string; deny?: string } };
   "turn.before": { payload: { turn_id: string }; patch: {} };
   "turn.after": { payload: { turn_id: string; outcome: TurnOutcome }; patch: {} };
+  /** Runs before context budgeting for a live generation, so plugins can remove tool definitions cheaply. */
+  "model.prepare": {
+    payload: { tools: ToolDefinition[] };
+    patch: { tools?: ToolDefinition[] };
+  };
   "model.before": {
     payload: Required<Omit<CompletionRequest, "max_tokens" | "effort">> & { max_tokens?: number; effort?: string };
     patch: Partial<CompletionRequest>;
