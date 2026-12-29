@@ -164,7 +164,10 @@ impl Session {
         cancel: &CancellationToken,
         turn_id: Option<&TurnId>,
     ) -> OpResult {
-        Ok(self.build_context_inner(cancel, turn_id, true, None).await?.value)
+        Ok(self
+            .build_context_inner(cancel, turn_id, true, None, None)
+            .await?
+            .value)
     }
 
     async fn build_context_inner(
@@ -173,6 +176,7 @@ impl Session {
         turn_id: Option<&TurnId>,
         expand_reused_messages: bool,
         tools: Option<&[Value]>,
+        system_suffix: Option<&str>,
     ) -> OpResult<BuiltContext> {
         let name = self.config().slots.context.clone();
         let context = self
@@ -198,6 +202,10 @@ impl Session {
         if let Some(tools) = tools {
             request.push_str(",\"tools\":");
             request.push_str(&serde_json::to_string(tools)?);
+        }
+        if let Some(system_suffix) = system_suffix.filter(|suffix| !suffix.is_empty()) {
+            request.push_str(",\"system_suffix\":");
+            request.push_str(&serde_json::to_string(system_suffix)?);
         }
         request.push('}');
         let mut built = self.invoke_serialized(&context, "build", request, cancel).await?;
@@ -245,19 +253,29 @@ impl Session {
             let prepared = self
                 .run_hooks_lazy(
                     "model.prepare",
-                    || json!({"tools": request.tools.clone()}),
+                    || json!({"tools": request.tools.clone(), "system_suffix": ""}),
                     cancel,
                 )
                 .await
                 .map_err(PluginError::new)?;
-            if let Some(mut prepared) = prepared
-                && let Some(tools) = prepared.get_mut("tools").map(Value::take)
-            {
-                request.tools = serde_json::from_value(tools)?;
+            let mut system_suffix = String::new();
+            if let Some(mut prepared) = prepared {
+                if let Some(tools) = prepared.get_mut("tools").map(Value::take) {
+                    request.tools = serde_json::from_value(tools)?;
+                }
+                if let Some(suffix) = prepared.get("system_suffix").and_then(Value::as_str) {
+                    system_suffix = suffix.to_owned();
+                }
             }
             if request.messages.is_null() {
                 let context = self
-                    .build_context_inner(cancel, turn_id.as_ref(), false, Some(&request.tools))
+                    .build_context_inner(
+                        cancel,
+                        turn_id.as_ref(),
+                        false,
+                        Some(&request.tools),
+                        Some(&system_suffix),
+                    )
                     .await?;
                 reused_messages_json = context.reused_messages_json;
                 if reused_messages_json.is_none() {
