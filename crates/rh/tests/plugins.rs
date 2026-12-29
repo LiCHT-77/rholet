@@ -141,8 +141,8 @@ async fn codemode_only_hides_direct_tools_but_keeps_them_scriptable() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(tools, ["codemode"]);
-    let system = request["system"][0]["text"].as_str().unwrap();
-    assert!(system.contains("## codemode"), "{system}");
+    let description = request["tools"][0]["description"].as_str().unwrap();
+    assert!(description.contains("Script-callable tools"), "{description}");
 }
 
 #[tokio::test]
@@ -260,7 +260,8 @@ async fn codemode_guidance_reaches_models_with_a_custom_context_plugin() {
     let request = home.model.request(0);
     let system = request["system"][0]["text"].as_str().unwrap();
     assert!(system.starts_with("custom system"), "{system}");
-    assert!(system.contains("## codemode"), "{system}");
+    let description = request["tools"][0]["description"].as_str().unwrap();
+    assert!(description.contains("Script-callable tools"), "{description}");
 }
 
 #[tokio::test]

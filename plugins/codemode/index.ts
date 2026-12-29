@@ -59,10 +59,10 @@ export default definePlugin((rholet) => {
     const scriptable = [...direct, ...[...namespaces].map(([name, count]) => `\`${name}\` (${count} tools)`)].join(
       ", ",
     );
-    const section = `\n\n## codemode\nUse the \`codemode\` tool for multi-step or repetitive tool work: call tools from one JavaScript script and return only the useful result. Script-callable tools: ${scriptable || "none"}. Use \`return await api(...)\` in a script for exact signatures, especially inside MCP namespaces.`;
-    const patch: { tools?: typeof payload.tools; system_suffix?: string } = {};
-    if (mode === "only") patch.tools = payload.tools.filter((tool) => tool.name === "codemode");
-    if (hasCodemode) patch.system_suffix = `${payload.system_suffix}${section}`;
-    return patch;
+    const guidance = `\n\nScript-callable tools: ${scriptable || "none"}. Use \`return await api(...)\` in a script for exact signatures, especially inside MCP namespaces.`;
+    const tools = payload.tools
+      .filter((tool) => mode !== "only" || tool.name === "codemode")
+      .map((tool) => (tool.name === "codemode" ? { ...tool, description: `${tool.description}${guidance}` } : tool));
+    return { tools };
   });
 });

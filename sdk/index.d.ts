@@ -62,8 +62,6 @@ export interface Rholet {
           turn_id?: string;
           /** Tool definitions that will accompany generation, after `model.prepare` hooks. */
           tools?: ToolDefinition[];
-          /** System text the host appends after the build. Count it in the budget, but do not return it. */
-          system_suffix?: string;
         },
         options: { signal: AbortSignal },
       ): Promise<ContextBuild> | ContextBuild;
@@ -619,8 +617,8 @@ export interface Hooks {
   "turn.after": { payload: { turn_id: string; outcome: TurnOutcome }; patch: {} };
   /** Runs before context budgeting for a live generation, so plugins can remove tool definitions cheaply. */
   "model.prepare": {
-    payload: { tools: ToolDefinition[]; system_suffix: string };
-    patch: { tools?: ToolDefinition[]; system_suffix?: string };
+    payload: { tools: ToolDefinition[] };
+    patch: { tools?: ToolDefinition[] };
   };
   "model.before": {
     payload: Required<Omit<CompletionRequest, "max_tokens" | "effort">> & { max_tokens?: number; effort?: string };
