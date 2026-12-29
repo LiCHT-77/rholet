@@ -288,6 +288,7 @@ impl Session {
                     request.system = context.value["system"].as_str().unwrap_or_default().into();
                 }
             }
+            request.system.push_str(&system_suffix);
             let patched = self
                 .run_hooks_lazy(
                     "model.before",

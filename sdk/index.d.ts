@@ -62,7 +62,7 @@ export interface Rholet {
           turn_id?: string;
           /** Tool definitions that will accompany generation, after `model.prepare` hooks. */
           tools?: ToolDefinition[];
-          /** Additional system text supplied by `model.prepare` hooks and counted in the context budget. */
+          /** System text the host appends after the build. Count it in the budget, but do not return it. */
           system_suffix?: string;
         },
         options: { signal: AbortSignal },

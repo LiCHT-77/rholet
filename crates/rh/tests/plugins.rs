@@ -240,6 +240,30 @@ async fn codemode_only_mode_is_not_charged_for_hidden_tools_in_the_context_budge
 }
 
 #[tokio::test]
+async fn codemode_guidance_reaches_models_with_a_custom_context_plugin() {
+    let home = Home::new(
+        r#"{"slots":{"context":"plain"},"plugins":{"plain":{"path":"plain.ts"},"codemode":{"config":{"mode":"only"}}}}"#,
+    )
+    .await;
+    fs::write(
+        home.path("config/rholet/plain.ts"),
+        r#"export default (rholet) => {
+          rholet.context.register({
+            build: ({ messages }) => ({ system: "custom system", messages }),
+          });
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+
+    assert_eq!(client.ask("hi").await, "echo: hi");
+    let request = home.model.request(0);
+    let system = request["system"][0]["text"].as_str().unwrap();
+    assert!(system.starts_with("custom system"), "{system}");
+    assert!(system.contains("## codemode"), "{system}");
+}
+
+#[tokio::test]
 async fn codemode_only_still_hides_tools_when_another_hook_removes_codemode() {
     let home = Home::new(
         r#"{"plugins":{"codemode":{"config":{"mode":"only"}},"remove-codemode":{"path":"remove.ts"}}}"#,
