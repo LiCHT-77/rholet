@@ -1176,9 +1176,7 @@ async fn model_before_max_tokens_and_effort_reach_the_provider() {
     let request = home.model.request(0);
     assert_eq!(request["max_tokens"], 77);
     assert_eq!(request["output_config"]["effort"], "xhigh");
-    let system = request["system"][0]["text"].as_str().unwrap();
-    assert!(system.starts_with("patched system"), "{system}");
-    assert!(system.contains("## codemode"), "{system}");
+    assert_eq!(request["system"][0]["text"], "patched system");
 }
 
 #[tokio::test]
