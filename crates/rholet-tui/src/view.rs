@@ -1206,7 +1206,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let width = area.width.max(4) as usize;
     let (rows, (cursor_row, cursor_column)) = app.editor.layout(width - 2);
-    let input_rows = rows.len().min(MAX_INPUT_ROWS);
+    let other_rows = 4; // the transcript, the two input borders and the status line
+    let max_input_rows = (area.height as usize).saturating_sub(other_rows).max(1);
+    let input_rows = rows.len().min(MAX_INPUT_ROWS).min(max_input_rows);
     let first_row = (cursor_row + 1).saturating_sub(input_rows);
 
     let approvals = app.live.as_ref().map_or(0, |l| l.0.state.approvals.len());
@@ -2938,5 +2940,17 @@ mod tests {
             let screen = f.screen();
             assert_eq!(screen.matches("rm -rf ~").count(), 2, "{command:?}\n{screen}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_tall_draft_keeps_its_cursor_visible_in_a_short_terminal() {
+        let mut f = Fixture::new(40, 8).await;
+        let draft = (1..=9).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        f.app.editor.insert(&draft);
+        let screen = f.screen();
+        assert!(screen.contains("line9"), "{screen}");
+        let cursor = f.terminal.get_cursor_position().unwrap();
+        assert_eq!(screen.lines().nth(cursor.y as usize), Some("line9"), "{screen}");
+        assert_eq!(cursor.x, 5);
     }
 }
