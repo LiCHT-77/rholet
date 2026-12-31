@@ -421,6 +421,9 @@ impl App {
             Message::Error(text) => self.say(NoticeLevel::Error, text),
         }
         let shown = self.approval().map(|a| a.id.clone());
+        if shown.is_none() {
+            self.approval_command_input = false;
+        }
         if self.approval_seen.as_ref().map(|(id, _)| id) != shown.as_ref() {
             self.approval_seen = shown.map(|id| (id, now_ms()));
             self.approval_choice = 0;
@@ -1072,6 +1075,26 @@ mod tests {
     use super::*;
     use crate::view::tests::{Fixture, message, required_text_event};
     use rholet_client::Wire;
+    use serde_json::Value;
+
+    fn approval_event(id: &str) -> Value {
+        json!({"type": "approval.requested", "approval": {
+            "id": id, "title": "write x", "detail": "+new", "created_at": 1}})
+    }
+
+    #[tokio::test]
+    async fn a_command_left_over_from_an_earlier_approval_does_not_capture_the_next_one() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(approval_event("a1"));
+        f.screen();
+        f.type_text("/sus");
+        f.event(json!({"type": "approval.resolved", "approval_id": "a1", "decision": "allow"}));
+        f.event(approval_event("a2"));
+        f.screen();
+        f.type_text("n");
+        assert_eq!(f.app.editor.text(), "/sus");
+        assert!(f.screen().contains("❯ 3. Deny"), "{}", f.screen());
+    }
 
     #[tokio::test]
     async fn control_c_and_d_edit_a_form_answer_before_they_leave() {
