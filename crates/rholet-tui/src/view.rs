@@ -3,7 +3,7 @@ use crate::{
     form::{Control, Form},
     hyperlink::{begin_hyperlink_frame, hyperlink_marker, register_hyperlink},
     markdown::markdown_mapped,
-    text::{CopyText, MappedLine, TextLink, plain, trim_url_end, url_pattern, wrap_mapped},
+    text::{CopyText, MappedLine, TextLink, plain, wrap_mapped},
 };
 use ratatui::{
     Frame,
@@ -959,72 +959,6 @@ fn elicitation_lines(
     }
 }
 
-#[derive(Clone)]
-struct LogicalSegment {
-    row: usize,
-    start: usize,
-    end: usize,
-    copy: CopyText,
-}
-
-struct LogicalLine {
-    text: String,
-    segments: Vec<LogicalSegment>,
-    truncated_below: bool,
-    links: Vec<TextLink>,
-}
-
-fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
-    let mut lines: Vec<LogicalLine> = Vec::new();
-    for (row, copy) in rows.iter().enumerate() {
-        let Some(copy) = copy else { continue };
-        let continues = copy.continuation
-            && lines
-                .last()
-                .and_then(|line| line.segments.last())
-                .is_some_and(|segment| segment.row + 1 == row);
-        if !continues {
-            lines.push(LogicalLine {
-                text: String::new(),
-                segments: Vec::new(),
-                truncated_below: false,
-                links: Vec::new(),
-            });
-        }
-        let line = lines.last_mut().expect("a line was just started");
-        if continues {
-            line.text.push_str(&copy.leading);
-        }
-        let start = line.text.width();
-        line.text.push_str(&copy.text);
-        let end = line.text.width();
-        line.truncated_below = copy.continues_below;
-        for link in &copy.links {
-            line.links.push(TextLink {
-                start: start + link.start,
-                end: start + link.end,
-                url: link.url.clone(),
-            });
-        }
-        line.segments.push(LogicalSegment {
-            row,
-            start,
-            end,
-            copy: copy.clone(),
-        });
-    }
-    lines
-}
-
-fn visual_column(copy: &CopyText, logical_column: usize) -> usize {
-    let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
-    if logical_column < copy.copied_prefix_width {
-        logical_column
-    } else {
-        logical_column + generated_width
-    }
-}
-
 struct HyperlinkRange {
     row: usize,
     from: usize,
@@ -1041,80 +975,31 @@ fn supported_link_target(url: &str) -> bool {
     })
 }
 
-fn append_link_ranges(
-    ranges: &mut Vec<HyperlinkRange>,
-    line: &LogicalLine,
-    start_column: usize,
-    end_column: usize,
-    url: &Arc<str>,
-) {
-    for segment in &line.segments {
-        let start = start_column.max(segment.start);
-        let end = end_column.min(segment.end);
-        if start >= end {
-            continue;
-        }
-        let from = visual_column(&segment.copy, start - segment.start);
-        let to = visual_column(&segment.copy, end - segment.start);
-        if from < to {
-            ranges.push(HyperlinkRange {
-                row: segment.row,
-                from,
-                to,
-                url: Arc::clone(url),
-            });
-        }
-    }
-}
-
 fn links_overlap(a: &TextLink, b: &TextLink) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-fn renderer_links(line: &LogicalLine) -> Vec<&TextLink> {
-    let mut selected = Vec::new();
-    for link in &line.links {
-        if link.url.is_empty() || !link.url.is_ascii() || !supported_link_target(&link.url) {
-            continue;
-        }
-        // Markdown is nested inside-out: an image inside a link is emitted before the
-        // surrounding link. When ranges overlap, the later outer range therefore wins.
-        selected.retain(|existing: &&TextLink| !links_overlap(existing, link));
-        selected.push(link);
-    }
-    selected
-}
-
 fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
     let mut ranges = Vec::new();
-    for line in logical_lines(rows) {
-        let renderer_links = renderer_links(&line);
-        for found in url_pattern().find_iter(&line.text) {
-            if line.truncated_below && found.end() == line.text.len() {
+    for (row, copy) in rows.iter().enumerate() {
+        let Some(copy) = copy else { continue };
+        let mut links: Vec<&TextLink> = Vec::new();
+        for link in &copy.links {
+            if !link.url.is_ascii() || !supported_link_target(&link.url) {
                 continue;
             }
-            let raw_start = line.text[..found.start()].width();
-            let raw_end = raw_start + found.as_str().width();
-            // Renderer metadata marks Markdown link syntax even when its destination is
-            // unsupported. A URL-looking label must not fall back to the bare-URL guess and
-            // open a different target than the Markdown source specifies.
-            let renderer_supplied = line
-                .links
-                .iter()
-                .any(|link| link.start < raw_end && raw_start < link.end);
-            if renderer_supplied {
-                continue;
-            }
-            let url = trim_url_end(found.as_str());
-            if url.is_empty() || !url.is_ascii() {
-                continue;
-            }
-            let url: Arc<str> = url.into();
-            append_link_ranges(&mut ranges, &line, raw_start, raw_start + url.width(), &url);
+            // Markdown is nested inside-out: an image inside a link is emitted before the
+            // surrounding link. When ranges overlap, the later outer range therefore wins.
+            links.retain(|existing| !links_overlap(existing, link));
+            links.push(link);
         }
-        for link in renderer_links {
-            append_link_ranges(&mut ranges, &line, link.start, link.end, &link.url);
-        }
+        let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
+        ranges.extend(links.into_iter().map(|link| HyperlinkRange {
+            row,
+            from: link.start + generated_width,
+            to: link.end + generated_width,
+            url: Arc::clone(&link.url),
+        }));
     }
     ranges
 }
@@ -1669,7 +1554,11 @@ mod tests {
             continues_below: false,
             leading: String::new(),
             text: "  https://example.com".into(),
-            links: Vec::new(),
+            links: vec![TextLink {
+                start: 2,
+                end: 21,
+                url: "https://example.com".into(),
+            }],
         })];
         let ranges = hyperlink_ranges(&rows);
         assert_eq!(ranges[0].from, 4);
@@ -3021,5 +2910,19 @@ mod tests {
             "{}",
             f.screen()
         );
+    }
+
+    #[test]
+    fn a_url_cut_by_a_table_cell_does_not_open_another_page() {
+        let table = "| page | note |\n| --- | --- |\n| https://example.com/設定 | see here |";
+        let rows: Vec<_> = markdown_mapped(table, 31, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let urls: Vec<_> = hyperlink_ranges(&rows)
+            .into_iter()
+            .map(|range| range.url)
+            .collect();
+        assert!(urls.is_empty(), "{urls:?}");
     }
 }
