@@ -575,14 +575,22 @@ fn approval_lines(
     }
 }
 
-fn text_input_rows(editor: &crate::editor::Editor, width: usize, focused: bool) -> Vec<Row> {
-    let text = if focused {
-        let cursor = editor.cursor().min(editor.text().len());
-        let (before, after) = editor.text().split_at(cursor);
-        format!("{}▏{}", plain(before), plain(after))
-    } else {
-        plain(editor.text())
-    };
+/// Returns the rows and, when focused, the one with the cursor.
+fn text_input_rows(editor: &crate::editor::Editor, width: usize, focused: bool) -> (Vec<Row>, Option<usize>) {
+    if !focused {
+        return (input_rows(&plain(editor.text()), width), None);
+    }
+    let cursor = editor.cursor().min(editor.text().len());
+    let (before, after) = editor.text().split_at(cursor);
+    let before = format!("{}▏", plain(before));
+    let cursor_row = input_rows(&before, width).len() - 1;
+    (
+        input_rows(&format!("{before}{}", plain(after)), width),
+        Some(cursor_row),
+    )
+}
+
+fn input_rows(text: &str, width: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     for line in text.split('\n') {
         rows.extend(
@@ -673,6 +681,7 @@ struct FullFormRows {
     rows: Vec<Row>,
     focus_start: usize,
     focus_end: usize,
+    cursor_row: Option<usize>,
     tail_start: usize,
     action_start: usize,
     address: Option<(usize, usize)>,
@@ -746,6 +755,7 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         rows.push(Line::default().into());
     }
     let mut focus_end = rows.len();
+    let mut cursor_row = None;
     for (index, field) in form.fields.iter().enumerate() {
         let focused = form.focus == index;
         let start = rows.len();
@@ -767,7 +777,13 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         }
         let mut control_focus = None;
         match &field.control {
-            Control::Text { editor, .. } => rows.extend(text_input_rows(editor, width, focused)),
+            Control::Text { editor, .. } => {
+                let (input, cursor) = text_input_rows(editor, width, focused);
+                if let Some(cursor) = cursor {
+                    cursor_row = Some(rows.len() + cursor);
+                }
+                rows.extend(input);
+            }
             Control::Boolean { value } => rows.extend(boolean_rows(*value, focused, width)),
             Control::Select {
                 options,
@@ -858,6 +874,7 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         rows,
         focus_start,
         focus_end,
+        cursor_row,
         tail_start,
         action_start,
         address,
@@ -918,6 +935,9 @@ fn elicitation_lines(
     let mut start = full
         .focus_start
         .saturating_sub(body_capacity.saturating_sub(focus_len) / 2);
+    if let Some(cursor_row) = full.cursor_row {
+        start = start.max((cursor_row + 1).saturating_sub(body_capacity));
+    }
     start = start.min(body_end.saturating_sub(body_capacity));
     let shown_end = (start + body_capacity).min(body_end);
     let mut rows: Vec<Row> = full.rows[start..shown_end].to_vec();
@@ -2952,5 +2972,24 @@ mod tests {
         let cursor = f.terminal.get_cursor_position().unwrap();
         assert_eq!(screen.lines().nth(cursor.y as usize), Some("line9"), "{screen}");
         assert_eq!(cursor.x, 5);
+    }
+
+    #[tokio::test]
+    async fn a_long_form_answer_keeps_its_cursor_visible() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(required_text_event());
+        let answer = (1..=20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        f.app
+            .elicitation_form
+            .as_mut()
+            .unwrap()
+            .focused_text()
+            .unwrap()
+            .insert(&answer);
+        let screen = f.screen();
+        assert!(screen.contains("line20▏"), "{screen}");
     }
 }
