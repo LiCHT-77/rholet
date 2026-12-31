@@ -20,6 +20,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     fs,
+    future::pending,
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -28,12 +29,15 @@ use std::{
 use tokio::{
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{Notify, Semaphore},
+    sync::{Notify, Semaphore, mpsc},
+    task::JoinSet,
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
 const MAX_IN_FLIGHT: u32 = 64;
 const INDEX_INTERVAL: Duration = Duration::from_millis(200);
+const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub async fn run(paths: Paths, id: SessionId, exe: PathBuf) -> Result<()> {
     let report = |report: &StartReport| {
@@ -186,17 +190,20 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     });
     let mut terminate = signal(SignalKind::terminate()).expect("signals can be handled");
     let mut interrupt = signal(SignalKind::interrupt()).expect("signals can be handled");
+    let mut connections = JoinSet::new();
+    let farewell = CancellationToken::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    tokio::spawn(connection(session.clone(), stream));
+                    connections.spawn(connection(session.clone(), stream, farewell.clone()));
                 }
                 Err(e) => {
                     tracing::error!("cannot accept a connection: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
+            Some(_) = connections.join_next() => {}
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
             () = shutdown.cancelled() => break,
@@ -214,9 +221,14 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
             .paths
             .socket_file(&session.hub.read(|s| s.meta.id.clone())),
     );
+    farewell.cancel();
     if let Err(e) = write_index(session).await {
         tracing::error!("cannot update the index: {e:#}");
     }
+    let _ = timeout(FAREWELL_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 async fn keep_index(session: Arc<Session>) {
@@ -229,21 +241,37 @@ async fn keep_index(session: Arc<Session>) {
     }
 }
 
-async fn connection(session: Arc<Session>, stream: UnixStream) {
-    let mut wire = Wire::from_unix(stream);
+async fn connection(session: Arc<Session>, stream: UnixStream, farewell: CancellationToken) {
+    let (read, write) = stream.into_split();
+    let (Wire { tx, rx }, written) = Wire::with_writer(read, write);
     let outbox = Arc::new(Outbox::default());
     let writer = {
         let outbox = outbox.clone();
-        tokio::spawn(async move {
+        async move {
             while let Some(line) = outbox.next().await {
-                if wire.tx.send(line).await.is_err() {
+                if tx.send(line).await.is_err() {
                     return;
                 }
             }
-        })
+            drop(tx);
+            let _ = written.await;
+        }
     };
+    tokio::select! {
+        () = writer => {}
+        () = async {
+            tokio::join!(answer_requests(session, rx, &outbox), async {
+                farewell.cancelled().await;
+                outbox.close();
+            });
+            pending().await
+        } => {}
+    }
+}
+
+async fn answer_requests(session: Arc<Session>, mut requests: mpsc::Receiver<String>, outbox: &Arc<Outbox>) {
     let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT as usize));
-    while let Some(line) = wire.rx.recv().await {
+    while let Some(line) = requests.recv().await {
         let permit = in_flight
             .clone()
             .acquire_owned()
@@ -252,7 +280,7 @@ async fn connection(session: Arc<Session>, stream: UnixStream) {
         if let Ok(Message::Request { id, method, .. }) = Message::parse(&line)
             && method == methods::SUBSCRIBE
         {
-            session.hub.subscribe(&outbox, |snapshot| {
+            session.hub.subscribe(outbox, |snapshot| {
                 Message::Response {
                     id,
                     result: Ok(json!(snapshot)),
@@ -271,15 +299,10 @@ async fn connection(session: Arc<Session>, stream: UnixStream) {
         });
     }
     // The client stopped sending but may still be reading.
-    let mut writer = writer;
-    tokio::select! {
-        _ = &mut writer => return,
-        _ = in_flight.acquire_many(MAX_IN_FLIGHT) => {}
-    }
+    let _ = in_flight.acquire_many(MAX_IN_FLIGHT).await;
     if !outbox.is_subscribed() {
         outbox.close();
     }
-    let _ = writer.await;
 }
 
 fn done(value: impl Serialize) -> RpcResult {

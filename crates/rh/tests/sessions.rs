@@ -637,6 +637,33 @@ async fn a_client_that_never_reads_does_not_hold_up_the_others() {
 }
 
 #[tokio::test]
+async fn a_client_that_reads_slowly_still_learns_that_the_session_was_stopped() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+    };
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    let mut slow = UnixStream::connect(home.paths().socket_file(&id)).await.unwrap();
+    slow.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.subscribe\"}\n")
+        .await
+        .unwrap();
+    client
+        .ask(r#"call bash {"command": "for i in $(seq 20); do head -c 60000 /dev/zero|tr '\\0' x; sleep 0.05; done"}"#)
+        .await;
+
+    let mut received = String::new();
+    let stop = ["stop", id.as_str()];
+    tokio::join!(home.ok(&stop), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        slow.read_to_string(&mut received).await.unwrap();
+    });
+    let last: Value = serde_json::from_str(received.lines().last().unwrap()).unwrap();
+    assert_eq!(last["method"], "session.closed");
+}
+
+#[tokio::test]
 async fn json_rpc_errors_and_discovery_follow_the_specification() {
     let home = Home::new("").await;
     let client = home.session().await;

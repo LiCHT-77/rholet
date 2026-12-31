@@ -3,6 +3,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     sync::mpsc,
+    task::JoinHandle,
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -24,8 +25,16 @@ impl Wire {
 
     pub fn from_io(
         read: impl AsyncRead + Unpin + Send + 'static,
-        mut write: impl AsyncWrite + Unpin + Send + 'static,
+        write: impl AsyncWrite + Unpin + Send + 'static,
     ) -> Self {
+        Self::with_writer(read, write).0
+    }
+
+    /// The task ends once everything sent before `tx` was dropped is written.
+    pub fn with_writer(
+        read: impl AsyncRead + Unpin + Send + 'static,
+        mut write: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> (Self, JoinHandle<()>) {
         let (near, mut far) = Self::pair();
         tokio::spawn(async move {
             let mut lines = FramedRead::new(read, LinesCodec::new_with_max_length(MAX_MESSAGE));
@@ -44,7 +53,7 @@ impl Wire {
                 }
             }
         });
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some(mut line) = far.rx.recv().await {
                 line.push('\n');
                 while let Ok(next) = far.rx.try_recv() {
@@ -57,7 +66,7 @@ impl Wire {
             }
             let _ = write.shutdown().await;
         });
-        near
+        (near, writer)
     }
 
     pub fn from_unix(stream: UnixStream) -> Self {
