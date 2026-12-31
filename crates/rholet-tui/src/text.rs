@@ -129,8 +129,6 @@ pub struct CopyText {
     pub copied_prefix_width: usize,
     /// Whether this row continues a logical line from the row above.
     pub continuation: bool,
-    /// Whether the logical line continues on the next rendered row.
-    pub continues_below: bool,
     pub leading: String,
     pub text: String,
     /// Renderer-supplied links, as display columns within `text`.
@@ -188,7 +186,6 @@ fn flush_wrapped(
             prefix_width,
             copied_prefix_width: copy.copied_prefix_width,
             continuation: copy.continuation,
-            continues_below: true,
             leading: std::mem::take(&mut copy.leading),
             text: std::mem::take(&mut copy.text),
             links: row_links,
@@ -305,7 +302,6 @@ pub fn wrap_mapped_with_copy_prefix_and_links(
             prefix_width,
             copied_prefix_width: copy.copied_prefix_width,
             continuation: copy.continuation,
-            continues_below: false,
             leading: copy.leading,
             text: copy.text,
             links: row_links,

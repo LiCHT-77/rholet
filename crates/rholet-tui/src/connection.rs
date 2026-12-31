@@ -69,6 +69,10 @@ async fn relay(session: &mut SessionConnection, to: &mpsc::UnboundedSender<Messa
     Ok(false)
 }
 
+fn retry_delay(failures: usize) -> Duration {
+    RETRY[failures.min(RETRY.len() - 1)]
+}
+
 async fn follow(
     endpoint: Endpoint,
     session: SessionId,
@@ -87,7 +91,7 @@ async fn follow(
                 }
                 Err(e) => {
                     let _ = to.send(Message::Disconnected(format!("{e:#}")));
-                    sleep(RETRY[failures.min(RETRY.len() - 1)]).await;
+                    sleep(retry_delay(failures)).await;
                     failures += 1;
                     continue;
                 }

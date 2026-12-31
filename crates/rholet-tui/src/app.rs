@@ -47,13 +47,8 @@ pub const APPROVAL_OPTIONS: [(&str, Decision); 3] = [
 
 fn copy_column(copy: &CopyText, visual_column: usize) -> usize {
     let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
-    if visual_column < copy.copied_prefix_width {
-        visual_column
-    } else if visual_column < copy.prefix_width {
-        copy.copied_prefix_width
-    } else {
-        visual_column.saturating_sub(generated_width)
-    }
+    let in_copied_prefix = visual_column.min(copy.copied_prefix_width);
+    in_copied_prefix.max(visual_column.saturating_sub(generated_width))
 }
 
 fn slice_copy(copy: &CopyText, from_column: usize, to_column: usize) -> String {
@@ -92,28 +87,34 @@ fn copy_command(program: &str, args: &[&str], text: &str) -> bool {
     written && child.wait().is_ok_and(|status| status.success())
 }
 
-enum CopyOutcome {
+#[cfg(target_os = "macos")]
+const CLIPBOARD_COMMANDS: &[(&str, &[&str])] = &[("pbcopy", &[])];
+#[cfg(target_os = "linux")]
+const CLIPBOARD_COMMANDS: &[(&str, &[&str])] = &[
+    ("wl-copy", &[]),
+    ("xclip", &["-selection", "clipboard"]),
+    ("xsel", &["--clipboard", "--input"]),
+];
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const CLIPBOARD_COMMANDS: &[(&str, &[&str])] = &[];
+
+pub enum CopyOutcome {
     Clipboard,
     TerminalUnconfirmed,
     Unavailable,
 }
 
-fn copy_to_clipboard(text: &str) -> CopyOutcome {
+fn send_to_terminal_clipboard(mut terminal: impl Write, text: &str) -> bool {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    let osc_sent = {
-        let mut stdout = std::io::stdout().lock();
-        write!(stdout, "\x1b]52;c;{}\x07", encoded).is_ok() && stdout.flush().is_ok()
-    };
+    write!(terminal, "\x1b]52;c;{encoded}\x07").is_ok() && terminal.flush().is_ok()
+}
 
-    #[cfg(target_os = "macos")]
-    let copied = copy_command("pbcopy", &[], text);
-    #[cfg(target_os = "linux")]
-    let copied = copy_command("wl-copy", &[], text)
-        || copy_command("xclip", &["-selection", "clipboard"], text)
-        || copy_command("xsel", &["--clipboard", "--input"], text);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let copied = false;
+fn copy_to_clipboard(text: &str) -> CopyOutcome {
+    let osc_sent = send_to_terminal_clipboard(std::io::stdout().lock(), text);
+    let copied = CLIPBOARD_COMMANDS
+        .iter()
+        .any(|(program, args)| copy_command(program, args, text));
 
     if copied {
         CopyOutcome::Clipboard
@@ -222,7 +223,6 @@ pub struct App {
     pub cache: Cache,
     pub copy_rows: Vec<Option<CopyText>>,
     pub selection: Option<Selection>,
-    selecting: bool,
     pub copy_status: Option<String>,
     pub approval_seen: Option<(rholet_protocol::ApprovalId, u64)>,
     pub approval_choice: usize,
@@ -234,6 +234,7 @@ pub struct App {
     pub form_incomplete: bool,
     pub elicitation_form: Option<Form>,
     pub open_browser: fn(&str) -> bool,
+    pub copy: fn(&str) -> CopyOutcome,
     creating_session: bool,
 }
 
@@ -265,7 +266,6 @@ impl App {
             cache: Cache::default(),
             copy_rows: Vec::new(),
             selection: None,
-            selecting: false,
             copy_status: None,
             approval_seen: None,
             approval_choice: 0,
@@ -277,6 +277,7 @@ impl App {
             form_incomplete: false,
             elicitation_form: None,
             open_browser: crate::open_browser,
+            copy: copy_to_clipboard,
             creating_session: false,
         }
     }
@@ -356,20 +357,17 @@ impl App {
                             .into_iter()
                             .filter(|message| !known.contains(&message.id))
                             .collect();
-                        let added = messages.len();
-                        if added > 0 {
-                            let known_tools: std::collections::HashSet<_> =
-                                state.tools.iter().map(|run| run.call_id.clone()).collect();
-                            for run in page.tools {
-                                if !known_tools.contains(&run.call_id) {
-                                    state.tools.push(run);
-                                }
+                        let known_tools: std::collections::HashSet<_> =
+                            state.tools.iter().map(|run| run.call_id.clone()).collect();
+                        for run in page.tools {
+                            if !known_tools.contains(&run.call_id) {
+                                state.tools.push(run);
                             }
-                            let mut older = messages;
-                            older.extend(std::mem::take(&mut state.messages));
-                            state.messages = older;
-                            self.scroll += std::mem::take(&mut self.history_scroll_extra);
                         }
+                        let mut older = messages;
+                        older.extend(std::mem::take(&mut state.messages));
+                        state.messages = older;
+                        self.scroll += std::mem::take(&mut self.history_scroll_extra);
                         self.has_history = page.has_more;
                         self.history_before = page.next_before;
                     }
@@ -456,25 +454,22 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if self.overlay.is_none() && (mouse.row as usize) < self.height {
                         self.selection = Some(Selection::at(mouse.row as usize, mouse.column as usize));
-                        self.selecting = true;
                         self.copy_status = None;
                     } else {
                         self.selection = None;
-                        self.selecting = false;
                     }
                 }
-                MouseEventKind::Drag(MouseButton::Left) if self.selecting => {
+                MouseEventKind::Drag(MouseButton::Left) => {
                     let point = self.mouse_point(mouse.row, mouse.column);
                     if let Some(selection) = &mut self.selection {
                         selection.head = point;
                     }
                 }
-                MouseEventKind::Up(MouseButton::Left) if self.selecting => {
+                MouseEventKind::Up(MouseButton::Left) => {
                     let point = self.mouse_point(mouse.row, mouse.column);
                     if let Some(selection) = &mut self.selection {
                         selection.head = point;
                     }
-                    self.selecting = false;
                     self.finish_selection();
                 }
                 _ => {}
@@ -491,29 +486,21 @@ impl App {
     }
 
     fn finish_selection(&mut self) {
-        self.finish_selection_with(copy_to_clipboard);
-    }
-
-    fn finish_selection_with(&mut self, copy: impl FnOnce(&str) -> CopyOutcome) {
-        let Some(selection) = self.selection else { return };
-        if selection.anchor == selection.head {
-            self.selection = None;
-            return;
-        }
         let text = self.selected_text();
-        if text.is_empty() {
-            self.selection = None;
+        let Some(selection) = self.selection.take() else {
+            return;
+        };
+        if selection.anchor == selection.head || text.is_empty() {
             return;
         }
         let characters = text.chars().count();
-        self.copy_status = Some(match copy(&text) {
+        self.copy_status = Some(match (self.copy)(&text) {
             CopyOutcome::Clipboard => format!("copied {characters} characters"),
             CopyOutcome::TerminalUnconfirmed => {
                 format!("sent {characters} characters; terminal clipboard support is unknown")
             }
             CopyOutcome::Unavailable => "clipboard is unavailable".into(),
         });
-        self.selection = None;
     }
 
     pub fn selected_text(&self) -> String {
@@ -944,11 +931,10 @@ impl App {
                 self.switch(self.connection.session.clone());
             }
             KeyCode::Enter if newline => self.editor.insert("\n"),
-            KeyCode::Enter if suggesting => {
+            KeyCode::Enter => {
                 self.complete();
                 self.submit();
             }
-            KeyCode::Enter => self.submit(),
             KeyCode::Tab => self.complete(),
             KeyCode::BackTab => self.cycle_effort(),
             KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
@@ -1012,11 +998,9 @@ impl App {
     }
 
     fn move_suggestion(&mut self, direction: isize) {
-        let len = self.suggestions().len();
-        if len > 0 {
-            let current = self.selected_suggestion() as isize;
-            self.selected_suggestion = (current + direction).rem_euclid(len as isize) as usize;
-        }
+        let len = self.suggestions().len() as isize;
+        let current = self.selected_suggestion() as isize;
+        self.selected_suggestion = (current + direction).rem_euclid(len) as usize;
     }
 
     pub fn suggestions(&self) -> Vec<CommandInfo> {
@@ -1263,7 +1247,6 @@ mod tests {
             prefix_width: 0,
             copied_prefix_width: 0,
             continuation: false,
-            continues_below: false,
             leading: String::new(),
             text: "copy me".into(),
             links: Vec::new(),
@@ -1272,10 +1255,11 @@ mod tests {
             anchor: (0, 0),
             head: (0, 6),
         });
-        app.finish_selection_with(|text| {
+        app.copy = |text| {
             assert_eq!(text, "copy me");
             CopyOutcome::Clipboard
-        });
+        };
+        app.finish_selection();
         assert_eq!(app.selection, None);
     }
 }

@@ -479,7 +479,6 @@ impl Renderer<'_> {
                 prefix_width,
                 copied_prefix_width: 0,
                 continuation: false,
-                continues_below: false,
                 leading: String::new(),
                 text: copied,
                 links,

@@ -1478,7 +1478,6 @@ pub(crate) mod tests {
             prefix_width: 4,
             copied_prefix_width: 2,
             continuation: false,
-            continues_below: false,
             leading: String::new(),
             text: "  https://example.com".into(),
             links: vec![TextLink {
@@ -1712,7 +1711,6 @@ pub(crate) mod tests {
                 prefix_width: 4,
                 copied_prefix_width: 0,
                 continuation: false,
-                continues_below: false,
                 leading: String::new(),
                 text: "abc".into(),
                 links: Vec::new(),
