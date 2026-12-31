@@ -345,6 +345,7 @@ impl Form {
                 }
                 _ => FormKey::Ignored,
             },
+            _ if control && matches!(key.code, KeyCode::Char(_)) => FormKey::Ignored,
             Control::Boolean { value } => match key.code {
                 KeyCode::Enter if key.modifiers.is_empty() => FormKey::Submit,
                 KeyCode::Left | KeyCode::Char('h') => {
@@ -512,4 +513,59 @@ fn editor_with_default(object: &Map<String, Value>) -> Editor {
         }
     }
     editor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn form(properties: Value) -> Form {
+        form_requiring(properties, json!([]))
+    }
+
+    fn form_requiring(properties: Value, required: Value) -> Form {
+        Form::new(&Elicitation {
+            id: "e".into(),
+            call_id: None,
+            message: "Need input".into(),
+            mode: ElicitationMode::Form {
+                requested_schema: json!({"type": "object", "properties": properties, "required": required}),
+            },
+            created_at: 0,
+        })
+    }
+
+    fn press(form: &mut Form, code: KeyCode) -> FormKey {
+        form.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn press_control(form: &mut Form, c: char) -> FormKey {
+        form.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn type_text(form: &mut Form, text: &str) {
+        for c in text.chars() {
+            press(form, KeyCode::Char(c));
+        }
+    }
+
+    fn content(form: &Form) -> Value {
+        serde_json::to_value(form.submission().unwrap()).unwrap()["content"].clone()
+    }
+
+    #[test]
+    fn control_keys_do_not_answer_a_choice() {
+        for property in [
+            json!({"type": "boolean"}),
+            json!({"type": "string", "enum": ["x", "y"]}),
+            json!({"type": "array", "items": {"type": "string", "enum": ["x", "y"]}}),
+        ] {
+            let mut form = form(json!({"a": property}));
+            for c in ['h', 'l', 'y', 'n', ' ', '1'] {
+                assert!(matches!(press_control(&mut form, c), FormKey::Ignored), "{c}");
+            }
+            assert_eq!(content(&form), json!({}), "{property}");
+        }
+    }
 }
