@@ -1088,7 +1088,8 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let suggestion_rows = if has_approval || has_form {
         0
     } else {
-        suggestions.len().min(8)
+        let available = (area.height as usize).saturating_sub(input_rows + other_rows);
+        suggestions.len().min(8).min(available)
     };
     let mut input_height = if has_form { 0 } else { input_rows + 2 };
     let body_and_status_rows = 2;
@@ -2854,5 +2855,20 @@ mod tests {
             .map(|range| range.url)
             .collect();
         assert!(urls.is_empty(), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn command_suggestions_leave_the_typed_command_visible() {
+        for (height, suggestions) in [(5, 0), (6, 1), (7, 2)] {
+            let mut f = Fixture::new(40, height).await;
+            f.type_text("/s");
+            let screen = f.screen();
+            let cursor = f.terminal.get_cursor_position().unwrap();
+            assert_eq!(screen.lines().nth(cursor.y as usize), Some("/s"), "{screen}");
+            let shown = ["/sessions", "/suspend"]
+                .iter()
+                .filter(|name| screen.contains(*name));
+            assert_eq!(shown.count(), suggestions, "{screen}");
+        }
     }
 }
