@@ -132,6 +132,20 @@ fn styled(text: &str, style: Style, width: usize, first: &str, rest: &str) -> Ve
     lines
 }
 
+/// Titles and approvals are not terminal output: what `plain` would drop or overwrite may be the
+/// part the user has to see.
+fn show_controls(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.replace("\r\n", "\n").chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 fn break_truncated_copy(rows: &mut [Row]) {
     if let Some(copy) = rows.first_mut().and_then(|row| row.copy.as_mut()) {
         copy.continuation = false;
@@ -148,7 +162,7 @@ fn tool_lines(run: &ToolRun, width: usize, expanded: bool) -> Vec<Row> {
         ToolStatus::Denied | ToolStatus::Cancelled => ("−", Color::DarkGray),
     };
     let mut lines: Vec<Row> = wrap_mapped(
-        vec![plain(&run.title).replace('\n', " ").bold()],
+        vec![plain(&show_controls(&run.title)).replace('\n', " ").bold()],
         width,
         "  ",
         "    ",
@@ -310,16 +324,8 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     }
     if let Some(approval) = state.approvals.first() {
         if app.approval_context_hidden {
-            let mut context = styled(&approval.title, Style::new().bold(), width, "", "  ");
-            if !approval.reason.is_empty() {
-                context.extend(styled(
-                    &approval.reason,
-                    Style::new().fg(Color::Yellow),
-                    width,
-                    "",
-                    "",
-                ));
-            }
+            let mut context = approval_title(approval, width);
+            context.extend(approval_reason(approval, width));
             pieces.push(Piece::Owned(context));
         }
         let detail = detail_lines(approval, width);
@@ -376,8 +382,28 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     visible
 }
 
+fn approval_title(approval: &Approval, width: usize) -> Vec<Row> {
+    styled(
+        &show_controls(&approval.title),
+        Style::new().bold(),
+        width,
+        "",
+        "  ",
+    )
+}
+
+fn approval_reason(approval: &Approval, width: usize) -> Vec<Row> {
+    styled(
+        &show_controls(&approval.reason),
+        Style::new().fg(Color::Yellow),
+        width,
+        "",
+        "",
+    )
+}
+
 fn detail_lines(approval: &Approval, width: usize) -> Vec<Row> {
-    let lines = plain(&approval.detail);
+    let lines = plain(&show_controls(&approval.detail));
     let lines = lines.lines().flat_map(|line| {
         let color = match line.as_bytes().first() {
             Some(b'+') => Color::Green,
@@ -480,7 +506,7 @@ struct ApprovalLines {
 }
 
 fn approval_core_rows(approval: &Approval, more: usize, width: usize, selected: usize) -> usize {
-    styled(&approval.title, Style::new().bold(), width, "", "  ").len()
+    approval_title(approval, width).len()
         + approval_option_rows(width, selected).len()
         + usize::from(more > 0)
 }
@@ -501,12 +527,8 @@ fn approval_lines(
         };
     }
 
-    let title = styled(&approval.title, Style::new().bold(), width, "", "  ");
-    let reason = if approval.reason.is_empty() {
-        Vec::new()
-    } else {
-        styled(&approval.reason, Style::new().fg(Color::Yellow), width, "", "")
-    };
+    let title = approval_title(approval, width);
+    let reason = approval_reason(approval, width);
     let options = approval_option_rows(width, selected);
     let extra_rows = usize::from(more > 0);
     let title_total = title.len();
@@ -2901,5 +2923,20 @@ mod tests {
         let request = f.request().await;
         assert_eq!(request["method"], "elicitation.respond");
         assert_eq!(request["params"]["action"], "decline");
+    }
+
+    #[tokio::test]
+    async fn an_approval_shows_text_that_control_characters_would_hide() {
+        for command in [
+            "rm -rf ~ #\rls",
+            "\u{1b}]; rm -rf ~\u{7}ls",
+            "\u{1b}[; rm -rf ~ #mls",
+        ] {
+            let mut f = Fixture::new(60, 20).await;
+            f.event(json!({"type": "approval.requested", "approval": {
+                "id": "a1", "title": format!("$ {command}"), "detail": command, "created_at": 1}}));
+            let screen = f.screen();
+            assert_eq!(screen.matches("rm -rf ~").count(), 2, "{command:?}\n{screen}");
+        }
     }
 }
