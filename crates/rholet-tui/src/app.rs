@@ -1077,6 +1077,33 @@ mod tests {
     use rholet_client::Wire;
     use serde_json::Value;
 
+    #[tokio::test]
+    async fn a_slow_command_list_of_the_previous_session_does_not_replace_the_current_one() {
+        let (connection, mut inbox) = Connection::detached();
+        let mut app = App::new(connection);
+        let state = Fixture::new(40, 12).await.app.live.unwrap().0;
+        let (near, mut previous) = Wire::pair();
+        app.on_message(Message::Snapshot(Box::new(state.clone()), RpcClient::new(near).0));
+        let asked: Value = serde_json::from_str(&previous.rx.recv().await.unwrap()).unwrap();
+        let (near, mut current) = Wire::pair();
+        app.on_message(Message::Snapshot(Box::new(state), RpcClient::new(near).0));
+        let reply = |id: &Value, name: &str| {
+            json!({"jsonrpc": "2.0", "id": id,
+                "result": [{"name": name, "description": "", "plugin": "p"}]})
+            .to_string()
+        };
+        let asked_now: Value = serde_json::from_str(&current.rx.recv().await.unwrap()).unwrap();
+        current.tx.send(reply(&asked_now["id"], "current")).await.unwrap();
+        app.on_message(inbox.recv().await.unwrap());
+        let _ = previous.tx.send(reply(&asked["id"], "previous")).await;
+        while previous.rx.recv().await.is_some() {}
+        while let Ok(message) = inbox.try_recv() {
+            app.on_message(message);
+        }
+        let names: Vec<_> = app.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["current"]);
+    }
+
     fn approval_event(id: &str) -> Value {
         json!({"type": "approval.requested", "approval": {
             "id": id, "title": "write x", "detail": "+new", "created_at": 1}})

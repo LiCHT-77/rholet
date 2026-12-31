@@ -36,6 +36,7 @@ pub struct Connection {
     endpoint: Endpoint,
     messages: mpsc::UnboundedSender<Message>,
     follower: AbortHandle,
+    command_list: Option<AbortHandle>,
     pub session: SessionId,
 }
 
@@ -121,6 +122,7 @@ impl Connection {
             endpoint,
             messages,
             follower,
+            command_list: None,
             session,
         })
     }
@@ -199,13 +201,17 @@ impl Connection {
         });
     }
 
-    pub fn list_commands(&self, rpc: &RpcClient) {
+    /// Only the newest request may answer: an earlier one can belong to the previous session.
+    pub fn list_commands(&mut self, rpc: &RpcClient) {
         let (rpc, messages) = (rpc.clone(), self.messages.clone());
-        tokio::spawn(async move {
+        let request = tokio::spawn(async move {
             if let Ok(commands) = rpc.call(methods::COMMAND_LIST, Empty {}).await {
                 let _ = messages.send(Message::Commands(commands));
             }
         });
+        if let Some(previous) = self.command_list.replace(request.abort_handle()) {
+            previous.abort();
+        }
     }
 
     pub fn list_models(&self, rpc: &RpcClient) {
@@ -287,6 +293,7 @@ impl Connection {
                 endpoint,
                 messages,
                 follower,
+                command_list: None,
                 session: "s".into(),
             },
             inbox,
