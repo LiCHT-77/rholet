@@ -361,7 +361,7 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     let end = total - app.scroll;
     let start = end.saturating_sub(height);
 
-    let visible = rows.skip(start).take(end - start).cloned().collect();
+    let visible = rows.take(end).skip(start).cloned().collect();
     if needs_history {
         app.request_history();
     }
@@ -1097,8 +1097,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
             input_height = 0;
         }
     }
-    let chrome_rows = input_height + suggestion_rows + body_and_status_rows;
-    let max_panel_rows = (area.height as usize).saturating_sub(chrome_rows);
+    let max_panel_rows = (area.height as usize).saturating_sub(input_height + body_and_status_rows);
     let max_panel_content_rows = max_panel_rows.saturating_sub(2);
     let approval_layout = app.approval().map(|approval| {
         approval_lines(
