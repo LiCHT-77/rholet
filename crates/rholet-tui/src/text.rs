@@ -84,7 +84,7 @@ pub(crate) fn trim_url_end(mut url: &str) -> &str {
             || (url.ends_with(']') && url.matches(']').count() > url.matches('[').count())
             || (url.ends_with('}') && url.matches('}').count() > url.matches('{').count());
         if !trailing {
-            return url;
+            return if url_pattern().is_match(url) { url } else { "" };
         }
         url = &url[..url.len() - 1];
     }
@@ -469,5 +469,19 @@ mod tests {
     #[test]
     fn character_set_selections_leave_no_letters_behind() {
         assert_eq!(plain("\x1b(B\x1b[mdone\x1b(0\x1b)A."), "done.");
+    }
+
+    #[test]
+    fn a_scheme_without_an_address_is_not_a_link() {
+        let line = "an https://... or mailto:. address, as in https://a.b.";
+        let lines = wrap_mapped(vec![Span::raw(line)], 80, "", "");
+        assert_eq!(
+            lines[0].copy.links,
+            [TextLink {
+                start: 42,
+                end: 53,
+                url: "https://a.b".into(),
+            }]
+        );
     }
 }
