@@ -2,7 +2,6 @@ amends "hk:/Config.pkl"
 
 local checks = new Mapping<String, Step> {
   default {
-    glob = "**/*"
     clean_git_env = true
   }
   ["fmt"] {
