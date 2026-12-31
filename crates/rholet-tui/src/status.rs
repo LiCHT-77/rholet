@@ -285,4 +285,36 @@ mod tests {
         assert!(long.ends_with('\x07'));
         assert!(!long.ends_with("\x1b\\"));
     }
+
+    #[test]
+    fn a_state_is_reported_once_and_cleared_once() {
+        let mut status = ProgramStatus::with_output(Vec::new());
+        let mut written = |act: &dyn Fn(&mut ProgramStatus<Vec<u8>>)| {
+            act(&mut status);
+            String::from_utf8(std::mem::take(&mut status.output)).unwrap()
+        };
+        let idle = snapshot(SessionStatus::Idle);
+        assert_eq!(written(&|s| s.clear()), "");
+        assert_eq!(
+            written(&|s| s.report(&idle)),
+            "\x1b]7501;state=idle:app=rholet\x07"
+        );
+        assert_eq!(written(&|s| s.report(&idle)), "");
+        assert_eq!(
+            written(&|s| s.report_stopped()),
+            "\x1b]7501;state=idle:app=rholet:msg=c2Vzc2lvbiBzdG9wcGVk\x07"
+        );
+        assert_eq!(written(&|s| s.clear()), "\x1b]7501;state=clear\x07");
+        assert_eq!(written(&|s| s.clear()), "");
+        assert_eq!(
+            written(&|s| s.report(&idle)),
+            "\x1b]7501;state=idle:app=rholet\x07"
+        );
+    }
+
+    #[test]
+    fn a_message_may_use_every_allowed_byte() {
+        assert_eq!(single_line("abcd", 4), "abcd");
+        assert_eq!(single_line("abcde", 4), "abcd");
+    }
 }

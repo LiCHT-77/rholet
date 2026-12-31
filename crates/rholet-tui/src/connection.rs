@@ -308,9 +308,12 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rholet_client::Wire;
-    use rholet_protocol::method::notification;
+    use rholet_client::{LocalBroker, Wire};
+    use rholet_protocol::{Event, PROTOCOL_VERSION, SessionState, method::notification};
+    use rholet_store::{Index, Journal, Paths, SessionLock, paths::create_private_dir};
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use tokio::{net::UnixListener, sync::mpsc::UnboundedReceiver};
 
     async fn notify(server: &Wire, method: &str) {
         let line = json!({"jsonrpc": "2.0", "method": method, "params": {}}).to_string();
@@ -331,5 +334,241 @@ mod tests {
         drop(server);
         let (messages, _inbox) = mpsc::unbounded_channel();
         assert!(relay(&mut session, &messages).await.unwrap());
+    }
+
+    fn state(id: &str) -> Value {
+        json!({"seq": 1, "status": "idle", "has_history": false, "state": SessionState::new(
+            serde_json::from_value(json!({"id": id, "cwd": "/work", "created_at": 0})).unwrap())})
+    }
+
+    async fn request(server: &mut Wire) -> Value {
+        let line = server.rx.recv().await.expect("the client is connected");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn answer(server: &Wire, request: &Value, result: Value) {
+        let line = json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string();
+        server.tx.send(line).await.unwrap();
+    }
+
+    async fn answer_subscribe(server: &mut Wire, id: &str) {
+        let subscribe = request(server).await;
+        assert_eq!(subscribe["method"], methods::SUBSCRIBE);
+        answer(server, &subscribe, state(id)).await;
+    }
+
+    /// Running sessions whose processes are played by the test.
+    struct Machine {
+        dir: std::path::PathBuf,
+        paths: Paths,
+    }
+
+    struct Running {
+        id: &'static str,
+        listener: UnixListener,
+        _lock: SessionLock,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let name = format!("rholet-tui-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
+            let dir = std::env::temp_dir().join(name);
+            create_private_dir(&dir).unwrap();
+            let paths = Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+                state_dir: dir.join("state"),
+                runtime_dir: dir.join("run"),
+            };
+            Self { dir, paths }
+        }
+
+        fn endpoint(&self) -> Endpoint {
+            Endpoint::Local(LocalBroker::new(self.paths.clone(), "/bin/false".into()))
+        }
+
+        fn add(&self, id: &str) {
+            let summary = json!({"id": id, "cwd": "/work", "created_at": 0, "status": "idle",
+                "updated_at": 0, "message_count": 0});
+            let index = Index::open(&self.paths).unwrap();
+            index.upsert(&serde_json::from_value(summary).unwrap()).unwrap();
+        }
+
+        fn run(&self, id: &'static str) -> Running {
+            self.add(id);
+            create_private_dir(&self.paths.session_dir(&id.into())).unwrap();
+            create_private_dir(&self.paths.runtime_dir).unwrap();
+            let socket = self.paths.socket_file(&id.into());
+            let listener = UnixListener::bind(&socket).unwrap();
+            let mut lock = SessionLock::acquire(&self.paths.lock_file(&id.into()))
+                .unwrap()
+                .unwrap();
+            lock.publish(&socket).unwrap();
+            Running {
+                id,
+                listener,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Running {
+        async fn accept(&self) -> Wire {
+            let mut server = Wire::from_unix(self.listener.accept().await.unwrap().0);
+            let discover = request(&mut server).await;
+            assert_eq!(discover["method"], methods::DISCOVER);
+            let peer = json!({"version": "test", "protocol": PROTOCOL_VERSION, "methods": []});
+            answer(&server, &discover, peer).await;
+            answer_subscribe(&mut server, self.id).await;
+            server
+        }
+
+        async fn open(&self, machine: &Machine) -> (Connection, UnboundedReceiver<Message>, Wire) {
+            let (messages, mut inbox) = mpsc::unbounded_channel();
+            let opening = Connection::open(machine.endpoint(), self.id.into(), messages);
+            let (connection, server) = tokio::join!(opening, self.accept());
+            snapshot(&mut inbox, self.id).await;
+            (connection.unwrap(), inbox, server)
+        }
+    }
+
+    async fn snapshot(inbox: &mut UnboundedReceiver<Message>, id: &str) {
+        match inbox.recv().await {
+            Some(Message::Snapshot(snapshot, _)) => assert_eq!(snapshot.state.meta.id.as_str(), id),
+            _ => panic!("the state of {id} comes next"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_session_is_followed_again_and_a_stopped_one_is_left_alone() {
+        let machine = Machine::new();
+        let session = machine.run("one");
+        let (_connection, mut inbox, server) = session.open(&machine).await;
+        let event = json!({"jsonrpc": "2.0", "method": notification::EVENT,
+            "params": {"seq": 2, "at": 0, "type": "commands.changed"}});
+        server.tx.send(event.to_string()).await.unwrap();
+        assert!(matches!(inbox.recv().await, Some(Message::Event(event)) if event.seq == 2));
+
+        drop(server);
+        assert!(matches!(inbox.recv().await, Some(Message::Disconnected(_))));
+        let mut server = session.accept().await;
+        snapshot(&mut inbox, "one").await;
+
+        notify(&server, notification::LAGGED).await;
+        answer_subscribe(&mut server, "one").await;
+        snapshot(&mut inbox, "one").await;
+
+        notify(&server, notification::CLOSED).await;
+        drop(server);
+        assert!(matches!(inbox.recv().await, Some(Message::Stopped)));
+        let again = tokio::time::timeout(RETRY[0] * 3, session.listener.accept()).await;
+        assert!(again.is_err(), "a stopped session was attached again");
+    }
+
+    #[tokio::test]
+    async fn switching_lets_go_of_the_previous_session() {
+        let machine = Machine::new();
+        let (one, two) = (machine.run("one"), machine.run("two"));
+        let (mut connection, mut inbox, mut previous) = one.open(&machine).await;
+        connection.switch("two".into());
+        let (_server, released) = tokio::join!(two.accept(), previous.rx.recv());
+        assert_eq!(released, None);
+        assert_eq!(connection.session.as_str(), "two");
+        snapshot(&mut inbox, "two").await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_connection_lets_go_of_the_session() {
+        let machine = Machine::new();
+        let session = machine.run("one");
+        let (connection, _inbox, mut server) = session.open(&machine).await;
+        drop(connection);
+        assert_eq!(server.rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_are_retried_less_often() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 50].map(|n| retry_delay(n).as_millis()),
+            [200, 1000, 2000, 5000, 5000, 5000]
+        );
+
+        let machine = Machine::new();
+        let (mut connection, mut inbox) = Connection::detached();
+        connection.endpoint = machine.endpoint();
+        connection.switch("missing".into());
+        let mut failed = Vec::new();
+        while failed.len() < 3 {
+            match inbox.recv().await {
+                Some(Message::Disconnected(reason)) => assert!(reason.contains("missing"), "{reason}"),
+                _ => panic!("there is no such session"),
+            }
+            failed.push(tokio::time::Instant::now());
+        }
+        assert!(failed[2] - failed[1] >= Duration::from_millis(900));
+    }
+
+    #[tokio::test]
+    async fn every_session_of_the_machine_is_listed() {
+        let machine = Machine::new();
+        machine.add("one");
+        machine.add("two");
+        let (mut connection, mut inbox) = Connection::detached();
+        connection.endpoint = machine.endpoint();
+        connection.list_sessions();
+        let Some(Message::Sessions(list)) = inbox.recv().await else {
+            panic!("the list comes next")
+        };
+        let mut ids: Vec<_> = list.iter().map(|session| session.meta.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_keeps_the_directory_and_the_model_settings() {
+        let machine = Machine::new();
+        let (mut connection, mut inbox) = Connection::detached();
+        connection.endpoint = machine.endpoint();
+        let cwd = std::fs::canonicalize(&machine.dir).unwrap();
+        let cwd = cwd.to_str().unwrap();
+        connection.create_session(
+            cwd.into(),
+            Some("p/m".into()),
+            Some("high".into()),
+            Some(true),
+            Some(true),
+        );
+        // The session is recorded before its process, here /bin/false, fails to start.
+        assert!(matches!(inbox.recv().await, Some(Message::CreateFailed(_))));
+        let id = Index::open(&machine.paths).unwrap().resolve("0").unwrap();
+        let (_, events) = Journal::open(&machine.paths.journal_file(&id)).unwrap();
+        let Event::SessionCreated { meta: created } = &events[0].event else {
+            panic!("a journal starts with its session")
+        };
+        assert_eq!(created.cwd, cwd);
+        assert_eq!(created.model.as_deref(), Some("p/m"));
+        assert_eq!(created.effort.as_deref(), Some("high"));
+        assert_eq!(created.model_from_config, Some(true));
+        assert_eq!(created.effort_from_config, Some(true));
+    }
+
+    #[tokio::test]
+    async fn only_a_call_that_printed_something_reports_output() {
+        let (connection, mut inbox) = Connection::detached();
+        let (near, mut server) = Wire::pair();
+        let rpc = RpcClient::new(near).0;
+        for result in [json!({"output": ""}), json!({}), json!({"output": "done"})] {
+            connection.call(&rpc, methods::PROMPT, json!({"text": "/x"}));
+            let asked = request(&mut server).await;
+            answer(&server, &asked, result).await;
+        }
+        assert!(matches!(inbox.recv().await, Some(Message::Output(text)) if text == "done"));
     }
 }
