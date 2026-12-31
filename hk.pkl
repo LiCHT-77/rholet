@@ -1,0 +1,29 @@
+amends "hk:/Config.pkl"
+
+local checks = new Mapping<String, Step> {
+  default {
+    glob = "**/*"
+    clean_git_env = true
+  }
+  ["fmt"] {
+    check = "nix develop -c cargo fmt --all --check"
+  }
+  ["clippy"] {
+    check = "nix develop -c cargo clippy --workspace --all-targets --locked -- -D warnings"
+  }
+  ["tsc"] {
+    check = "nix develop -c tsc -p ."
+  }
+  ["test"] {
+    check = "nix develop -c cargo test --workspace --locked"
+  }
+}
+
+hooks {
+  ["check"] {
+    steps = checks
+  }
+  ["pre-push"] {
+    steps = checks
+  }
+}

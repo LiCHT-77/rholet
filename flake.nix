@@ -108,6 +108,7 @@
             cargo
             clippy
             cmake
+            hk
             jq
             rust-analyzer
             rustc
