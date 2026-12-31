@@ -495,7 +495,12 @@ impl Form {
         }
         let value = Value::Object(content);
         validate_content(requested_schema, &value)
-            .map_err(|error| error.replace("content.", "").replace("content: ", ""))?;
+            .map_err(|error| {
+                let field = error
+                    .strip_prefix("content.")
+                    .or_else(|| error.strip_prefix("content: "));
+                field.unwrap_or(&error).to_owned()
+            })?;
         let Value::Object(content) = value else {
             unreachable!("content is built as an object")
         };
@@ -567,5 +572,19 @@ mod tests {
             }
             assert_eq!(content(&form), json!({}), "{property}");
         }
+    }
+
+    #[test]
+    fn validation_errors_name_the_field() {
+        for key in ["content", "page_content", "note"] {
+            let mut form = form(json!({key: {"type": "string", "minLength": 3}}));
+            type_text(&mut form, "ab");
+            assert_eq!(
+                form.submission().unwrap_err(),
+                format!("{key}: must have at least 3 characters")
+            );
+        }
+        let form = form_requiring(json!({"note": {"type": "string"}}), json!(["note"]));
+        assert_eq!(form.submission().unwrap_err(), "note is required");
     }
 }
