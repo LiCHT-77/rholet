@@ -2879,4 +2879,866 @@ mod tests {
         assert!(screen.contains("│write x "), "{screen}");
         assert!(screen.contains("1. Allow once"), "{screen}");
     }
+
+    /// The screen with every cell that does not match shown as a dot.
+    fn only_cells(f: &Fixture, wanted: impl Fn(&ratatui::buffer::Cell) -> bool) -> Vec<String> {
+        let buffer = f.terminal.backend().buffer();
+        let rows = buffer.content().chunks(buffer.area.width as usize);
+        rows.map(|row| {
+            let row = row
+                .iter()
+                .map(|cell| if wanted(cell) { cell.symbol() } else { "." });
+            row.collect::<String>().trim_end_matches('.').to_owned()
+        })
+        .collect()
+    }
+
+    fn with_modifier(f: &Fixture, modifier: Modifier) -> Vec<String> {
+        only_cells(f, |cell| cell.modifier.contains(modifier))
+    }
+
+    fn row_texts(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(|row| row.line.to_string()).collect()
+    }
+
+    fn approval_event(id: &str, title: &str, detail: &str, reason: &str) -> Value {
+        json!({"type": "approval.requested", "approval": {
+            "id": id, "title": title, "detail": detail, "reason": reason, "created_at": 1}})
+    }
+
+    #[tokio::test]
+    async fn streamed_text_is_added_to_a_message_already_on_screen() {
+        let mut f = Fixture::new(30, 8).await;
+        f.event(json!({"type": "message.started", "message": {"id": "1", "role": "assistant", "blocks": [], "created_at": 1}}));
+        for (text, shown) in [("Hello", "Hello\n"), (" there", "Hello there\n")] {
+            f.event(json!({"type": "message.delta", "message_id": "1", "kind": "text", "text": text}));
+            let screen = f.screen();
+            assert!(screen.starts_with(shown), "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_tool_result_is_cut_until_it_is_expanded() {
+        let mut f = Fixture::new(40, 20).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "tool_call", "id": "c", "name": "run", "input": {}}]),
+        ));
+        let run = json!({"call_id": "c", "name": "run", "input": {}, "title": "run", "status": "running"});
+        f.event(json!({"type": "tool.started", "run": run}));
+        let content = json!([
+            {"type": "text", "text": "1\n2\n3\n4\n5\n6\n7\n8"},
+            {"type": "image", "media_type": "image/png", "data": ""},
+        ]);
+        f.event(json!({"type": "tool.finished", "call_id": "c", "status": "completed", "content": content}));
+        let screen = f.screen();
+        assert!(
+            screen.starts_with(
+                "✓ run\n    1\n    2\n    3\n    4\n    5\n    6\n    … 3 more lines (Ctrl+O)\n\n"
+            ),
+            "{screen}"
+        );
+        f.key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let screen = f.screen();
+        assert!(
+            screen.contains("    6\n    7\n    8\n    [image]\n\n"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attached_image_is_shown_by_its_type() {
+        let mut f = Fixture::new(30, 8).await;
+        let image = json!({"type": "image", "media_type": "image/png", "data": ""});
+        f.event(message(
+            "1",
+            "user",
+            json!([{"type": "text", "text": "look"}, image]),
+        ));
+        let screen = f.screen();
+        assert!(screen.starts_with("› look\n\n  [image/png]\n"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn collapsed_thinking_shows_its_end_and_copies_as_its_own_line() {
+        let mut f = Fixture::new(11, 12).await;
+        f.event(message("1", "user", json!([{"type": "text", "text": "go"}])));
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "thinking", "text": "alpha beta gamma delta epsilon zeta"}]),
+        ));
+        let screen = f.screen();
+        assert!(
+            screen.starts_with("› go\n\ngamma delta\nepsilon\nzeta\n\n"),
+            "{screen}"
+        );
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (0, 0),
+            head: (4, 11),
+        });
+        assert_eq!(f.app.selected_text(), "go\n\ngamma delta epsilon zeta");
+
+        f.key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let screen = f.screen();
+        assert!(
+            screen.starts_with("› go\n\nalpha beta\ngamma delta\nepsilon\nzeta\n"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_is_marked_once() {
+        let cancelled = json!({"type": "turn.finished", "turn_id": "t", "outcome": {"type": "cancelled"}});
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message("1", "user", json!([{"type": "text", "text": "go"}])));
+        f.event(cancelled.clone());
+        assert!(
+            f.screen().starts_with("› go\n\n(cancelled)\n\n"),
+            "{}",
+            f.screen()
+        );
+
+        f.event(json!({"type": "message.finished", "message": {
+            "id": "2", "role": "assistant", "blocks": [{"type": "text", "text": "half"}],
+            "stop_reason": "cancelled", "created_at": 1}}));
+        f.event(cancelled);
+        assert!(
+            f.screen().starts_with("› go\n\nhalf\n\n(cancelled)\n\n"),
+            "{}",
+            f.screen()
+        );
+        assert_eq!(f.screen().matches("(cancelled)").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn notices_are_placed_by_time_and_after_a_message_of_the_same_time() {
+        let mut f = Fixture::new(30, 20).await;
+        for (id, at) in [("m10", 10), ("m20", 20)] {
+            f.event(json!({"type": "message.finished", "message": {
+                "id": id, "role": "assistant", "blocks": [{"type": "text", "text": id}], "created_at": at}}));
+        }
+        for (text, at) in [("n25", 25), ("n5", 5), ("n10", 10), ("n15", 15)] {
+            f.event(json!({"type": "notice", "notice": {
+                "id": text, "level": "info", "source": "x", "text": text, "created_at": at}}));
+        }
+        let screen = f.screen();
+        assert!(
+            screen.starts_with("│ n5\n\nm10\n\n│ n10\n\n│ n15\n\nm20\n\n│ n25\n"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_is_explained_until_the_next_one_starts() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(json!({"type": "turn.finished", "turn_id": "t",
+            "outcome": {"type": "failed", "error": "the provider refused the request"}}));
+        let screen = f.screen();
+        assert!(
+            screen.starts_with("✗ the provider refused the\n  request\n"),
+            "{screen}"
+        );
+        f.event(json!({"type": "turn.started", "turn_id": "u"}));
+        assert!(!f.screen().contains("refused"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn queued_prompts_are_listed_below_the_conversation() {
+        let mut f = Fixture::new(30, 10).await;
+        let image = json!({"type": "image", "media_type": "image/png", "data": ""});
+        for (id, blocks) in [
+            ("p1", json!([image, {"type": "text", "text": "then this"}])),
+            ("p2", json!([image])),
+        ] {
+            f.event(json!({"type": "prompt.queued", "prompt": {"id": id, "blocks": blocks}}));
+        }
+        let screen = f.screen();
+        assert!(screen.starts_with("› then this\n› [image]\n\n"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_fits_is_shown_once_and_in_full() {
+        let mut f = Fixture::new(60, 16).await;
+        f.event(approval_event(
+            "a",
+            "edit a.rs",
+            "-old\n+new\n same",
+            "outside the project",
+        ));
+        f.event(approval_event("b", "edit b.rs", "", ""));
+        let rule = "─".repeat(60);
+        let line = |text: &str| format!("│{text:<58}│");
+        let expected = [
+            String::new(),
+            String::new(),
+            String::new(),
+            format!("┌ Allow this? (↑/↓, Enter) {}┐", "─".repeat(32)),
+            line("edit a.rs"),
+            line("❯ 1. Allow once     2. Always allow     3. Deny"),
+            line("  1 more waiting"),
+            line("outside the project"),
+            line("  -old"),
+            line("  +new"),
+            line("   same"),
+            format!("└{}┘", "─".repeat(58)),
+            rule.clone(),
+            String::new(),
+            rule,
+            "? approval  p/m  ↑0 ↓0  /work".into(),
+        ];
+        assert_eq!(f.screen(), expected.join("\n"));
+        assert_eq!(only_cells(&f, |cell| cell.fg == Color::Green)[9], "...+new");
+        assert_eq!(only_cells(&f, |cell| cell.fg == Color::Red)[8], "...-old");
+        assert_eq!(only_cells(&f, |cell| cell.fg == Color::Red)[9], "");
+    }
+
+    #[tokio::test]
+    async fn approval_choices_get_shorter_and_then_stack_as_the_terminal_narrows() {
+        for (width, expected) in [
+            (51, vec!["│  1. Allow once   ❯ 2. Always allow     3. Deny  │"]),
+            (50, vec!["│  1. Once   ❯ 2. Always     3. Deny             │"]),
+            (39, vec!["│  1. Once   ❯ 2. Always     3. Deny  │"]),
+            (
+                38,
+                vec![
+                    "│  1. Once                           │",
+                    "│❯ 2. Always                         │",
+                    "│  3. Deny                           │",
+                ],
+            ),
+        ] {
+            let mut f = Fixture::new(width, 14).await;
+            f.event(approval_event("a", "edit a.rs", "", ""));
+            f.key(KeyCode::Down, KeyModifiers::NONE);
+            let screen = f.screen();
+            let rows: Vec<_> = screen
+                .lines()
+                .filter(|line| ["1. ", "2. ", "3. "].iter().any(|number| line.contains(number)))
+                .collect();
+            assert_eq!(rows, expected, "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_input_gives_way_when_an_approval_needs_its_rows() {
+        for (width, height, waiting, input_shown) in [
+            (60, 9, 1, true),
+            (60, 8, 1, false),
+            (60, 10, 2, true),
+            (60, 9, 2, false),
+            (38, 11, 1, true),
+            (38, 10, 1, false),
+        ] {
+            let mut f = Fixture::new(width, height).await;
+            f.app.editor.insert("draft");
+            for id in 0..waiting {
+                f.event(approval_event(&id.to_string(), "edit", "+new", ""));
+            }
+            let screen = f.screen();
+            assert_eq!(
+                screen.contains("\ndraft\n"),
+                input_shown,
+                "{width}x{height} {waiting}\n{screen}"
+            );
+            assert!(screen.contains("│edit "), "{screen}");
+            assert_eq!(screen.contains("1 more waiting"), waiting == 2, "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_without_room_for_a_panel_can_be_read_in_the_transcript() {
+        let mut f = Fixture::new(30, 4).await;
+        f.event(approval_event("a", "edit a.rs", "+new", ""));
+        assert_eq!(f.screen(), "edit a.rs\n  +new\n\n? approval  p/m  ↑0 ↓0  /work");
+    }
+
+    #[test]
+    fn an_approval_never_takes_more_rows_than_it_is_given() {
+        let detail = (1..=20).map(|i| format!("+{i}")).collect::<Vec<_>>().join("\n");
+        let approval: Approval = serde_json::from_value(json!({
+            "id": "a", "title": "edit a file with a long name", "detail": detail,
+            "reason": "outside", "created_at": 1}))
+        .unwrap();
+        let options = "❯ 1. Once     2. Always     3. Deny";
+        for (max_rows, expected) in [
+            (0, vec![]),
+            (1, vec![options]),
+            (2, vec!["edit a file with a long name", options]),
+            (
+                3,
+                vec!["edit a file with a long name", options, "  1 more waiting"],
+            ),
+            (
+                4,
+                vec![
+                    "edit a file with a long name",
+                    options,
+                    "  1 more waiting",
+                    "outside",
+                ],
+            ),
+            (
+                6,
+                vec![
+                    "edit a file with a long name",
+                    options,
+                    "  1 more waiting",
+                    "outside",
+                    "  +1",
+                    "  … 19 more lines; all of it is above",
+                ],
+            ),
+        ] {
+            let layout = approval_lines(&approval, 1, 40, 0, max_rows);
+            assert_eq!(row_texts(&layout.rows), expected);
+            assert_eq!(layout.critical_visible, max_rows > 0);
+            assert_eq!(layout.context_hidden, max_rows < 4);
+            assert!(layout.detail_hidden);
+        }
+    }
+
+    #[tokio::test]
+    async fn command_suggestions_stay_closed_while_an_approval_is_open() {
+        let mut f = Fixture::new(60, 24).await;
+        f.event(approval_event("a", "edit a.rs", "", ""));
+        f.screen();
+        f.type_text("/sus");
+        let screen = f.screen();
+        assert!(screen.contains("\n/sus\n"), "{screen}");
+        assert!(!screen.contains("/suspend"), "{screen}");
+    }
+
+    fn survey_event() -> Value {
+        json!({"type": "elicitation.requested", "elicitation": {
+        "id": "e", "message": "Need input", "created_at": 1, "requested_schema": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "agree": {"type": "boolean", "title": "Agree", "description": "Really?"},
+                "langs": {"type": "array", "title": "Langs", "items": {"anyOf": [
+                    {"const": "r", "title": "Rust", "description": "fast"},
+                    {"const": "t", "title": "TS"}
+                ]}},
+                "name": {"type": "string", "title": "Name"},
+                "size": {"type": "string", "title": "Size", "enum": ["s", "m"]}
+            }
+        }}})
+    }
+
+    #[tokio::test]
+    async fn a_form_shows_every_field_with_its_answer() {
+        let mut f = Fixture::new(64, 24).await;
+        f.event(survey_event());
+        let mut waiting = url_event("https://example.com/");
+        waiting["elicitation"]["id"] = "waiting".into();
+        f.event(waiting);
+        f.screen();
+        f.key(KeyCode::Char('y'), KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Char('2'), KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.type_text("Bo");
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Char('1'), KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        let line = |text: &str| format!("│{text:<62}│");
+        let expected = [
+            String::new(),
+            "┌ Answer (↑/↓ fields, Space select, Enter submit, Esc cancel) ─┐".into(),
+            line("Need input"),
+            line(""),
+            line("  Agree"),
+            line("  Really?"),
+            line("  ( ) no   (•) yes"),
+            line(""),
+            line("  Langs"),
+            line("  [ ] 1. Rust  fast"),
+            line("  [x] 2. TS"),
+            line(""),
+            line("  Name *"),
+            line("  Bo"),
+            line(""),
+            line("❯ Size"),
+            line("  (•) 1. s"),
+            line("  ( ) 2. m"),
+            line(""),
+            line("  1 more waiting"),
+            line("[ Submit ]   [ Decline ]   [ Cancel ]"),
+            format!("└{}┘", "─".repeat(62)),
+            "? input  p/m  ↑0 ↓0  /work".into(),
+        ];
+        let screen = f.screen();
+        assert_eq!(screen.trim_start_matches('\n'), expected[1..].join("\n"));
+    }
+
+    #[tokio::test]
+    async fn a_form_highlights_only_what_the_keys_act_on() {
+        let mut f = Fixture::new(64, 24).await;
+        f.event(survey_event());
+        f.screen();
+        let marked = |f: &Fixture, modifier| {
+            let rows = with_modifier(f, modifier).into_iter();
+            rows.filter(|row| !row.is_empty()).collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&f, Modifier::UNDERLINED), [".......no.......yes"]);
+        assert!(marked(&f, Modifier::REVERSED).is_empty());
+
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        assert!(marked(&f, Modifier::UNDERLINED).is_empty());
+        assert_eq!(marked(&f, Modifier::REVERSED), ["......... TS"]);
+
+        for _ in 0..3 {
+            f.key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        assert_eq!(marked(&f, Modifier::REVERSED), ["..............[ Decline ]"]);
+        assert_eq!(
+            marked(&f, Modifier::BOLD),
+            [".Need input", "..............[ Decline ]"]
+        );
+    }
+
+    fn nine_choices() -> (Elicitation, Form) {
+        let choices: Vec<_> = (1..=9).map(|i| format!("c{i}")).collect();
+        let elicitation: Elicitation = serde_json::from_value(json!({
+        "id": "e", "message": "Need input", "created_at": 1, "requested_schema": {
+            "type": "object",
+            "properties": {"choice": {"type": "string", "title": "Pick", "enum": choices}}
+        }}))
+        .unwrap();
+        let form = Form::new(&elicitation);
+        (elicitation, form)
+    }
+
+    #[test]
+    fn a_cut_form_keeps_the_focus_in_the_middle() {
+        let (elicitation, mut form) = nine_choices();
+        let actions = "[ Submit ]   [ Decline ]   [ Cancel ]";
+        let mut shown = |cursor_at: usize, focus: usize| {
+            form.focus = focus;
+            let Control::Select { cursor, .. } = &mut form.fields[0].control else {
+                unreachable!()
+            };
+            *cursor = cursor_at;
+            row_texts(&elicitation_lines(&elicitation, &form, 0, 40, 8).rows)
+        };
+        assert_eq!(
+            shown(0, 0),
+            [
+                "",
+                "❯ Pick",
+                "  ( ) 1. c1",
+                "  ( ) 2. c2",
+                "  ( ) 3. c3",
+                "  ( ) 4. c4",
+                "  …",
+                actions
+            ]
+        );
+        assert_eq!(
+            shown(4, 0),
+            [
+                "  ( ) 3. c3",
+                "  ( ) 4. c4",
+                "  ( ) 5. c5",
+                "  ( ) 6. c6",
+                "  ( ) 7. c7",
+                "  ( ) 8. c8",
+                "  …",
+                actions
+            ]
+        );
+        assert_eq!(
+            shown(0, 1),
+            [
+                "  ( ) 5. c5",
+                "  ( ) 6. c6",
+                "  ( ) 7. c7",
+                "  ( ) 8. c8",
+                "  ( ) 9. c9",
+                "",
+                "  …",
+                actions
+            ]
+        );
+    }
+
+    #[test]
+    fn a_form_with_hardly_any_room_keeps_its_actions() {
+        let (elicitation, mut form) = nine_choices();
+        form.error = Some("bad".into());
+        for (max_rows, expected, actions_visible, critical_visible) in [
+            (0, vec![], false, false),
+            (2, vec!["[ Decline ]", "[ Cancel ]"], false, false),
+            (3, vec!["[ Submit ]", "[ Decline ]", "[ Cancel ]"], true, false),
+            (
+                4,
+                vec!["bad", "[ Submit ]", "[ Decline ]", "[ Cancel ]"],
+                true,
+                false,
+            ),
+            (
+                5,
+                vec!["  …", "bad", "[ Submit ]", "[ Decline ]", "[ Cancel ]"],
+                true,
+                false,
+            ),
+            (
+                6,
+                vec![
+                    "  ( ) 1. c1",
+                    "  …",
+                    "bad",
+                    "[ Submit ]",
+                    "[ Decline ]",
+                    "[ Cancel ]",
+                ],
+                true,
+                true,
+            ),
+        ] {
+            let layout = elicitation_lines(&elicitation, &form, 0, 20, max_rows);
+            assert_eq!(row_texts(&layout.rows), expected);
+            assert_eq!(layout.actions_visible, actions_visible, "{max_rows}");
+            assert_eq!(layout.critical_visible, critical_visible, "{max_rows}");
+        }
+    }
+
+    #[test]
+    fn an_address_below_a_long_message_counts_as_seen_only_when_all_of_it_is() {
+        let elicitation: Elicitation = serde_json::from_value(json!({
+            "id": "e", "message": "1\n2\n3\n4\n5\n6", "created_at": 1,
+            "url": format!("https://example.com/{}", "a".repeat(60))}))
+        .unwrap();
+        let form = Form::new(&elicitation);
+        let address = "https://example.com/";
+        for (max_rows, first, seen) in [
+            (10, "  6", true),
+            (9, "", true),
+            (7, address, true),
+            (6, address, false),
+        ] {
+            let layout = elicitation_lines(&elicitation, &form, 0, 30, max_rows);
+            assert_eq!(layout.rows.len(), max_rows);
+            assert_eq!(layout.rows[0].line.to_string(), first);
+            assert_eq!(layout.critical_visible, seen, "{max_rows}");
+        }
+    }
+
+    #[test]
+    fn form_actions_fill_each_row_before_the_next() {
+        let (_, form) = nine_choices();
+        let page: Elicitation = serde_json::from_value(
+            json!({"id": "e", "message": "m", "url": "https://a.com", "created_at": 1}),
+        )
+        .unwrap();
+        let page = Form::new(&page);
+        let (submit, decline, cancel) = ("[ Submit ]", "[ Decline ]", "[ Cancel ]");
+        let (open, by_hand) = ("[ Open in browser ]", "[ I opened it myself ]");
+        for (form, width, expected) in [
+            (&form, 37, vec![format!("{submit}   {decline}   {cancel}")]),
+            (&form, 36, vec![format!("{submit}   {decline}"), cancel.into()]),
+            (&form, 24, vec![format!("{submit}   {decline}"), cancel.into()]),
+            (&form, 23, vec![submit.into(), decline.into(), cancel.into()]),
+            (
+                &page,
+                58,
+                vec![format!("{open}   {by_hand}   {decline}"), cancel.into()],
+            ),
+            (
+                &page,
+                57,
+                vec![format!("{open}   {by_hand}"), format!("{decline}   {cancel}")],
+            ),
+        ] {
+            assert_eq!(row_texts(&form_action_rows(form, width)), expected, "{width}");
+        }
+    }
+
+    #[tokio::test]
+    async fn exactly_the_characters_of_a_link_are_clickable() {
+        let mut f = Fixture::new(40, 10).await;
+        f.event(message("1", "user", json!([{"type": "text", "text": "hi"}])));
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": "見る [日本語](https://example.com) x"}]),
+        ));
+        f.screen();
+        let linked = only_cells(&f, |cell| is_hyperlink_marked(cell.symbol()));
+        let linked: Vec<_> = linked.iter().map(|row| plain(row)).collect();
+        assert_eq!(linked[..3], ["", "", ".....日.本.語...https://example.com"]);
+        assert!(linked[3..].iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn neighbouring_links_keep_their_own_targets() {
+        let text = "[https://a.com](https://a.com)[b](https://b.com)";
+        let rows: Vec<_> = markdown_mapped(text, 80, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges: Vec<_> = hyperlink_ranges(&rows)
+            .into_iter()
+            .map(|range| (range.from, range.to, range.url.to_string()))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (0, 13, "https://a.com".into()),
+                (13, 14, "https://b.com".into()),
+                (16, 29, "https://b.com".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_complete_ascii_addresses_of_known_schemes_become_links() {
+        for (address, linked) in [
+            ("HTTPS://example.com", true),
+            ("ftp://example.com", true),
+            ("mailto:a@example.com", true),
+            ("https://", false),
+            ("mailto:", false),
+            ("file:///etc/passwd", false),
+            ("https://例え.jp", false),
+        ] {
+            let rows: Vec<_> = markdown_mapped(&format!("[x]({address})"), 80, Style::new())
+                .into_iter()
+                .map(|mapped| Some(mapped.copy))
+                .collect();
+            assert_eq!(!hyperlink_ranges(&rows).is_empty(), linked, "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_highlight_covers_exactly_what_is_copied() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "あいう abc\nsecond\nthird"}]),
+        ));
+        for (anchor, head, copied, highlighted) in [
+            ((0, 2), (0, 3), "い", ["..い", "", ""]),
+            ((0, 3), (0, 4), "いう", ["..い.う", "", ""]),
+            (
+                (0, 2),
+                (2, 1),
+                "いう abc\nsecond\nth",
+                ["..い.う. abc", "second", "th"],
+            ),
+        ] {
+            f.app.selection = Some(crate::app::Selection { anchor, head });
+            f.screen();
+            assert_eq!(f.app.selected_text(), copied);
+            assert_eq!(with_modifier(&f, Modifier::REVERSED)[..3], highlighted);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_line_counts_tokens_and_the_lines_below() {
+        let mut f = Fixture::new(60, 8).await;
+        let text = (0..20).map(|i| format!("- n{i}")).collect::<Vec<_>>().join("\n");
+        f.event(json!({"type": "message.finished", "message": {
+            "id": "1", "role": "assistant", "blocks": [{"type": "text", "text": text}], "created_at": 1,
+            "usage": {"input_tokens": 600, "cache_read_tokens": 300, "cache_write_tokens": 100, "output_tokens": 999}}}));
+        assert!(
+            f.screen().ends_with("\nidle  p/m  ↑1.0k ↓999  /work"),
+            "{}",
+            f.screen()
+        );
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        assert!(
+            f.screen()
+                .ends_with("\nidle  p/m  ↑1.0k ↓999  /work  ↓ 4 lines below"),
+            "{}",
+            f.screen()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cursor_follows_wrapped_and_scrolled_input() {
+        let mut f = Fixture::new(10, 20).await;
+        f.type_text("123456789");
+        let input = |screen: &str| {
+            let rows = screen.lines().skip_while(|line| !line.starts_with('─')).skip(1);
+            rows.take_while(|line| !line.starts_with('─'))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(input(&f.screen()), ["12345678", "9"]);
+        assert_eq!(f.terminal.get_cursor_position().unwrap(), Position::new(1, 17));
+        f.key(KeyCode::Home, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        assert_eq!(f.terminal.get_cursor_position().unwrap(), Position::new(2, 16));
+
+        f.app.editor.clear();
+        let lines: Vec<_> = (1..=12).map(|i| format!("l{i}")).collect();
+        f.app.editor.insert(&lines.join("\n"));
+        assert_eq!(input(&f.screen()), lines[2..]);
+        assert_eq!(f.terminal.get_cursor_position().unwrap(), Position::new(3, 17));
+        for _ in 0..11 {
+            f.key(KeyCode::Up, KeyModifiers::NONE);
+        }
+        assert_eq!(input(&f.screen()), lines[..10]);
+        assert_eq!(f.terminal.get_cursor_position().unwrap(), Position::new(2, 8));
+    }
+
+    #[tokio::test]
+    async fn the_selected_suggestion_stays_in_the_middle_of_a_short_list() {
+        let mut f = Fixture::new(50, 9).await;
+        f.type_text("/");
+        for _ in 0..3 {
+            f.key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        let screen = f.screen();
+        let names: Vec<_> = screen
+            .lines()
+            .skip(4)
+            .take(4)
+            .map(|line| line.chars().take(11).collect::<String>())
+            .collect();
+        assert_eq!(
+            names,
+            ["  /new     ", "  /quit    ", "→ /reload  ", "  /sessions"],
+            "{screen}"
+        );
+    }
+
+    fn session_list(statuses: &[&str]) -> Vec<rholet_protocol::SessionSummary> {
+        let sessions = statuses.iter().enumerate().map(|(i, status)| {
+            json!({"id": format!("s{i}"), "cwd": format!("/w{i}"), "title": format!("t{i}"),
+                "created_at": 0, "updated_at": 0, "message_count": 0, "status": status})
+        });
+        serde_json::from_value(sessions.collect()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_session_list_is_centered_and_marks_the_selection() {
+        let mut f = Fixture::new(41, 12).await;
+        f.app.overlay = Some(Overlay::Sessions {
+            list: session_list(&["idle", "waiting_approval", "stopped"]),
+            selected: 1,
+        });
+        let screen = f.screen();
+        let popup: Vec<_> = screen.lines().skip(2).take(7).collect();
+        assert_eq!(
+            popup,
+            [
+                "",
+                "  ┌ Sessions ─────────────────────────┐",
+                "  │idle      t0  /w0                  │",
+                "  │approval  t1  /w1                  │",
+                "  │stopped   t2  /w2                  │",
+                "  └───────────────────────────────────┘",
+                "─────────────────────────────────────────",
+            ],
+            "{screen}"
+        );
+        assert_eq!(with_modifier(&f, Modifier::REVERSED)[5], "...approval  t1  /w1");
+        assert_eq!(with_modifier(&f, Modifier::REVERSED)[4], "");
+    }
+
+    #[tokio::test]
+    async fn a_long_list_scrolls_only_as_far_as_the_selection_needs() {
+        let mut f = Fixture::new(40, 8).await;
+        for (selected, first) in [(3, "t0"), (4, "t1"), (9, "t6")] {
+            f.app.overlay = Some(Overlay::Sessions {
+                list: session_list(&["idle"; 10]),
+                selected,
+            });
+            let screen = f.screen();
+            let rows: Vec<_> = screen
+                .lines()
+                .filter(|line| line.contains("idle      "))
+                .collect();
+            assert_eq!(rows.len(), 4, "{screen}");
+            assert!(rows[0].contains(first), "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_model_list_shows_its_filter_and_every_match() {
+        let mut f = Fixture::new(40, 12).await;
+        f.app.overlay = Some(Overlay::Models {
+            list: vec!["p/a".into(), "p/m".into(), "q/z".into()],
+            query: "p/".into(),
+            selected: 1,
+            loading: false,
+        });
+        let screen = f.screen();
+        let popup: Vec<_> = screen.lines().skip(3).take(5).collect();
+        assert_eq!(
+            popup,
+            [
+                "  ┌ Models ──────────────────────────┐",
+                "  │filter: p/                        │",
+                "  │p/a                               │",
+                "  │p/m  (current)                    │",
+                "  └──────────────────────────────────┘",
+            ],
+            "{screen}"
+        );
+        let reversed = with_modifier(&f, Modifier::REVERSED);
+        assert_eq!(
+            (reversed[5].as_str(), reversed[6].as_str()),
+            ("", "...p/m  (current)")
+        );
+    }
+
+    #[tokio::test]
+    async fn older_history_is_requested_only_by_scrolling_past_the_top() {
+        let mut f = Fixture::new(20, 8).await;
+        let list = |name: &str, n| {
+            (0..n)
+                .map(|i| format!("- {name}{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "short"}]),
+        ));
+        f.app.has_history = true;
+        f.app.history_before = Some("1".into());
+        f.screen();
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": list("n", 20)}]),
+        ));
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(f.request().await["method"], "session.update");
+
+        for _ in 0..5 {
+            f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        }
+        assert!(f.screen().starts_with("short\n\n• n0\n• n1\n"), "{}", f.screen());
+        let request = f.request().await;
+        assert_eq!(request["method"], "session.history");
+        let older = json!({"id": "0", "role": "assistant", "created_at": 0,
+            "blocks": [{"type": "text", "text": list("o", 9)}]});
+        let page = json!({"jsonrpc": "2.0", "id": request["id"],
+            "result": {"messages": [older], "tools": [], "has_more": false}});
+        f.server.tx.send(page.to_string()).await.unwrap();
+        let page = f._inbox.recv().await.unwrap();
+        f.app.on_message(page);
+        // 24 rows were scrolled over the 18 there were, so the view moves 6 rows further up.
+        assert!(
+            f.screen().starts_with("• o4\n• o5\n• o6\n• o7\n"),
+            "{}",
+            f.screen()
+        );
+    }
 }
