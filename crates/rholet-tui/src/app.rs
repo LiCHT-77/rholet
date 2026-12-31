@@ -330,6 +330,7 @@ impl App {
 
     pub fn on_message(&mut self, message: Message) {
         match message {
+            Message::Snapshot(snapshot, _) if snapshot.state.meta.id != self.connection.session => {}
             Message::Snapshot(snapshot, rpc) => {
                 self.history_generation += 1;
                 self.has_history = snapshot.has_history;
@@ -1062,6 +1063,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::tests::{Fixture, message};
+
+    fn snapshot_of(f: &Fixture, session: &str) -> Box<rholet_protocol::Snapshot> {
+        let mut snapshot = f.app.live.as_ref().unwrap().0.clone();
+        snapshot.state.meta.id = session.into();
+        Box::new(snapshot)
+    }
+
+    #[tokio::test]
+    async fn a_late_snapshot_of_the_previous_session_does_not_come_back_after_switching() {
+        let mut f = Fixture::new(60, 14).await;
+        f.event(message(
+            "1",
+            "user",
+            json!([{"type": "text", "text": "old question"}]),
+        ));
+        let late = snapshot_of(&f, "s");
+        let Link::Up(rpc) = &f.app.link else {
+            panic!("connected")
+        };
+        let rpc = rpc.clone();
+        f.app.switch("other".into());
+        f.app.on_message(Message::Snapshot(late, rpc));
+        assert!(!f.screen().contains("old question"), "{}", f.screen());
+        f.type_text("for the other session");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(f.app.editor.text(), "for the other session");
+    }
 
     #[test]
     fn effort_rotation_covers_every_level_and_restarts_after_max_or_default() {

@@ -1329,7 +1329,7 @@ fn draw_overlay(overlay: &mut Overlay, current_model: Option<&str>, frame: &mut 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::connection::{Connection, Message};
     use crate::hyperlink::is_hyperlink_marked;
@@ -1340,16 +1340,16 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    struct Fixture {
-        app: App,
-        terminal: Terminal<TestBackend>,
+    pub(crate) struct Fixture {
+        pub(crate) app: App,
+        pub(crate) terminal: Terminal<TestBackend>,
         seq: u64,
-        server: Wire,
-        _inbox: UnboundedReceiver<Message>,
+        pub(crate) server: Wire,
+        pub(crate) _inbox: UnboundedReceiver<Message>,
     }
 
     impl Fixture {
-        async fn new(width: u16, height: u16) -> Self {
+        pub(crate) async fn new(width: u16, height: u16) -> Self {
             let (connection, inbox) = Connection::detached();
             let (near, mut server) = Wire::pair();
             let (rpc, _) = RpcClient::new(near);
@@ -1385,7 +1385,7 @@ mod tests {
             }
         }
 
-        fn event(&mut self, event: Value) {
+        pub(crate) fn event(&mut self, event: Value) {
             self.seq += 1;
             let event = EventEnvelope {
                 seq: self.seq,
@@ -1395,17 +1395,17 @@ mod tests {
             self.app.on_message(Message::Event(event));
         }
 
-        fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        pub(crate) fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
             self.app
                 .on_terminal(Event::Key(crossterm::event::KeyEvent::new(code, modifiers)));
         }
 
-        fn type_text(&mut self, text: &str) {
+        pub(crate) fn type_text(&mut self, text: &str) {
             text.chars()
                 .for_each(|c| self.key(KeyCode::Char(c), KeyModifiers::NONE));
         }
 
-        fn screen(&mut self) -> String {
+        pub(crate) fn screen(&mut self) -> String {
             self.terminal.draw(|frame| draw(&mut self.app, frame)).unwrap();
             let buffer = self.terminal.backend().buffer();
             let rows = buffer.content().chunks(buffer.area.width as usize);
@@ -1419,12 +1419,12 @@ mod tests {
             rows.collect::<Vec<_>>().join("\n")
         }
 
-        async fn request(&mut self) -> Value {
+        pub(crate) async fn request(&mut self) -> Value {
             serde_json::from_str(&self.server.rx.recv().await.unwrap()).unwrap()
         }
     }
 
-    fn message(id: &str, role: &str, blocks: Value) -> Value {
+    pub(crate) fn message(id: &str, role: &str, blocks: Value) -> Value {
         json!({"type": "message.finished", "message": {"id": id, "role": role, "blocks": blocks, "created_at": 1}})
     }
 
@@ -2494,7 +2494,7 @@ mod tests {
             f.screen();
         }
     }
-    fn form_event() -> serde_json::Value {
+    pub(crate) fn form_event() -> serde_json::Value {
         json!({
             "type": "elicitation.requested",
             "elicitation": {
@@ -2669,7 +2669,7 @@ mod tests {
         assert_eq!(request["params"]["action"], "accept");
     }
 
-    fn required_text_event() -> serde_json::Value {
+    pub(crate) fn required_text_event() -> serde_json::Value {
         json!({
             "type": "elicitation.requested",
             "elicitation": {
@@ -3699,7 +3699,7 @@ mod tests {
         );
     }
 
-    fn session_list(statuses: &[&str]) -> Vec<rholet_protocol::SessionSummary> {
+    pub(crate) fn session_list(statuses: &[&str]) -> Vec<rholet_protocol::SessionSummary> {
         let sessions = statuses.iter().enumerate().map(|(i, status)| {
             json!({"id": format!("s{i}"), "cwd": format!("/w{i}"), "title": format!("t{i}"),
                 "created_at": 0, "updated_at": 0, "message_count": 0, "status": status})
