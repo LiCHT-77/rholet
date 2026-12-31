@@ -234,4 +234,36 @@ mod tests {
         }
         assert_eq!(written(&mut resume), ["clear=1"]);
     }
+
+    #[test]
+    fn a_session_is_reported_when_it_changes_or_the_program_continues() {
+        let mut resume = resume(&["--remote", "ssh://devbox"]);
+        resume.clear();
+        assert!(written(&mut resume).is_empty());
+        resume.report(&"one".into());
+        resume.report(&"one".into());
+        assert_eq!(written(&mut resume), ["rh attach one --remote ssh://devbox"]);
+        resume.report(&"two".into());
+        assert_eq!(written(&mut resume), ["rh attach two --remote ssh://devbox"]);
+        resume.report_again(&"two".into());
+        assert_eq!(written(&mut resume), ["rh attach two --remote ssh://devbox"]);
+        resume.clear();
+        resume.clear();
+        assert_eq!(written(&mut resume), ["clear=1"]);
+    }
+
+    #[test]
+    fn a_command_beyond_the_protocol_limits_is_withdrawn() {
+        let long = "a".repeat(1300);
+        let too_long = "a".repeat(1500);
+        let reported = |options: &[&str]| {
+            let mut resume = resume(options);
+            resume.report(&"s".into());
+            written(&mut resume)
+        };
+        assert_eq!(reported(&["x"; 61]), [format!("rh attach s{}", " x".repeat(61))]);
+        assert_eq!(reported(&["x"; 62]), ["clear=1"]);
+        assert_eq!(reported(&[&long]), [format!("rh attach s {long}")]);
+        assert_eq!(reported(&[&too_long]), ["clear=1"]);
+    }
 }

@@ -273,6 +273,8 @@ impl<B: Backend> Backend for HyperlinkBackend<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::{CrosstermBackend, TestBackend};
+    use std::{cell::Cell as Counter, io::Write, rc::Rc};
 
     #[test]
     fn markers_are_zero_width_and_round_trip() {
@@ -281,6 +283,9 @@ mod tests {
         let marked = format!("あ{}", hyperlink_marker(id));
         assert_eq!(marked.width(), 2);
         assert_eq!(split_marker(&marked), Some((id, "あ")));
+        for id in [0x0123_4567, 0x89ab_cdef, u32::MAX] {
+            assert_eq!(split_marker(&hyperlink_marker(id)), Some((id, "")));
+        }
     }
 
     #[test]
@@ -342,5 +347,101 @@ mod tests {
         assert!(symbols[1].starts_with('b'));
         assert!(symbols[1].matches(url.as_ref()).count() == 0);
         assert!(symbols[2].ends_with(OSC8_END));
+    }
+
+    #[test]
+    fn a_target_gone_for_a_whole_frame_leaves_its_slot_to_the_next_one() {
+        let frame = |url: &str| {
+            begin_hyperlink_frame();
+            let id = register_hyperlink(url.into());
+            finish_hyperlink_frame();
+            id
+        };
+        let first = frame("https://example.com/first");
+        frame("https://example.com/second");
+        assert_eq!(frame("https://example.com/third"), first);
+        assert_eq!(hyperlink(first).as_deref(), Some("https://example.com/third"));
+    }
+
+    #[test]
+    fn only_cells_that_touch_share_a_link() {
+        begin_hyperlink_frame();
+        let one = hyperlink_marker(register_hyperlink("https://one".into()));
+        let two = hyperlink_marker(register_hyperlink("https://two".into()));
+        let unknown = hyperlink_marker(u32::MAX);
+        let cells = [
+            (0, 0, "-", ""),
+            (1, 0, "あ", &one),
+            (3, 0, "b", &one),
+            (5, 0, "c", &one),
+            (6, 1, "d", &one),
+            (7, 1, "e", &two),
+            (8, 1, "f", &unknown),
+        ]
+        .map(|(x, y, text, marker)| {
+            let mut cell = Cell::default();
+            cell.set_symbol(&format!("{text}{marker}"));
+            (x, y, cell)
+        });
+        let mut backend = HyperlinkBackend::new(TestBackend::new(10, 2));
+        backend
+            .draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)))
+            .unwrap();
+        let shown = cells.map(|(x, y, _)| backend.inner.buffer()[(x, y)].symbol().to_owned());
+        assert_eq!(
+            shown,
+            [
+                "-",
+                "\x1b]8;;https://one\x07あ",
+                "b\x1b]8;;\x07",
+                "\x1b]8;;https://one\x07c\x1b]8;;\x07",
+                "\x1b]8;;https://one\x07d\x1b]8;;\x07",
+                "\x1b]8;;https://two\x07e\x1b]8;;\x07",
+                "f",
+            ]
+        );
+    }
+
+    type Terminal<'a> = HyperlinkBackend<CrosstermBackend<&'a mut Vec<u8>>>;
+
+    #[test]
+    fn everything_but_links_goes_to_the_terminal_unchanged() {
+        let sent = |action: fn(&mut Terminal) -> std::io::Result<()>| {
+            let mut bytes = Vec::new();
+            action(&mut HyperlinkBackend::new(CrosstermBackend::new(&mut bytes))).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert_eq!(sent(|t| t.append_lines(2)), "\n\n");
+        assert_eq!(sent(|t| t.hide_cursor()), "\x1b[?25l");
+        assert_eq!(sent(|t| t.show_cursor()), "\x1b[?25h");
+        assert_eq!(sent(|t| t.set_cursor_position((3, 4))), "\x1b[5;4H");
+        assert_eq!(sent(|t| t.clear()), "\x1b[2J");
+        assert_eq!(sent(|t| t.clear_region(ClearType::UntilNewLine)), "\x1b[K");
+
+        let mut backend = HyperlinkBackend::new(TestBackend::new(10, 5));
+        backend.set_cursor_position((3, 4)).unwrap();
+        assert_eq!(backend.get_cursor_position().unwrap(), Position::new(3, 4));
+        assert_eq!(backend.size().unwrap(), Size::new(10, 5));
+    }
+
+    struct FlushCounter(Rc<Counter<usize>>);
+
+    impl Write for FlushCounter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn flushing_reaches_the_terminal() {
+        let flushes = Rc::new(Counter::new(0));
+        let mut backend = HyperlinkBackend::new(CrosstermBackend::new(FlushCounter(flushes.clone())));
+        Backend::flush(&mut backend).unwrap();
+        assert_eq!(flushes.get(), 1);
     }
 }

@@ -728,4 +728,129 @@ mod tests {
             }
         }
     }
+
+    /// The text each link covers, and where it leads.
+    fn links(text: &str, width: usize) -> Vec<(String, String)> {
+        markdown_mapped(text, width, Style::new())
+            .into_iter()
+            .flat_map(|mapped| {
+                let text = mapped.copy.text;
+                let covered = move |link: TextLink| {
+                    let mut column = 0;
+                    let inside = text.chars().filter(|c| {
+                        let start = column;
+                        column += c.to_string().width();
+                        link.start <= start && column <= link.end
+                    });
+                    (inside.collect(), link.url.to_string())
+                };
+                mapped.copy.links.into_iter().map(covered)
+            })
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        let owned = |(text, url): &(&str, &str)| (text.to_string(), url.to_string());
+        expected.iter().map(owned).collect()
+    }
+
+    #[test]
+    fn links_cover_their_label_and_their_address() {
+        let text = "1. [docs](https://a.b/x.) or ![](https://c.d/i.png.)";
+        assert_eq!(
+            links(text, 80),
+            pairs(&[
+                ("docs", "https://a.b/x."),
+                ("https://a.b/x.", "https://a.b/x."),
+                ("https://c.d/i.png.", "https://c.d/i.png."),
+            ])
+        );
+        let style = style_of(text, "docs");
+        assert_eq!(style.fg, Some(Color::Blue));
+        assert!(style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(links("a ![]() [b]()", 80).is_empty());
+    }
+
+    #[test]
+    fn links_in_tables_cover_their_label_and_their_address() {
+        assert_eq!(
+            links("| a | b |\n|--|--|\n| xyz | see [docs](u:d) |", 80),
+            pairs(&[("docs", "u:d"), ("u:d", "u:d")])
+        );
+        let text = "| k<br>[h](u:h) | second | third_ | fourth |\n|--|--|--|--|\n| [v](u:v) | 2 | 3 | 4 |";
+        assert_eq!(
+            render(text, 32),
+            ["k h (u:h): v (u:v)", "second: 2", "third_: 3", "fourth: 4"]
+        );
+        assert_eq!(
+            links(text, 32),
+            pairs(&[("h", "u:h"), ("u:h", "u:h"), ("v", "u:v"), ("u:v", "u:v")])
+        );
+    }
+
+    #[test]
+    fn headings_differ_by_level() {
+        let modifier = |text| style_of(text, "Title").add_modifier;
+        assert_eq!(modifier("# Title"), Modifier::BOLD | Modifier::UNDERLINED);
+        assert_eq!(modifier("## Title"), Modifier::BOLD);
+        assert_eq!(modifier("### Title"), Modifier::BOLD | Modifier::ITALIC);
+    }
+
+    #[test]
+    fn html_blocks_are_shown_as_written() {
+        assert_eq!(render("<div>\n  x\n</div>", 40), ["<div>", "  x", "</div>"]);
+    }
+
+    #[test]
+    fn only_real_line_breaks_keep_the_source_indentation() {
+        assert_eq!(render("a\n  b", 40), ["a", "  b"]);
+        assert_eq!(render("  a<br>b", 40), ["a", "b"]);
+        assert_eq!(render("- a\n  b", 40), ["• a", "  b"]);
+    }
+
+    #[test]
+    fn blank_lines_between_items_stay() {
+        assert_eq!(render("- a\n\n- b\n- c", 40), ["• a", "", "• b", "• c"]);
+    }
+
+    #[test]
+    fn nested_lists_stop_moving_right_at_half_the_width() {
+        assert_eq!(
+            render("- a\n  - b\n    - c\n      - d\n        - e", 12),
+            ["• a", "  • b", "    • c", "      • d", "      • e"]
+        );
+    }
+
+    #[test]
+    fn nesting_beyond_the_limit_shows_the_source() {
+        let quotes = ">".repeat(33) + " x";
+        assert_eq!(copied(&quotes, 400), [quotes]);
+        let items = "- ".repeat(33) + "x";
+        assert!(copied(&items, 400).last().unwrap().ends_with(&items));
+        let images = "![".repeat(33) + "x `c` <i>\nd" + &"](u)".repeat(33);
+        assert!(render(&images, 400)[0].starts_with("x c <i> d (u)"));
+    }
+
+    #[test]
+    fn table_cells_follow_their_alignment_without_trailing_spaces() {
+        let text = "| a | b | c |\n|:-:|--|--|\n| long1 | x | yyy |\n| z | w | v |";
+        assert_eq!(
+            copied(text, 40),
+            [
+                "  a   │ b │ c",
+                "──────┼───┼────",
+                "long1 │ x │ yyy",
+                "  z   │ w │ v"
+            ]
+        );
+        assert!(style_of(text, "a").add_modifier.contains(Modifier::BOLD));
+        assert!(!style_of(text, "long1").add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_table_becomes_records_before_a_column_gets_narrower_than_six() {
+        let text = "| first | second |\n|--|--|\n| aaaaaaaa | bbbbbbbb |";
+        assert_eq!(render(text, 15)[0], "first  │ second");
+        assert_eq!(render(text, 14)[..2], ["first:", "aaaaaaaa"]);
+    }
 }
