@@ -174,7 +174,7 @@ impl Editor {
                 rows.push(String::new());
                 column = 0;
             }
-            if i == self.cursor {
+            if i <= self.cursor {
                 cursor = (rows.len() - 1, column);
             }
             if grapheme == "\n" {
@@ -256,5 +256,14 @@ mod tests {
         }
         assert_eq!(e.history.len(), MAX_HISTORY);
         assert_eq!(e.history[0], "prompt 20");
+    }
+
+    #[test]
+    fn the_cursor_stays_in_view_when_an_edit_joins_the_characters_around_it() {
+        let mut e = editor("ab\nx🇵");
+        e.left();
+        e.insert("🇯");
+        assert_eq!(e.text(), "ab\nx🇯🇵");
+        assert_eq!(e.layout(10), (vec!["ab".into(), "x🇯🇵".into()], (1, 1)));
     }
 }
