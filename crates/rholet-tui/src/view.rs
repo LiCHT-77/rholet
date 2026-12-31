@@ -507,15 +507,12 @@ fn approval_lines(
     let title = approval_title(approval, width);
     let reason = approval_reason(approval, width);
     let options = approval_option_rows(width, selected);
-    let extra_rows = usize::from(more > 0);
     let title_total = title.len();
     let options_total = options.len();
     let reason_total = reason.len();
 
     let mut lines = Vec::new();
-    let title_rows = title
-        .len()
-        .min(max_rows.saturating_sub(options.len() + extra_rows));
+    let title_rows = title.len().min(max_rows.saturating_sub(options.len()));
     lines.extend(title.into_iter().take(title_rows));
     let options_rows = options.len().min(max_rows.saturating_sub(lines.len()));
     lines.extend(options.into_iter().take(options_rows));
@@ -2870,5 +2867,16 @@ mod tests {
                 .filter(|name| screen.contains(*name));
             assert_eq!(shown.count(), suggestions, "{screen}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_named_before_the_number_waiting() {
+        let mut f = Fixture::new(60, 6).await;
+        for (id, title) in [("a1", "write x"), ("a2", "write y")] {
+            f.event(json!({"type": "approval.requested", "approval": {"id": id, "title": title, "created_at": 1}}));
+        }
+        let screen = f.screen();
+        assert!(screen.contains("│write x "), "{screen}");
+        assert!(screen.contains("1. Allow once"), "{screen}");
     }
 }
