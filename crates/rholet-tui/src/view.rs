@@ -1488,7 +1488,7 @@ mod tests {
             }],
         })];
         let ranges = hyperlink_ranges(&rows);
-        assert_eq!(ranges[0].from, 4);
+        assert_eq!((ranges[0].from, ranges[0].to), (4, 23));
     }
 
     #[test]
@@ -1536,8 +1536,8 @@ mod tests {
             "assistant",
             json!([{"type": "text", "text": format!("[あ]({url})")}]),
         ));
-        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
-        let cells = f.terminal.backend().buffer().content();
+        let frame = f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let cells = frame.buffer.content();
         let wide = cells
             .iter()
             .position(|cell| is_hyperlink_marked(cell.symbol()) && cell.symbol().contains('あ'))
@@ -2813,6 +2813,16 @@ mod tests {
             .insert(&answer);
         let screen = f.screen();
         assert!(screen.contains("line20▏"), "{screen}");
+
+        let editor = f.app.elicitation_form.as_mut().unwrap().focused_text().unwrap();
+        (0..10).for_each(|_| editor.up());
+        let screen = f.screen();
+        let lines: Vec<_> = screen
+            .lines()
+            .filter(|row| row.contains("│  line"))
+            .map(|row| row.trim_matches(['│', ' ']))
+            .collect();
+        assert_eq!(lines, ["line6", "line7", "line8", "line9", "line10▏"], "{screen}");
     }
 
     #[tokio::test]
@@ -3008,7 +3018,12 @@ mod tests {
             "{}",
             f.screen()
         );
-        assert_eq!(f.screen().matches("(cancelled)").count(), 1);
+        f.event(json!({"type": "turn.started", "turn_id": "u"}));
+        assert!(
+            f.screen().starts_with("› go\n\nhalf\n\n(cancelled)\n\n"),
+            "{}",
+            f.screen()
+        );
     }
 
     #[tokio::test]
@@ -3142,7 +3157,7 @@ mod tests {
                 "{width}x{height} {waiting}\n{screen}"
             );
             assert!(screen.contains("│edit "), "{screen}");
-            assert_eq!(screen.contains("1 more waiting"), waiting == 2, "{screen}");
+            assert_eq!(screen.contains("more waiting"), waiting == 2, "{screen}");
         }
     }
 
@@ -3290,9 +3305,13 @@ mod tests {
         assert!(marked(&f, Modifier::UNDERLINED).is_empty());
         assert_eq!(marked(&f, Modifier::REVERSED), ["......... TS"]);
 
-        for _ in 0..3 {
-            f.key(KeyCode::Down, KeyModifiers::NONE);
-        }
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        assert_eq!(marked(&f, Modifier::REVERSED), ["......... m"]);
+
+        f.key(KeyCode::Down, KeyModifiers::NONE);
         f.key(KeyCode::Right, KeyModifiers::NONE);
         f.screen();
         assert_eq!(marked(&f, Modifier::REVERSED), ["..............[ Decline ]"]);
@@ -3365,6 +3384,55 @@ mod tests {
                 actions
             ]
         );
+    }
+
+    #[test]
+    fn a_cut_form_keeps_the_cursor_of_a_multiple_choice_in_the_middle() {
+        let elicitation: Elicitation = serde_json::from_value(json!({
+        "id": "e", "message": "Need input", "created_at": 1, "requested_schema": {
+            "type": "object",
+            "properties": {"choice": {"type": "array", "title": "Pick", "items": {
+                "enum": ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"]}}}
+        }}))
+        .unwrap();
+        let mut form = Form::new(&elicitation);
+        let Control::MultiSelect { cursor, .. } = &mut form.fields[0].control else {
+            unreachable!()
+        };
+        *cursor = 4;
+        let rows = row_texts(&elicitation_lines(&elicitation, &form, 0, 40, 6).rows);
+        assert_eq!(
+            rows[..4],
+            ["  [ ] 4. c4", "  [ ] 5. c5", "  [ ] 6. c6", "  [ ] 7. c7"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_question_wraps_inside_its_panel() {
+        let mut f = Fixture::new(24, 14).await;
+        let mut event = required_text_event();
+        event["elicitation"]["message"] = "Which branch should I use?".into();
+        f.event(event);
+        let screen = f.screen();
+        assert!(
+            screen.contains("│Which branch should   │\n│  I use?              │\n"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_input_cursor_stays_put_while_a_panel_is_open() {
+        for event in [approval_event("a", "edit a.rs", "", ""), survey_event()] {
+            let mut f = Fixture::new(60, 30).await;
+            f.type_text("draft");
+            f.screen();
+            let before = f.terminal.get_cursor_position().unwrap();
+            assert_eq!(before, Position::new(5, 27));
+            f.event(event);
+            f.app.editor.insert(" goes on");
+            f.screen();
+            assert_eq!(f.terminal.get_cursor_position().unwrap(), before);
+        }
     }
 
     #[test]
@@ -3492,6 +3560,25 @@ mod tests {
                 (0, 13, "https://a.com".into()),
                 (13, 14, "https://b.com".into()),
                 (16, 29, "https://b.com".into()),
+            ]
+        );
+
+        let text = "https://a.com[\"b\"](https://b.com)";
+        let rows: Vec<_> = markdown_mapped(text, 80, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let mut ranges: Vec<_> = hyperlink_ranges(&rows)
+            .into_iter()
+            .map(|range| (range.from, range.to, range.url.to_string()))
+            .collect();
+        ranges.sort();
+        assert_eq!(
+            ranges,
+            [
+                (0, 13, "https://a.com".into()),
+                (13, 16, "https://b.com".into()),
+                (18, 31, "https://b.com".into()),
             ]
         );
     }
