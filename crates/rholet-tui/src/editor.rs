@@ -13,6 +13,15 @@ pub struct Editor {
     recalled: Option<usize>,
 }
 
+/// Ratatui draws no control characters, so tabs need their room spelled out.
+fn shown(grapheme: &str) -> &str {
+    match grapheme {
+        "\t" => "    ",
+        _ if grapheme.contains(char::is_control) => "",
+        _ => grapheme,
+    }
+}
+
 impl Editor {
     pub fn text(&self) -> &str {
         &self.text
@@ -120,14 +129,17 @@ impl Editor {
     }
 
     fn column(&self) -> usize {
-        self.text[self.line_start()..self.cursor].width()
+        self.text[self.line_start()..self.cursor]
+            .graphemes(true)
+            .map(|grapheme| shown(grapheme).width())
+            .sum()
     }
 
     fn move_to(&mut self, start: usize, column: usize) {
         let mut width = 0;
         self.cursor = start;
         for grapheme in self.text[start..].graphemes(true) {
-            width += grapheme.width();
+            width += shown(grapheme).width();
             if grapheme == "\n" || width > column {
                 break;
             }
@@ -169,7 +181,8 @@ impl Editor {
         let mut column = 0;
         let mut cursor = (0, 0);
         for (i, grapheme) in self.text.grapheme_indices(true) {
-            let wide = grapheme.width();
+            let visible = shown(grapheme);
+            let wide = visible.width();
             if grapheme != "\n" && column + wide > width {
                 rows.push(String::new());
                 column = 0;
@@ -181,7 +194,7 @@ impl Editor {
                 rows.push(String::new());
                 column = 0;
             } else {
-                rows.last_mut().expect("there is always a row").push_str(grapheme);
+                rows.last_mut().expect("there is always a row").push_str(visible);
                 column += wide;
             }
         }
@@ -265,5 +278,17 @@ mod tests {
         e.insert("🇯");
         assert_eq!(e.text(), "ab\nx🇯🇵");
         assert_eq!(e.layout(10), (vec!["ab".into(), "x🇯🇵".into()], (1, 1)));
+    }
+
+    #[test]
+    fn pasted_tabs_are_shown_as_spaces_and_other_controls_take_no_room() {
+        let mut e = editor("a\tb\u{1b}c\n123456");
+        assert_eq!(
+            e.layout(10),
+            (vec!["a    bc".into(), "123456".into()], (1, 6))
+        );
+        e.up();
+        assert_eq!(e.layout(10).1, (0, 6));
+        assert_eq!(e.text(), "a\tb\u{1b}c\n123456");
     }
 }
