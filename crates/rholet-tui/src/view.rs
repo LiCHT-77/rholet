@@ -302,9 +302,13 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             )));
         }
         Some(TurnOutcome::Interrupted) => {
-            pieces.push(Piece::Owned(vec![
-                Line::styled("✗ the session process stopped during this turn", Color::Red).into(),
-            ]));
+            pieces.push(Piece::Owned(styled(
+                "the session process stopped during this turn",
+                Style::new().fg(Color::Red),
+                width,
+                "✗ ",
+                "  ",
+            )));
         }
         Some(TurnOutcome::Cancelled) if !state.messages.last().is_some_and(is_cancelled) => {
             pieces.push(Piece::Owned(vec![Line::styled("(cancelled)", DIM).into()]));
@@ -3005,5 +3009,17 @@ mod tests {
             json!([{"type": "text", "text": "\n\n"}, {"type": "thinking", "text": " "}, {"type": "text", "text": "done"}]),
         ));
         assert!(f.screen().starts_with("› go\n\ndone\n"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_turn_is_explained_in_a_narrow_terminal() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(json!({"type": "turn.finished", "turn_id": "t", "outcome": {"type": "interrupted"}}));
+        assert!(
+            f.screen()
+                .starts_with("✗ the session process stopped\n  during this turn\n"),
+            "{}",
+            f.screen()
+        );
     }
 }
