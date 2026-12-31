@@ -203,6 +203,7 @@ fn is_cancelled(message: &ChatMessage) -> bool {
 fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, expanded: bool) -> Vec<Row> {
     let mut lines = Vec::new();
     for block in &message.blocks {
+        let above = lines.len();
         match (block, message.role) {
             (Block::Text { text }, Role::User) => {
                 lines.extend(styled(text, Style::new().bold(), width, "› ", "  "))
@@ -212,7 +213,7 @@ fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, exp
                     .into_iter()
                     .map(Row::from),
             ),
-            (Block::Thinking { text, .. }, _) if !text.is_empty() => {
+            (Block::Thinking { text, .. }, _) => {
                 let shown = markdown_mapped(text.trim_end(), width, DIM.italic());
                 let count = shown.len();
                 let mut shown: Vec<_> = shown
@@ -232,9 +233,10 @@ fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, exp
                 Some(run) => lines.extend(tool_lines(run, width, expanded)),
                 None => lines.push(Line::styled(format!("● {name}"), DIM).into()),
             },
-            _ => continue,
         }
-        lines.push(Line::default().into());
+        if lines.len() > above {
+            lines.push(Line::default().into());
+        }
     }
     if is_cancelled(message) {
         lines.push(Line::styled("(cancelled)", DIM).into());
@@ -2991,5 +2993,17 @@ mod tests {
             .insert(&answer);
         let screen = f.screen();
         assert!(screen.contains("line20▏"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn blank_text_before_a_tool_call_takes_no_rows() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message("1", "user", json!([{"type": "text", "text": "go"}])));
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": "\n\n"}, {"type": "thinking", "text": " "}, {"type": "text", "text": "done"}]),
+        ));
+        assert!(f.screen().starts_with("› go\n\ndone\n"), "{}", f.screen());
     }
 }
