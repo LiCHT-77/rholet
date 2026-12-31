@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient, SessionConnection, Update};
 use rholet_protocol::{
-    EventEnvelope, HistoryPage, SessionId, SessionSummary, Snapshot,
+    ErrorObject, EventEnvelope, HistoryPage, SessionId, SessionSummary, Snapshot,
     method::{CommandInfo, CreateParams, Empty, session as methods},
 };
 use serde_json::Value;
@@ -54,10 +54,12 @@ async fn relay(session: &mut SessionConnection, to: &mpsc::UnboundedSender<Messa
     while let Some(notification) = session.notifications.recv().await {
         match Update::read(notification)? {
             Some(Update::Event(event)) => to.send(Message::Event(*event))?,
-            Some(Update::Lagged) => {
-                let live = Live::subscribe(&session.rpc).await?;
-                to.send(Message::Snapshot(Box::new(live.0), session.rpc.clone()))?;
-            }
+            Some(Update::Lagged) => match Live::subscribe(&session.rpc).await {
+                Ok(live) => to.send(Message::Snapshot(Box::new(live.0), session.rpc.clone()))?,
+                // The notice that the session closed may be queued behind this one.
+                Err(e) if e.code == ErrorObject::DISCONNECTED => {}
+                Err(e) => return Err(e.into()),
+            },
             Some(Update::Closed) => return Ok(true),
             None => {}
         }
@@ -285,5 +287,34 @@ impl Connection {
             },
             inbox,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rholet_client::Wire;
+    use rholet_protocol::method::notification;
+    use serde_json::json;
+
+    async fn notify(server: &Wire, method: &str) {
+        let line = json!({"jsonrpc": "2.0", "method": method, "params": {}}).to_string();
+        server.tx.send(line).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_that_closes_while_the_client_catches_up_is_stopped_not_lost() {
+        let (near, server) = Wire::pair();
+        let (rpc, notifications) = RpcClient::new(near);
+        let mut session = SessionConnection {
+            id: "s".into(),
+            rpc,
+            notifications,
+        };
+        notify(&server, notification::LAGGED).await;
+        notify(&server, notification::CLOSED).await;
+        drop(server);
+        let (messages, _inbox) = mpsc::unbounded_channel();
+        assert!(relay(&mut session, &messages).await.unwrap());
     }
 }
