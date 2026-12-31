@@ -375,6 +375,12 @@ impl App {
                     }
                 }
             }
+            Message::HistoryFailed { generation, error } => {
+                if generation == self.history_generation {
+                    self.history_loading = false;
+                    self.say(NoticeLevel::Error, error);
+                }
+            }
             Message::Disconnected(reason) => self.link = Link::Down(reason),
             Message::Stopped => self.link = Link::Stopped,
             Message::Shutdown => self.quit = true,
@@ -1056,6 +1062,30 @@ mod tests {
     use super::*;
     use crate::view::tests::{Fixture, message, required_text_event};
     use rholet_client::Wire;
+
+    #[tokio::test]
+    async fn older_history_can_be_requested_again_after_it_failed() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(message("2", "user", json!([{"type": "text", "text": "hello"}])));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        let request = f.request().await;
+        assert_eq!(request["method"], "session.history");
+        let error = json!({"jsonrpc": "2.0", "id": request["id"],
+            "error": {"code": -32603, "message": "cannot read the journal"}});
+        f.server.tx.send(error.to_string()).await.unwrap();
+        let failed = f._inbox.recv().await.unwrap();
+        f.app.on_message(failed);
+        assert!(f.screen().contains("cannot read the journal"), "{}", f.screen());
+        assert!(f.server.rx.try_recv().is_err());
+
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(f.request().await["method"], "session.history");
+    }
 
     #[tokio::test]
     async fn a_form_keeps_its_answers_when_the_connection_comes_back() {

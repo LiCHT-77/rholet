@@ -19,6 +19,7 @@ pub enum Message {
     Snapshot(Box<Snapshot>, RpcClient),
     Event(EventEnvelope),
     History { generation: u64, page: Box<HistoryPage> },
+    HistoryFailed { generation: u64, error: String },
     Disconnected(String),
     Stopped,
     Shutdown,
@@ -190,7 +191,10 @@ impl Connection {
                     generation,
                     page: Box::new(page),
                 }),
-                Err(e) => messages.send(Message::Error(e.message)),
+                Err(e) => messages.send(Message::HistoryFailed {
+                    generation,
+                    error: e.message,
+                }),
             }
         });
     }
