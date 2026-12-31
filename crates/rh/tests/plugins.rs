@@ -1128,11 +1128,15 @@ async fn config_reload_waits_for_turn_after_hooks() {
 
     let error = client.error("config.reload", json!({})).await;
     assert_eq!(error.code, -32002);
-    eventually("the turn.after hook finishes", async || {
-        home.read("after-done").is_some()
+    eventually("the reload is accepted after the turn.after hook", async || {
+        let reload = client
+            .session
+            .rpc
+            .call::<serde_json::Value>("config.reload", json!({}));
+        reload.await.is_ok()
     })
     .await;
-    client.call("config.reload", json!({})).await;
+    assert!(home.read("after-done").is_some());
 }
 
 #[tokio::test]
