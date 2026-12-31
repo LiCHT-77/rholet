@@ -334,29 +334,23 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             context.extend(approval_reason(approval, width));
             pieces.push(Piece::Owned(context));
         }
-        let detail = detail_lines(approval, width);
-        if detail.len() > MAX_DETAIL_ROWS || app.approval_detail_hidden {
-            pieces.push(Piece::Owned(detail));
+        if app.approval_detail_hidden {
+            pieces.push(Piece::Owned(detail_lines(approval, width)));
         }
     }
 
     let current: std::collections::HashSet<_> = state.messages.iter().map(|m| &m.id).collect();
     app.cache.messages.retain(|id, _| current.contains(id));
 
-    let mut total = 0;
-    for piece in &pieces {
-        total += piece_lines(piece, &app.cache, state).len();
-    }
-    let mut trailing = 0;
-    'trailing: for piece in pieces.iter().rev() {
-        for line in piece_lines(piece, &app.cache, state).iter().rev() {
-            if line.line.width() != 0 {
-                break 'trailing;
-            }
-            trailing += 1;
-        }
-    }
-    total -= trailing;
+    let rows = pieces
+        .iter()
+        .flat_map(|piece| piece_lines(piece, &app.cache, state));
+    let trailing = rows.clone().rev().take_while(|row| row.line.width() == 0).count();
+    let total = pieces
+        .iter()
+        .map(|piece| piece_lines(piece, &app.cache, state).len())
+        .sum::<usize>()
+        - trailing;
     let max_scroll = total.saturating_sub(height);
     let unclamped = app.scroll;
     app.scroll = app.scroll.min(max_scroll);
@@ -367,21 +361,7 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     let end = total - app.scroll;
     let start = end.saturating_sub(height);
 
-    let mut visible = Vec::new();
-    let mut offset = 0;
-    for piece in &pieces {
-        let lines = piece_lines(piece, &app.cache, state);
-        let next = offset + lines.len();
-        if next > start && offset < end {
-            let from = start.max(offset) - offset;
-            let to = end.min(next) - offset;
-            visible.extend(lines[from..to].iter().cloned());
-        }
-        offset = next;
-        if offset >= end {
-            break;
-        }
-    }
+    let visible = rows.skip(start).take(end - start).cloned().collect();
     if needs_history {
         app.request_history();
     }
@@ -524,15 +504,6 @@ fn approval_lines(
     selected: usize,
     max_rows: usize,
 ) -> ApprovalLines {
-    if max_rows == 0 {
-        return ApprovalLines {
-            rows: Vec::new(),
-            detail_hidden: !approval.detail.is_empty(),
-            context_hidden: !approval.title.is_empty() || !approval.reason.is_empty(),
-            critical_visible: false,
-        };
-    }
-
     let title = approval_title(approval, width);
     let reason = approval_reason(approval, width);
     let options = approval_option_rows(width, selected);
@@ -702,7 +673,7 @@ fn form_action_rows(form: &Form, width: usize) -> Vec<Row> {
         .map(|(index, (label, _))| {
             let chosen = focused && form.action == index;
             let style = if chosen {
-                Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                Style::new().bold().reversed()
             } else {
                 Style::new().fg(Color::DarkGray)
             };
@@ -869,12 +840,9 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
     }
     let action_start = rows.len();
-    if action_focused && address.is_none() {
-        focus_start = action_start;
-    }
     rows.extend(form_action_rows(form, width));
     if action_focused && address.is_none() {
-        focus_end = rows.len();
+        (focus_start, focus_end) = (action_start, rows.len());
     }
     FullFormRows {
         rows,
@@ -893,10 +861,6 @@ struct ElicitationLines {
     critical_visible: bool,
 }
 
-fn form_core_rows(elicitation: &Elicitation, form: &Form, more: usize, width: usize) -> usize {
-    full_form_rows(elicitation, form, more, width).rows.len()
-}
-
 fn elicitation_lines(
     elicitation: &Elicitation,
     form: &Form,
@@ -908,15 +872,8 @@ fn elicitation_lines(
     if full.rows.len() <= max_rows {
         return ElicitationLines {
             rows: full.rows,
-            actions_visible: max_rows > 0,
-            critical_visible: max_rows > 0,
-        };
-    }
-    if max_rows == 0 {
-        return ElicitationLines {
-            rows: Vec::new(),
-            actions_visible: false,
-            critical_visible: false,
+            actions_visible: true,
+            critical_visible: true,
         };
     }
     let tail_len = full.rows.len() - full.tail_start;
@@ -927,7 +884,7 @@ fn elicitation_lines(
             rows.extend(full.rows[full.tail_start..].iter().cloned());
             rows
         } else {
-            full.rows[full.tail_start + tail_len - max_rows..].to_vec()
+            full.rows[full.rows.len() - max_rows..].to_vec()
         };
         return ElicitationLines {
             rows,
@@ -945,7 +902,7 @@ fn elicitation_lines(
         start = start.max((cursor_row + 1).saturating_sub(body_capacity));
     }
     start = start.min(body_end.saturating_sub(body_capacity));
-    let shown_end = (start + body_capacity).min(body_end);
+    let shown_end = start + body_capacity;
     let mut rows: Vec<Row> = full.rows[start..shown_end].to_vec();
     rows.push(Line::styled("  …", DIM).into());
     rows.extend(full.rows[full.tail_start..].iter().cloned());
@@ -1134,68 +1091,51 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         suggestions.len().min(8)
     };
     let mut input_height = if has_form { 0 } else { input_rows + 2 };
-    let core_rows = match (app.approval(), active_form) {
-        (Some(approval), _) => approval_core_rows(approval, approvals - 1, width - 4, app.approval_choice),
-        (None, Some((elicitation, form))) => form_core_rows(elicitation, form, elicitations - 1, width - 4),
-        (None, None) => 0,
-    };
-    let has_panel = has_approval || has_form;
-    let normal_chrome_rows = input_height + suggestion_rows + 1 + 1;
-    if has_panel && (area.height as usize).saturating_sub(normal_chrome_rows) < core_rows + 2 {
-        input_height = 0;
+    let body_and_status_rows = 2;
+    if let Some(approval) = app.approval() {
+        let core_rows = approval_core_rows(approval, approvals - 1, width - 4, app.approval_choice);
+        let available = (area.height as usize).saturating_sub(input_height + body_and_status_rows);
+        if available < core_rows + 2 {
+            input_height = 0;
+        }
     }
-    let chrome_rows = input_height + suggestion_rows + 1 + 1;
+    let chrome_rows = input_height + suggestion_rows + body_and_status_rows;
     let max_panel_rows = (area.height as usize).saturating_sub(chrome_rows);
     let max_panel_content_rows = max_panel_rows.saturating_sub(2);
-    let approval_layout = match app.approval() {
-        Some(approval) => approval_lines(
+    let approval_layout = app.approval().map(|approval| {
+        approval_lines(
             approval,
             approvals - 1,
             width - 4,
             app.approval_choice,
             max_panel_content_rows,
-        ),
-        None => ApprovalLines {
-            rows: Vec::new(),
-            detail_hidden: false,
-            context_hidden: false,
-            critical_visible: false,
-        },
-    };
-    let form_layout = if has_approval {
-        None
-    } else {
-        active_form.map(|(elicitation, form)| {
-            elicitation_lines(
-                elicitation,
-                form,
-                elicitations - 1,
-                width - 4,
-                max_panel_content_rows,
+        )
+    });
+    let form_layout = active_form.map(|(elicitation, form)| {
+        elicitation_lines(
+            elicitation,
+            form,
+            elicitations - 1,
+            width - 4,
+            max_panel_content_rows,
+        )
+    });
+    app.approval_detail_hidden = approval_layout.as_ref().is_some_and(|l| l.detail_hidden);
+    app.approval_context_hidden = approval_layout.as_ref().is_some_and(|l| l.context_hidden);
+    app.approval_interactive = approval_layout.as_ref().is_some_and(|l| l.critical_visible);
+    app.form_interactive = form_layout.as_ref().is_some_and(|l| l.actions_visible);
+    app.form_incomplete = form_layout.as_ref().is_some_and(|l| !l.critical_visible);
+    let has_panel = has_approval || has_form;
+    let panel = approval_layout
+        .map(|layout| (" Allow this? (↑/↓, Enter) ", layout.rows))
+        .or(form_layout.map(|layout| {
+            (
+                " Answer (↑/↓ fields, Space select, Enter submit, Esc cancel) ",
+                layout.rows,
             )
-        })
-    };
-    app.approval_detail_hidden = approval_layout.detail_hidden;
-    app.approval_context_hidden = approval_layout.context_hidden;
-    let panel_content_rows = if has_approval {
-        approval_layout.rows.len()
-    } else {
-        form_layout.as_ref().map_or(0, |layout| layout.rows.len())
-    };
-    let panel_rows = if has_panel && max_panel_content_rows > 0 {
-        panel_content_rows + 2
-    } else {
-        0
-    };
-    app.approval_interactive = has_approval && panel_rows > 0 && approval_layout.critical_visible;
-    app.form_interactive = has_form
-        && !has_approval
-        && panel_rows > 0
-        && form_layout.as_ref().is_some_and(|layout| layout.actions_visible);
-    app.form_incomplete = has_form
-        && form_layout
-            .as_ref()
-            .is_some_and(|layout| !layout.critical_visible);
+        }))
+        .filter(|(_, rows)| !rows.is_empty());
+    let panel_rows = panel.as_ref().map_or(0, |(_, rows)| rows.len() + 2);
     let [body, panel_area, input, hints, status] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(panel_rows as u16),
@@ -1233,20 +1173,10 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(visible_lines), body);
     mark_hyperlinks(frame, body, &app.copy_rows);
 
-    if has_approval && panel_rows > 0 {
-        let border = Border::bordered()
-            .title(" Allow this? (↑/↓, Enter) ")
-            .border_style(Color::Magenta);
-        let approval_lines: Vec<_> = approval_layout.rows.into_iter().map(|row| row.line).collect();
-        frame.render_widget(Paragraph::new(approval_lines).block(border), panel_area);
-    } else if panel_rows > 0 {
-        let border = Border::bordered()
-            .title(" Answer (↑/↓ fields, Space select, Enter submit, Esc cancel) ")
-            .border_style(Color::Magenta);
-        let form_lines: Vec<_> = form_layout
-            .map(|layout| layout.rows.into_iter().map(|row| row.line).collect())
-            .unwrap_or_default();
-        frame.render_widget(Paragraph::new(form_lines).block(border), panel_area);
+    if let Some((title, rows)) = panel {
+        let border = Border::bordered().title(title).border_style(Color::Magenta);
+        let lines: Vec<_> = rows.into_iter().map(|row| row.line).collect();
+        frame.render_widget(Paragraph::new(lines).block(border), panel_area);
     }
 
     let shown: Vec<_> = rows[first_row..first_row + input_rows]
