@@ -1,0 +1,19 @@
+profile = "mutants"
+test_tool = "nextest"
+test_workspace = true
+# The automatic limit is taken from the tests of the mutated package alone,
+# which is shorter than one run of the whole workspace.
+minimum_test_timeout = 300
+exclude_globs = ["crates/rholet-bench/**"]
+# No input can tell these from the original.
+exclude_re = [
+    'replace \| with \^ in draw$',
+    'replace \| with \^ in App::on_key$',
+    'replace \| with \^ in split_marker$',
+    "replace \\| with \\^ in Renderer<'_>::block$",
+    'replace \+= with -= in RpcClient::call$',
+    'replace < with <= in Journal::open$',
+    'replace > with >= in Account::access$',
+    'replace > with >= in OAuthProvider::renew$',
+    'replace > with >= in Registry::unique$',
+]

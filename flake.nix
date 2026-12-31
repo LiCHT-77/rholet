@@ -86,6 +86,27 @@
             mainProgram = "rh";
           };
         };
+
+      mutantsInDiff =
+        pkgs:
+        pkgs.writeShellApplication {
+          name = "mutants-in-diff";
+          runtimeInputs = lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.mold;
+          text = ''
+            base=''${1:-origin/main}
+            diff=$(mktemp)
+            trap 'rm -f "$diff"' EXIT
+            git diff "$(git merge-base "$base" HEAD)" > "$diff"
+            CARGO_TARGET_DIR=$(git rev-parse --show-toplevel)/target/mutants-in-diff
+            export CARGO_TARGET_DIR
+          ''
+          + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+          ''
+          + ''
+            cargo mutants --in-diff "$diff" "''${@:2}"
+          '';
+        };
     in
     {
       packages = forAllSystems (
@@ -106,6 +127,9 @@
             procps
             tmux
             cargo
+            cargo-mutants
+            cargo-nextest
+            (mutantsInDiff pkgs)
             clippy
             cmake
             hk

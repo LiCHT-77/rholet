@@ -3,3 +3,4 @@
 /.direnv
 /.pi
 node_modules
+/mutants.out*
