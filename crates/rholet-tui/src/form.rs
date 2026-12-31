@@ -315,7 +315,7 @@ impl Form {
                     }
                     FormKey::Handled
                 }
-                KeyCode::Char(c) if !control => {
+                KeyCode::Char(c) => {
                     editor.insert(c.encode_utf8(&mut [0; 4]));
                     FormKey::Handled
                 }
@@ -494,13 +494,12 @@ impl Form {
             }
         }
         let value = Value::Object(content);
-        validate_content(requested_schema, &value)
-            .map_err(|error| {
-                let field = error
-                    .strip_prefix("content.")
-                    .or_else(|| error.strip_prefix("content: "));
-                field.unwrap_or(&error).to_owned()
-            })?;
+        validate_content(requested_schema, &value).map_err(|error| {
+            let field = error
+                .strip_prefix("content.")
+                .or_else(|| error.strip_prefix("content: "));
+            field.unwrap_or(&error).to_owned()
+        })?;
         let Value::Object(content) = value else {
             unreachable!("content is built as an object")
         };

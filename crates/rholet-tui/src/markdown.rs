@@ -237,18 +237,13 @@ impl Renderer<'_> {
                 .map(|span| span.content.as_ref())
                 .collect();
             let url: std::sync::Arc<str> = plain(&link.url).into();
-            let line_index = lines.len() - 1;
             if !url.is_empty() {
-                for (index, line) in lines.iter_mut().enumerate().take(line_index + 1).skip(first_line) {
-                    let start = if index == first_line { first_width } else { 0 };
-                    let end = spans_width(&line.spans);
-                    if start < end {
-                        line.links.push(TextLink {
-                            start,
-                            end,
-                            url: url.clone(),
-                        });
-                    }
+                for (index, line) in lines.iter_mut().enumerate().skip(first_line) {
+                    line.links.push(TextLink {
+                        start: if index == first_line { first_width } else { 0 },
+                        end: spans_width(&line.spans),
+                        url: url.clone(),
+                    });
                 }
             }
             let line = lines.last_mut().expect("there is always a line");
@@ -256,7 +251,7 @@ impl Renderer<'_> {
                 let start = spans_width(&line.spans);
                 line.spans.push(Span::styled(url.to_string(), style));
                 let end = spans_width(&line.spans);
-                if !url.is_empty() && start < end {
+                if !url.is_empty() {
                     line.links.push(TextLink { start, end, url });
                 }
             } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(url.as_ref()) {
@@ -329,7 +324,7 @@ impl Renderer<'_> {
             .collect::<Vec<_>>()
             .join("─┼─");
         for (index, (row, height)) in cells.iter().zip(heights).enumerate() {
-            if index == 1 || (index > 1 && ruled) {
+            if index > 0 && (index == 1 || ruled) {
                 self.push_verbatim(vec![Span::styled(rule.clone(), DIM)], rule.clone());
             }
             for line in 0..height {
