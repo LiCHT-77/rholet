@@ -298,18 +298,11 @@ impl App {
         self.live.as_ref()?.0.state.approvals.first()
     }
 
-    fn pending_elicitation(&self) -> Option<&Elicitation> {
-        if !matches!(&self.link, Link::Up(_)) {
+    pub fn elicitation(&self) -> Option<&Elicitation> {
+        if self.approval().is_some() || !matches!(&self.link, Link::Up(_)) {
             return None;
         }
         self.live.as_ref()?.0.state.elicitations.first()
-    }
-
-    pub fn elicitation(&self) -> Option<&Elicitation> {
-        if self.approval().is_some() {
-            return None;
-        }
-        self.pending_elicitation()
     }
 
     fn say(&mut self, level: NoticeLevel, text: String) {
@@ -426,11 +419,9 @@ impl App {
             self.approval_seen = shown.map(|id| (id, now_ms()));
             self.approval_choice = 0;
         }
-        let shown = self.pending_elicitation().cloned();
-        if self.elicitation_form.as_ref().map(|form| &form.id)
-            != shown.as_ref().map(|elicitation| &elicitation.id)
-        {
-            self.elicitation_form = shown.as_ref().map(Form::new);
+        let asked = self.live.as_ref().and_then(|l| l.0.state.elicitations.first());
+        if self.elicitation_form.as_ref().map(|form| &form.id) != asked.map(|elicitation| &elicitation.id) {
+            self.elicitation_form = asked.map(Form::new);
         }
     }
 
@@ -1063,7 +1054,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::tests::{Fixture, message};
+    use crate::view::tests::{Fixture, message, required_text_event};
+    use rholet_client::Wire;
+
+    #[tokio::test]
+    async fn a_form_keeps_its_answers_when_the_connection_comes_back() {
+        let mut f = Fixture::new(60, 18).await;
+        f.event(required_text_event());
+        f.screen();
+        f.type_text("half an answer");
+        let snapshot = snapshot_of(&f, "s");
+        f.app.on_message(Message::Disconnected("gone".into()));
+        assert!(!f.screen().contains("half an answer"));
+        let (near, _server) = Wire::pair();
+        f.app
+            .on_message(Message::Snapshot(snapshot, RpcClient::new(near).0));
+        assert!(f.screen().contains("half an answer"), "{}", f.screen());
+    }
 
     fn snapshot_of(f: &Fixture, session: &str) -> Box<rholet_protocol::Snapshot> {
         let mut snapshot = f.app.live.as_ref().unwrap().0.clone();
