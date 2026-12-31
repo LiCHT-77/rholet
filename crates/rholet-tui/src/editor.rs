@@ -11,6 +11,7 @@ pub struct Editor {
     history: Vec<String>,
     history_bytes: usize,
     recalled: Option<usize>,
+    draft: String,
 }
 
 /// Ratatui draws no control characters, so tabs need their room spelled out.
@@ -43,6 +44,7 @@ impl Editor {
     pub fn clear(&mut self) {
         self.set("");
         self.recalled = None;
+        self.draft.clear();
     }
 
     pub fn take(&mut self) -> String {
@@ -154,6 +156,9 @@ impl Editor {
             self.cursor = start - 1;
             self.move_to(self.line_start(), column);
         } else if let Some(index) = self.recalled.unwrap_or(self.history.len()).checked_sub(1) {
+            if self.recalled.is_none() {
+                self.draft = std::mem::take(&mut self.text);
+            }
             self.recall(index);
         }
     }
@@ -166,7 +171,9 @@ impl Editor {
             if index + 1 < self.history.len() {
                 self.recall(index + 1);
             } else {
-                self.clear();
+                let draft = std::mem::take(&mut self.draft);
+                self.set(draft);
+                self.recalled = None;
             }
         }
     }
@@ -256,6 +263,29 @@ mod tests {
         assert_eq!(e.text(), "a|b\nc");
         e.up();
         assert_eq!(e.text(), "first");
+        e.down();
+        assert_eq!(e.text(), "a|b\nc");
+    }
+
+    #[test]
+    fn a_draft_comes_back_after_looking_through_history() {
+        let mut e = editor("one");
+        e.take();
+        e.insert("two");
+        e.take();
+        e.insert("unsent draft");
+        e.up();
+        e.up();
+        assert_eq!(e.text(), "one");
+        e.down();
+        assert_eq!(e.text(), "two");
+        e.down();
+        assert_eq!(e.text(), "unsent draft");
+        e.down();
+        assert_eq!(e.text(), "unsent draft");
+        e.up();
+        e.take();
+        e.up();
         e.down();
         assert_eq!(e.text(), "");
     }
