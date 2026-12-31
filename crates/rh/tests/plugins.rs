@@ -121,6 +121,27 @@ async fn codemode_times_out_computing_scripts() {
 }
 
 #[tokio::test]
+async fn codemode_reports_a_timeout_during_its_own_setup_as_a_timeout() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let input = json!({"script": "// @options: {\"timeout_ms\": 1}\nreturn 1"});
+    let answer = client.ask(&format!("call codemode {input}")).await;
+    assert!(answer.contains("the script timed out after 1 ms"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_keeps_errors_that_only_mention_an_interruption() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let input = json!({"script": "throw new Error('the transfer was interrupted')"});
+    let answer = client.ask(&format!("call codemode {input}")).await;
+    assert!(answer.contains("the transfer was interrupted"), "{answer}");
+    assert!(!answer.contains("timed out"), "{answer}");
+}
+
+#[tokio::test]
 async fn codemode_only_hides_direct_tools_but_keeps_them_scriptable() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"codemode":{"config":{"mode":"only"}}}}"#,
