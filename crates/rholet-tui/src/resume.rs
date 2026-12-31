@@ -2,7 +2,7 @@ use aws_lc_rs::digest::{SHA256, digest};
 use base64::Engine;
 use rholet_protocol::SessionId;
 use std::{
-    io::Write,
+    io::{Stdout, Write},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -12,20 +12,28 @@ const MAX_SEQUENCE_BYTES: usize = 2048;
 const MAX_ARGV_ELEMENTS: usize = 64;
 
 /// Reports the command that attaches this TUI again after the terminal restarts (OSC 7577).
-pub struct ProgramResume {
+pub struct ProgramResume<W = Stdout> {
     token: String,
     program: String,
     options: Vec<String>,
     reported: Option<Vec<String>>,
+    output: W,
 }
 
 impl ProgramResume {
     pub fn new(token: String, program: String, options: Vec<String>) -> Self {
+        Self::with_output(token, program, options, std::io::stdout())
+    }
+}
+
+impl<W: Write> ProgramResume<W> {
+    fn with_output(token: String, program: String, options: Vec<String>, output: W) -> Self {
         Self {
             token,
             program,
             options,
             reported: None,
+            output,
         }
     }
 
@@ -34,15 +42,11 @@ impl ProgramResume {
         if self.reported.as_ref() == Some(&argv) {
             return;
         }
-        self.send(valid_command(&argv).then_some(argv));
+        self.send(argv);
     }
 
     pub fn report_again(&mut self, session: &SessionId) {
-        let argv = self.argv(session);
-        let argv = valid_command(&argv).then_some(argv);
-        if argv.is_some() || self.reported.is_some() {
-            self.send(argv);
-        }
+        self.send(self.argv(session));
     }
 
     fn argv(&self, session: &SessionId) -> Vec<String> {
@@ -53,24 +57,20 @@ impl ProgramResume {
 
     pub fn clear(&mut self) {
         if self.reported.take().is_some() {
-            write_sequence(&clear_sequence(&self.token));
+            self.write(&clear_sequence(&self.token));
         }
     }
 
-    fn send(&mut self, argv: Option<Vec<String>>) {
-        let sequence = argv
-            .as_deref()
-            .and_then(|argv| command_sequence(argv, &self.token))
-            .unwrap_or_else(|| clear_sequence(&self.token));
-        self.reported = argv;
-        write_sequence(&sequence);
+    fn send(&mut self, argv: Vec<String>) {
+        let sequence = command_sequence(&argv, &self.token).unwrap_or_else(|| clear_sequence(&self.token));
+        self.reported = Some(argv);
+        self.write(&sequence);
     }
-}
 
-fn write_sequence(sequence: &str) {
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(sequence.as_bytes());
-    let _ = stdout.flush();
+    fn write(&mut self, sequence: &str) {
+        let _ = self.output.write_all(sequence.as_bytes());
+        let _ = self.output.flush();
+    }
 }
 
 fn command_sequence(argv: &[String], token: &str) -> Option<String> {
@@ -199,5 +199,39 @@ mod tests {
             assert!(!valid_command(&argv), "{argv:?}");
         }
         assert!(valid_command(&["/usr/local/bin/rh".into()]));
+    }
+
+    fn resume(options: &[&str]) -> ProgramResume<Vec<u8>> {
+        let options = options.iter().map(|option| option.to_string()).collect();
+        ProgramResume::with_output(TOKEN.into(), "rh".into(), options, Vec::new())
+    }
+
+    /// Takes what was written, as the decoded command of each report.
+    fn written(resume: &mut ProgramResume<Vec<u8>>) -> Vec<String> {
+        let output = String::from_utf8(std::mem::take(&mut resume.output)).unwrap();
+        let own = format!("\x1b]7577;pid={}:time=", std::process::id());
+        output
+            .split_terminator("\x1b\\")
+            .map(|sequence| {
+                let mut pairs = sequence.strip_prefix(&own).unwrap().split(':').skip(1);
+                let command = pairs.next().unwrap();
+                assert!(pairs.next().unwrap().starts_with("mac="));
+                let Some(argv) = command.strip_prefix("argv=") else {
+                    return command.to_owned();
+                };
+                let decode = |arg| base64::engine::general_purpose::STANDARD.decode(arg).unwrap();
+                let argv = argv.split(',').map(|arg| String::from_utf8(decode(arg)).unwrap());
+                argv.collect::<Vec<_>>().join(" ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_reported_is_withdrawn_once() {
+        let mut resume = resume(&["line\nbreak"]);
+        for _ in 0..3 {
+            resume.report(&"s".into());
+        }
+        assert_eq!(written(&mut resume), ["clear=1"]);
     }
 }
