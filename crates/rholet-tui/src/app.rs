@@ -598,7 +598,17 @@ impl App {
     fn key_in_elicitation(&mut self, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) {
-            self.quit = true;
+            let answer = self
+                .elicitation_form
+                .as_mut()
+                .filter(|_| self.form_interactive)
+                .and_then(Form::focused_text)
+                .filter(|editor| !editor.is_empty());
+            match answer {
+                None => self.quit = true,
+                Some(editor) if key.code == KeyCode::Char('c') => editor.clear(),
+                Some(editor) => editor.delete(),
+            }
             return;
         }
         if control && matches!(key.code, KeyCode::Char('o')) {
@@ -1062,6 +1072,24 @@ mod tests {
     use super::*;
     use crate::view::tests::{Fixture, message, required_text_event};
     use rholet_client::Wire;
+
+    #[tokio::test]
+    async fn control_c_and_d_edit_a_form_answer_before_they_leave() {
+        let mut f = Fixture::new(60, 18).await;
+        f.event(required_text_event());
+        f.screen();
+        f.type_text("xy");
+        f.key(KeyCode::Home, KeyModifiers::NONE);
+        f.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(!f.app.quit);
+        let form = f.app.elicitation_form.as_mut().unwrap();
+        assert_eq!(form.focused_text().unwrap().text(), "y");
+        f.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!f.app.quit);
+        f.type_text("z");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(f.request().await["params"]["content"], json!({"api_key": "z"}));
+    }
 
     #[tokio::test]
     async fn older_history_can_be_requested_again_after_it_failed() {
