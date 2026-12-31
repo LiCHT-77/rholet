@@ -1,0 +1,38 @@
+amends "hk:/Config.pkl"
+
+// The checks are whole-project commands, so a push that only deletes remote
+// refs gives them nothing to verify and must not be blocked by the state of
+// the worktree. git marks ref deletions with a `(delete)` local ref in the
+// pre-push stdin; an empty stdin is a manual run and still checks.
+local pushedNewContent = "hook_stdin == \"\" or any(split(hook_stdin, \"\\n\"), {# != \"\" and !hasPrefix(#, \"(delete)\")})"
+
+local checks = new Mapping<String, Step> {
+  default {
+    clean_git_env = true
+  }
+  ["fmt"] {
+    check = "nix develop -c cargo fmt --all --check"
+  }
+  ["clippy"] {
+    check = "nix develop -c cargo clippy --workspace --all-targets --locked -- -D warnings"
+  }
+  ["tsc"] {
+    check = "nix develop -c tsc -p ."
+  }
+  ["test"] {
+    check = "nix develop -c cargo test --workspace --locked"
+  }
+}
+
+hooks {
+  ["check"] {
+    steps = checks
+  }
+  ["pre-push"] {
+    steps = (checks) {
+      default {
+        condition = pushedNewContent
+      }
+    }
+  }
+}
