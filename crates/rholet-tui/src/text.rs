@@ -27,6 +27,7 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
                         }
                     }
                 }
+                Some(' '..='/') => while chars.next().is_some_and(|c| (' '..='/').contains(&c)) {},
                 _ => {}
             },
             '\r' if chars.peek() == Some(&'\n') => {}
@@ -463,5 +464,10 @@ mod tests {
             }
             assert_eq!(reconstructed, text);
         }
+    }
+
+    #[test]
+    fn character_set_selections_leave_no_letters_behind() {
+        assert_eq!(plain("\x1b(B\x1b[mdone\x1b(0\x1b)A."), "done.");
     }
 }
