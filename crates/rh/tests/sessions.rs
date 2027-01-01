@@ -183,6 +183,35 @@ async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
 }
 
 #[tokio::test]
+async fn a_command_that_ends_after_a_journal_failure_is_reported_as_ended() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let broker = home.endpoint_with_file_size_limit(64).connect().await.unwrap();
+    let id = broker
+        .create(rholet_protocol::method::CreateParams {
+            cwd: Some(home.project().to_str().unwrap().to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut client = home.attach(&id).await;
+    client
+        .prompt(r#"call bash {"command": "until [ -e go ]; do sleep 0.02; done"}"#)
+        .await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    let exec_id = client.state().execs[0].id.as_str().to_owned();
+    client
+        .error("session.update", json!({"title": "t".repeat(64 * 1024)}))
+        .await;
+
+    home.write("go", "");
+    let waited = client
+        .call("exec.wait", json!({"exec_id": exec_id, "timeout_ms": 5000}))
+        .await;
+    assert_eq!(waited["reason"], "exited");
+    assert_eq!(waited["exec"]["exit_code"], 0);
+}
+
+#[tokio::test]
 async fn durable_events_can_be_replayed_for_resynchronization() {
     let home = Home::new("{}").await;
     let mut client = home.session().await;

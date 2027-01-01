@@ -511,18 +511,16 @@ impl Session {
         if process.info.lock().unwrap().status.is_finished() {
             return;
         }
-        if self
-            .hub
-            .commit(Event::ExecFinished {
-                exec_id: id.clone(),
-                status,
-                exit_code,
-                exit_signal,
-                finished_at,
-            })
-            .is_err()
-        {
-            return;
+        // The process is gone even when the journal cannot say so. Waiters have to learn that, and
+        // its process group must not be signalled again.
+        if let Err(error) = self.hub.commit(Event::ExecFinished {
+            exec_id: id.clone(),
+            status,
+            exit_code,
+            exit_signal,
+            finished_at,
+        }) {
+            tracing::error!("cannot record the end of exec {id}: {error}");
         }
         {
             let mut info = process.info.lock().unwrap();
