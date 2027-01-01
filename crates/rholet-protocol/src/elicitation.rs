@@ -277,10 +277,8 @@ fn validate_items(object: &Map<String, Value>, path: &str) -> Result<Vec<String>
         .ok_or_else(|| error(path, "array properties need items"))?;
     let items = as_object(items, path)?;
     keys(items, ITEMS_KEYS, path)?;
-    match items.get("type").and_then(Value::as_str) {
-        None => {}
-        Some("string") => {}
-        _ => return Err(error(path, "items.type must be string")),
+    if items.get("type").is_some_and(|type_| type_ != "string") {
+        return Err(error(path, "items.type must be string"));
     }
     let untitled = strings(items, "enum", path)?;
     let titled = if let Some(any_of) = items.get("anyOf") {
@@ -735,6 +733,10 @@ mod tests {
         );
     }
 
+    fn property(property: Value) -> Result<(), String> {
+        validate_schema(&json!({"type": "object", "properties": {"x": property}}))
+    }
+
     #[test]
     fn credentials_are_recognized_however_the_name_is_written() {
         for name in [
@@ -764,5 +766,13 @@ mod tests {
         ] {
             assert_eq!(validate_message(question), Ok(()), "{question}");
         }
+    }
+
+    #[test]
+    fn items_of_a_type_other_than_string_are_rejected() {
+        assert_eq!(
+            property(json!({"type": "array", "items": {"type": 5, "enum": ["a"]}})),
+            Err("properties.x.items: items.type must be string".into())
+        );
     }
 }
