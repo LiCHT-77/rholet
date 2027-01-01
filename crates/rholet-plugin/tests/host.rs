@@ -254,6 +254,54 @@ async fn a_plugin_that_never_yields_is_interrupted_and_others_keep_working() {
 }
 
 #[tokio::test]
+async fn an_error_that_nobody_awaits_does_not_end_other_calls() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        "export default (r) => r.rpc.expose('go', async () => {
+           queueMicrotask(() => { throw new Error('lost'); });
+           await r.sleep(1);
+           return 1;
+         })",
+    );
+    f.load("p.ts").await.unwrap();
+    assert_eq!(f.call("p", "go", Value::Null).await.unwrap(), json!(1));
+}
+
+#[tokio::test]
+async fn a_plugin_that_runs_out_of_memory_fails_the_call_instead_of_hanging() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        "export default (r) => {
+           const fill = () => { const all = []; for (;;) all.push('x'.repeat(1024 * 1024)); };
+           r.rpc.expose('at once', () => fill());
+           r.rpc.expose('later', async () => { await r.sleep(1); fill(); });
+           r.rpc.expose('ok', () => 1);
+         }",
+    );
+    f.write(
+        "load.ts",
+        "export default () => { 'x'.repeat(100 * 1024 * 1024); }",
+    );
+    f.load("p.ts").await.unwrap();
+    let in_time = async |call: BoxFuture<'_, OpResult>| {
+        tokio::time::timeout(Duration::from_secs(20), call)
+            .await
+            .expect("the call answers instead of hanging")
+    };
+    for method in ["at once", "later"] {
+        let call = f.call("p", method, Value::Null);
+        let error = in_time(Box::pin(call)).await.unwrap_err();
+        assert_eq!(error.message, "plugin p was stopped: out of memory");
+        assert_eq!(f.call("p", "ok", Value::Null).await.unwrap(), json!(1));
+    }
+    let load = async { f.load("load.ts").await.map(|()| Value::Null) };
+    let error = in_time(Box::pin(load)).await.unwrap_err();
+    assert_eq!(error.message, "plugin load was stopped: out of memory");
+}
+
+#[tokio::test]
 async fn a_panicking_host_operation_fails_the_call_instead_of_hanging() {
     let f = Fixture::new();
     f.write(
