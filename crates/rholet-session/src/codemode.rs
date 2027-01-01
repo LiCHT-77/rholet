@@ -25,6 +25,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 const CHARS_PER_TOKEN: usize = 4;
 const WAIT_SLICE: Duration = Duration::from_millis(20);
 const MAX_TIMEOUT_MS: u64 = i32::MAX as u64;
+const MAX_FIELDS: usize = 12;
 const ANY_OBJECT: &str = "Record<string, unknown>";
 
 #[derive(Deserialize)]
@@ -312,9 +313,19 @@ fn ts_type_of_kind(kind: &str, schema: &Value, root: &Value, depth: usize) -> St
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
+            let mut room = MAX_FIELDS.saturating_sub(required.len());
+            let mut omitted = Vec::new();
             let mut fields = Vec::new();
-            for (name, property) in properties.iter().take(12) {
-                let optional = if required.contains(name.as_str()) { "" } else { "?" };
+            for (name, property) in properties {
+                let is_required = required.contains(name.as_str());
+                if !is_required && room == 0 {
+                    omitted.push(name.as_str());
+                    continue;
+                }
+                if !is_required {
+                    room -= 1;
+                }
+                let optional = if is_required { "" } else { "?" };
                 let key = if identifier(name) == *name {
                     name.clone()
                 } else {
@@ -329,7 +340,15 @@ fn ts_type_of_kind(kind: &str, schema: &Value, root: &Value, depth: usize) -> St
                     ts_type(property, root, depth + 1)
                 ));
             }
-            format!("{{ {} }}", fields.join("; "))
+            let omitted = if omitted.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " /* also optional: {} */",
+                    omitted.join(", ").replace("*/", "* /")
+                )
+            };
+            format!("{{ {}{omitted} }}", fields.join("; "))
         }
         _ => "unknown".into(),
     }
@@ -1308,5 +1327,17 @@ mod tests {
             }})),
             "{ from?: string | null; to?: string }"
         );
+    }
+
+    #[test]
+    fn signatures_never_leave_out_a_required_field() {
+        let mut properties = Map::new();
+        for letter in 'a'..='m' {
+            properties.insert(letter.to_string(), json!({"type": "string"}));
+        }
+        properties.insert("target".into(), json!({"type": "string"}));
+        let signature = ts(json!({"type": "object", "properties": properties, "required": ["target"]}));
+        assert!(signature.contains("; target: string"), "{signature}");
+        assert!(signature.contains("/* also optional: l, m */"), "{signature}");
     }
 }
