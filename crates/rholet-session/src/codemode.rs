@@ -388,6 +388,13 @@ fn namespace_of(name: &str) -> Option<String> {
     }
 }
 
+fn in_namespace(tool: &CodemodeTool, namespace: &str) -> bool {
+    let wanted = comparable(namespace);
+    namespace_of(&tool.name).is_some_and(|name| {
+        comparable(&name) == wanted || comparable(name.trim_start_matches("mcp__")) == wanted
+    })
+}
+
 fn search_score(query: &str, text: &str) -> usize {
     let query = query.to_lowercase();
     let text = text.to_lowercase();
@@ -406,11 +413,7 @@ fn search_score(query: &str, text: &str) -> usize {
 fn search_tools(tools: &[CodemodeTool], query: &str, limit: usize, namespace: Option<&str>) -> Vec<Value> {
     let mut scored: Vec<_> = tools
         .iter()
-        .filter(|tool| {
-            namespace.is_none_or(|namespace| {
-                namespace_of(&tool.name).is_some_and(|found| comparable(&found) == comparable(namespace))
-            })
-        })
+        .filter(|tool| namespace.is_none_or(|namespace| in_namespace(tool, namespace)))
         .map(|tool| {
             (
                 search_score(query, &format!("{} {}", tool.name, tool.description)),
@@ -443,14 +446,9 @@ fn find_tool<'a>(tools: &'a [CodemodeTool], name: &str) -> Option<&'a CodemodeTo
 }
 
 fn namespace_answer(tools: &[CodemodeTool], namespace: &str) -> Option<String> {
-    let wanted = comparable(namespace);
     let found: Vec<_> = tools
         .iter()
-        .filter(|tool| {
-            namespace_of(&tool.name).is_some_and(|name| {
-                comparable(&name) == wanted || comparable(name.trim_start_matches("mcp__")) == wanted
-            })
-        })
+        .filter(|tool| in_namespace(tool, namespace))
         .collect();
     if found.is_empty() {
         return None;
@@ -576,15 +574,9 @@ fn execute_global(name: &str, args_json: Option<&str>, tools: &[CodemodeTool]) -
         }
         "describeNamespace" => {
             let name = args.first().and_then(Value::as_str).unwrap_or_default();
-            let wanted = comparable(name);
             let members: Vec<Value> = tools
                 .iter()
-                .filter(|tool| {
-                    namespace_of(&tool.name).is_some_and(|namespace| {
-                        comparable(&namespace) == wanted
-                            || comparable(namespace.trim_start_matches("mcp__")) == wanted
-                    })
-                })
+                .filter(|tool| in_namespace(tool, name))
                 .map(|tool| Value::String(tool.js_name.clone()))
                 .collect();
             Ok(if members.is_empty() {
@@ -1280,6 +1272,10 @@ pub async fn run(session: Arc<Session>, plugin: String, args: Value) -> OpResult
 mod tests {
     use super::*;
 
+    fn tool(name: &str, description: &str) -> Value {
+        json!({"name": name, "description": description, "parameters": {"type": "object"}})
+    }
+
     fn ts(schema: Value) -> String {
         ts_type(&schema, &schema, 0)
     }
@@ -1350,5 +1346,20 @@ mod tests {
             "Reads config.json in v1.2 format."
         );
         assert_eq!(first_sentence("First line\nsecond"), "First line");
+    }
+
+    #[test]
+    fn a_search_takes_a_namespace_with_or_without_its_prefix() {
+        let tools = parse_tools(json!([tool("mcp__docs__search", "Searches the docs")]));
+        for namespace in ["docs", "mcp__docs"] {
+            let answer = api_answer(&tools, &[json!({"query": "search", "namespace": namespace})]).unwrap();
+            assert!(
+                answer
+                    .as_str()
+                    .unwrap()
+                    .contains("declare function mcp__docs__search"),
+                "{answer}"
+            );
+        }
     }
 }
