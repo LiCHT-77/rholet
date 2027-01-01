@@ -1112,12 +1112,12 @@ mod tests {
         let mut f = Fixture::new(60, 18).await;
         f.event(required_text_event());
         f.screen();
-        f.type_text("xy");
+        f.type_text("xyz");
         f.key(KeyCode::Home, KeyModifiers::NONE);
         f.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
         assert!(!f.app.quit);
         let form = f.app.elicitation_form.as_mut().unwrap();
-        assert_eq!(form.focused_text().unwrap().text(), "y");
+        assert_eq!(form.focused_text().unwrap().text(), "yz");
         f.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(!f.app.quit);
         f.type_text("z");
@@ -1762,6 +1762,25 @@ mod tests {
             screen.contains("ls old") && screen.contains("old output"),
             "{screen}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_page_of_history_from_before_a_reconnect_is_ignored() {
+        let mut f = Fixture::new(60, 14).await;
+        f.event(text_message("2", "newer"));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.key(KeyCode::PageUp, NONE);
+        f.screen();
+        let request = f.request().await;
+        let snapshot = snapshot_of(&f, "s");
+        let (near, _server) = Wire::pair();
+        f.app
+            .on_message(Message::Snapshot(snapshot, RpcClient::new(near).0));
+        let page = json!({"tools": [], "has_more": false, "messages": [{"id": "1", "role": "user",
+            "created_at": 0, "blocks": [{"type": "text", "text": "stale page"}]}]});
+        reply(&mut f, &request, page).await;
+        assert!(!f.screen().contains("stale page"), "{}", f.screen());
     }
 
     #[tokio::test]

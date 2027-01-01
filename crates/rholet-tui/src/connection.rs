@@ -336,6 +336,27 @@ mod tests {
         assert!(relay(&mut session, &messages).await.unwrap());
     }
 
+    #[tokio::test]
+    async fn a_refused_subscription_is_an_error_instead_of_a_silent_wait() {
+        let (near, mut server) = Wire::pair();
+        let (rpc, notifications) = RpcClient::new(near);
+        let mut session = SessionConnection {
+            id: "s".into(),
+            rpc,
+            notifications,
+        };
+        notify(&server, notification::LAGGED).await;
+        let (messages, _inbox) = mpsc::unbounded_channel();
+        let (relayed, ()) = tokio::join!(relay(&mut session, &messages), async {
+            let asked = request(&mut server).await;
+            let refusal = json!({"jsonrpc": "2.0", "id": asked["id"],
+                "error": {"code": -32603, "message": "refused"}});
+            server.tx.send(refusal.to_string()).await.unwrap();
+            drop(server);
+        });
+        assert!(relayed.is_err());
+    }
+
     fn state(id: &str) -> Value {
         json!({"seq": 1, "status": "idle", "has_history": false, "state": SessionState::new(
             serde_json::from_value(json!({"id": id, "cwd": "/work", "created_at": 0})).unwrap())})

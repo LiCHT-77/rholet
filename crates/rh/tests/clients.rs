@@ -261,3 +261,56 @@ async fn run_with_session_and_model_updates_the_session_model() {
     let refreshed = home.attach(&id).await;
     assert_eq!(refreshed.state().meta.model.as_deref(), Some("anthropic/next"));
 }
+
+#[tokio::test]
+async fn leaving_the_tui_gives_the_terminal_back() {
+    let home = Home::new("").await;
+    let command = format!("sh -c '{RH}; echo back at the shell; cat'");
+    let terminal = Terminal::open(&home, "back.sock", &command);
+    let modes = || {
+        let format = "#{alternate_on} #{mouse_any_flag}";
+        terminal
+            .tmux(&["display-message", "-p", format])
+            .trim()
+            .to_owned()
+    };
+    terminal.shows("idle").await;
+    eventually("the tui took the terminal", async || modes() == "1 1").await;
+    terminal.type_line("/suspend");
+    terminal.shows("back at the shell").await;
+    eventually("the terminal is as before", async || modes() == "0 0").await;
+}
+
+#[tokio::test]
+async fn a_page_is_opened_with_the_browser_of_this_machine() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new(PAGE_CONFIG).await;
+    home.write_page_plugin();
+    let opener = home.path(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    let (opened, works) = (home.path("opened"), home.path("browser-works"));
+    let script = format!(
+        "#!/bin/sh\necho \"$1\" >> '{}'\ntest -e '{}'\n",
+        opened.display(),
+        works.display()
+    );
+    std::fs::write(&opener, script).unwrap();
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let command = format!("sh -c 'PATH=\"{}:$PATH\" exec {RH}'", home.dir.path().display());
+    let tui = Terminal::open(&home, "page.sock", &command);
+    tui.shows("idle").await;
+    tui.type_line(r#"call open_page {"url": "https://mcp.example.com/key"}"#);
+    tui.shows("Enter your API key").await;
+    tui.tmux(&["send-keys", "Enter"]);
+    tui.shows("No browser could be started here").await;
+    std::fs::write(&works, "").unwrap();
+    tui.tmux(&["send-keys", "Enter"]);
+    tui.shows(r#"done: {"action":"accept"}"#).await;
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        "https://mcp.example.com/key\n".repeat(2)
+    );
+}
