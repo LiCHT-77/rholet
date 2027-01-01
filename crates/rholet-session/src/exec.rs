@@ -124,16 +124,37 @@ fn resolve_cwd(base: &Path, cwd: Option<&str>) -> PathBuf {
     }
 }
 
+/// Length of a UTF-8 character at the end of `bytes` whose remaining bytes are missing.
+fn unfinished_character(bytes: &[u8]) -> usize {
+    for length in 1..=bytes.len().min(3) {
+        let width = match bytes[bytes.len() - length] {
+            0x80..=0xbf => continue,
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 1,
+        };
+        return if width > length { length } else { 0 };
+    }
+    0
+}
+
 fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: std::sync::mpsc::Sender<()>) {
     let mut buffer = [0; 16 * 1024];
+    let mut held = 0;
     loop {
-        let read = pipe.read(&mut buffer).unwrap_or(0);
-        if read == 0 {
-            break;
-        }
+        let read = pipe.read(&mut buffer[held..]).unwrap_or(0);
+        let filled = held + read;
+        // The log is read while it grows, so a character split between two reads waits for its rest.
+        held = if read == 0 {
+            0
+        } else {
+            unfinished_character(&buffer[..filled])
+        };
+        let ready = filled - held;
         let written = {
             let mut guard = process.log.lock().unwrap();
-            match guard.as_mut().map(|log| log.write_all(&buffer[..read])) {
+            match guard.as_mut().map(|log| log.write_all(&buffer[..ready])) {
                 Some(Ok(())) => true,
                 Some(Err(error)) => {
                     process.note_log_error(error);
@@ -144,9 +165,13 @@ fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: s
             }
         };
         if written {
-            process.output_bytes.fetch_add(read as u64, Ordering::Relaxed);
+            process.output_bytes.fetch_add(ready as u64, Ordering::Relaxed);
             process.bump();
         }
+        if read == 0 {
+            break;
+        }
+        buffer.copy_within(ready..filled, 0);
     }
     if process.active_pumps.fetch_sub(1, Ordering::AcqRel) == 1 {
         process.log.lock().unwrap().take();
@@ -567,10 +592,17 @@ impl Session {
         } else {
             let head_len = max / 2;
             let tail_len = max - head_len;
-            let head = read_exact_at(&mut file, start, head_len).map_err(PluginError::from)?;
+            let mut head = read_exact_at(&mut file, start, head_len).map_err(PluginError::from)?;
+            head.truncate(head.len() - unfinished_character(&head));
             let tail_start = end.saturating_sub(tail_len as u64);
-            let tail = read_exact_at(&mut file, tail_start, tail_len).map_err(PluginError::from)?;
-            let omitted = pending - head_len as u64 - tail_len as u64;
+            let mut tail = read_exact_at(&mut file, tail_start, tail_len).map_err(PluginError::from)?;
+            let cut = tail
+                .iter()
+                .take(3)
+                .take_while(|byte| *byte & 0xc0 == 0x80)
+                .count();
+            tail.drain(..cut);
+            let omitted = pending - head.len() as u64 - tail.len() as u64;
             let marker = format!(
                 "\n(... {omitted} bytes omitted; the full output is in {} ...)\n",
                 info.log_path

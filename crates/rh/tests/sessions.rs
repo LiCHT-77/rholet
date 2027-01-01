@@ -600,6 +600,62 @@ async fn output_written_before_a_session_crash_is_readable_after_recovery() {
 }
 
 #[tokio::test]
+async fn output_read_while_a_character_is_half_written_stays_readable() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    client
+        .prompt(
+            r#"call bash {"command": "printf 'a\\343\\201'; until [ -e go ]; do sleep 0.02; done; printf '\\202b'"}"#,
+        )
+        .await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    let exec_id = client.state().execs[0].id.as_str().to_owned();
+
+    let (mut text, mut offset) = (String::new(), 0);
+    loop {
+        let waited = client
+            .call(
+                "exec.wait",
+                json!({"exec_id": exec_id, "offset": offset, "timeout_ms": 10_000}),
+            )
+            .await;
+        let read = client
+            .call("exec.read", json!({"exec_id": exec_id, "offset": offset}))
+            .await;
+        text.push_str(read["text"].as_str().unwrap());
+        offset = read["next_offset"].as_u64().unwrap();
+        home.write("go", "");
+        if waited["reason"] != "output" {
+            break;
+        }
+    }
+    assert_eq!(text, "a\u{3042}b");
+}
+
+#[tokio::test]
+async fn shortened_output_is_not_cut_inside_a_character() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    client
+        .ask(r#"call bash {"command": "for i in $(seq 20); do printf '\\343\\201\\202'; done"}"#)
+        .await;
+    let exec = client.state().execs[0].clone();
+    let output = client
+        .call(
+            "exec.read",
+            json!({"exec_id": exec.id.as_str(), "max_output": 20}),
+        )
+        .await;
+    assert_eq!(
+        output["text"],
+        format!(
+            "\u{3042}\u{3042}\u{3042}\n(... 42 bytes omitted; the full output is in {} ...)\n\u{3042}\u{3042}\u{3042}",
+            exec.log_path
+        )
+    );
+}
+
+#[tokio::test]
 async fn cancelling_stops_the_command_and_leaves_a_usable_conversation() {
     let sleep = long_sleep(4712);
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
