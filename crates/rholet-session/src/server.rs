@@ -169,7 +169,7 @@ fn text_block(text: &str) -> rholet_protocol::Block {
 async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<TurnId>) {
     let shutdown = session.shutdown.clone();
     let turns = tokio::spawn(session.clone().run_turns(resumed));
-    tokio::spawn(keep_index(session.clone()));
+    let index = tokio::spawn(keep_index(session.clone()));
     session.dispatch_events();
     if session
         .available()
@@ -204,6 +204,9 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     }
     shutdown.cancel();
     turns.abort();
+    if let Err(e) = index.await {
+        tracing::error!("the index updater stopped unexpectedly: {e}");
+    }
     session.close_mcp().await;
     session.unload_all().await;
     session.stop_children().await;
@@ -221,11 +224,20 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
 
 async fn keep_index(session: Arc<Session>) {
     loop {
-        session.hub.index_dirty.notified().await;
+        tokio::select! {
+            _ = session.hub.index_dirty.notified() => {}
+            () = session.shutdown.cancelled() => break,
+        }
+        if session.shutdown.is_cancelled() {
+            break;
+        }
         if let Err(e) = write_index(session.clone()).await {
             tracing::error!("cannot update the index: {e:#}");
         }
-        tokio::time::sleep(INDEX_INTERVAL).await;
+        tokio::select! {
+            _ = tokio::time::sleep(INDEX_INTERVAL) => {}
+            () = session.shutdown.cancelled() => break,
+        }
     }
 }
 
