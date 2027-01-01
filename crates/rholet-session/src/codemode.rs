@@ -332,11 +332,29 @@ fn search_score(query: &str, text: &str) -> usize {
     score
 }
 
-fn namespace_tools<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a CodemodeTool> {
-    let exact: Vec<_> = tools
+fn tools_in_namespace<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a CodemodeTool> {
+    tools
         .iter()
         .filter(|tool| namespace_of(&tool.name).is_some_and(|found| found == namespace))
-        .collect();
+        .collect()
+}
+
+fn unique_namespace(tools: &[CodemodeTool], matches: impl Fn(&str) -> bool) -> Option<String> {
+    let mut namespaces = HashSet::new();
+    for found in tools.iter().filter_map(|tool| namespace_of(&tool.name)) {
+        if matches(&found) {
+            namespaces.insert(found);
+        }
+    }
+    if namespaces.len() == 1 {
+        namespaces.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn namespace_tools<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a CodemodeTool> {
+    let exact = tools_in_namespace(tools, namespace);
     if !exact.is_empty() {
         return exact;
     }
@@ -344,22 +362,15 @@ fn namespace_tools<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a Co
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp__"))
     {
-        let wanted = comparable(namespace);
-        let mut namespaces = HashSet::new();
-        for found in tools.iter().filter_map(|tool| namespace_of(&tool.name)) {
-            if comparable(&found) == wanted {
-                namespaces.insert(found);
-            }
+        let folded = namespace.to_lowercase();
+        if let Some(found) = unique_namespace(tools, |name| name.to_lowercase() == folded) {
+            return tools_in_namespace(tools, &found);
         }
-        return if namespaces.len() == 1 {
-            let wanted = namespaces.iter().next().expect("one namespace");
-            tools
-                .iter()
-                .filter(|tool| namespace_of(&tool.name).is_some_and(|found| &found == wanted))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let wanted = comparable(namespace);
+        if let Some(found) = unique_namespace(tools, |name| comparable(name) == wanted) {
+            return tools_in_namespace(tools, &found);
+        }
+        return Vec::new();
     }
     let wanted = comparable(namespace);
     tools
@@ -1250,6 +1261,21 @@ mod tests {
         let found = namespace_tools(&tools, "mcp__mcp_docs");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "mcp__mcp-docs__lookup");
+    }
+
+    #[test]
+    fn namespace_case_fallback_preserves_separators() {
+        let tools = [
+            namespace_tool("mcp__docs-api__lookup"),
+            namespace_tool("mcp__docs_api__lookup"),
+        ];
+
+        let found = namespace_tools(&tools, "MCP__DOCS-API");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs-api__lookup");
+        let found = namespace_tools(&tools, "MCP__DOCS_API");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs_api__lookup");
     }
 
     #[test]
