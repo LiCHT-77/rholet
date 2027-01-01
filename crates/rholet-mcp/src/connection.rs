@@ -159,7 +159,7 @@ struct Watcher {
 struct Client {
     config: ClientConfig,
     events: mpsc::Sender<Event>,
-    next_elicitation: AtomicU64,
+    next_elicitation: Arc<AtomicU64>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<ElicitResult>>>>,
     progress: Arc<Mutex<HashMap<ProgressToken, Watcher>>>,
     streams: Arc<Mutex<HashMap<RequestId, String>>>,
@@ -260,6 +260,7 @@ pub struct Connection {
     server: Value,
     timeout: Duration,
     events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
+    next_elicitation: Arc<AtomicU64>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<ElicitResult>>>>,
     progress: Arc<Mutex<HashMap<ProgressToken, Watcher>>>,
     streams: Arc<Mutex<HashMap<RequestId, String>>>,
@@ -369,12 +370,13 @@ impl Connection {
         let client = Client {
             config: client_config,
             events: events.clone(),
-            next_elicitation: AtomicU64::new(1),
+            next_elicitation: Arc::new(AtomicU64::new(1)),
             waiting: Arc::default(),
             progress: Arc::default(),
             streams: Arc::default(),
         };
         let (waiting, progress) = (client.waiting.clone(), client.progress.clone());
+        let next_elicitation = client.next_elicitation.clone();
         let streams = client.streams.clone();
         let mode = lifecycle(version);
         let stop = CancellationToken::new();
@@ -404,6 +406,7 @@ impl Connection {
             server,
             timeout: config.timeout(),
             events: tokio::sync::Mutex::new(inbox),
+            next_elicitation,
             waiting,
             progress,
             streams,
@@ -490,6 +493,7 @@ impl Connection {
             headers,
             ..
         } = request;
+        let first_own_question = self.next_elicitation.load(Ordering::Relaxed);
         let options = PeerRequestOptions::no_options();
         let handle = self
             .peer
@@ -518,7 +522,11 @@ impl Connection {
         let longest = timeout.saturating_mul(MAX_PROGRESS_EXTENSIONS);
         let limit = tokio::time::sleep(longest);
         tokio::pin!(answer, limit);
-        let asks_user = || !self.waiting.lock().unwrap().is_empty();
+        // The server does not say which request a question belongs to, but never to a later one.
+        let may_ask_user = || {
+            let waiting = self.waiting.lock().unwrap();
+            waiting.keys().any(|question| *question >= first_own_question)
+        };
         loop {
             tokio::select! {
                 answer = &mut answer => {
@@ -527,12 +535,12 @@ impl Connection {
                 }
                 () = alive.notified() => {}
                 () = tokio::time::sleep(timeout) => {
-                    if !asks_user() {
+                    if !may_ask_user() {
                         return Err(ServiceError::Timeout { timeout });
                     }
                 }
                 () = &mut limit => {
-                    if !asks_user() {
+                    if !may_ask_user() {
                         return Err(ServiceError::Timeout { timeout });
                     }
                     limit.set(tokio::time::sleep(longest));
@@ -725,31 +733,46 @@ done"#
         }
     }
 
-    fn call(timeout_ms: u64) -> Request {
-        let request = json!({"method": "tools/call", "params": {"name": "a"}, "timeout_ms": timeout_ms});
+    fn request(method: &str) -> Request {
+        let request = json!({"method": method, "params": {"name": "a", "uri": "a:b"}, "timeout_ms": 2000});
         serde_json::from_value(request).unwrap()
     }
 
     #[tokio::test]
-    async fn a_request_has_no_limit_while_the_user_is_asked() {
-        let connection = connect(ASK_USER, "").await;
-        asked_user(&connection).await;
-        let waiting = tokio::time::timeout(Duration::from_millis(500), connection.request(call(2))).await;
+    async fn only_a_request_that_can_have_asked_the_user_waits_for_the_answer() {
+        let connection = connect("", &format!(r#"*'"tools/call"'*) {ASK_USER} ;;"#)).await;
+        let asking = connection.request(request("tools/call"));
+        tokio::pin!(asking);
+        tokio::select! {
+            outcome = &mut asking => panic!("{outcome:?}"),
+            _ = asked_user(&connection) => {}
+        }
+
+        tokio::time::pause();
+        let unrelated = tokio::select! {
+            outcome = &mut asking => panic!("{outcome:?}"),
+            outcome = connection.request(request("resources/read")) => outcome,
+            () = tokio::time::sleep(Duration::from_secs(1000)) => panic!("the other request never ends"),
+        };
+        assert!(unrelated.is_err(), "{unrelated:?}");
+        let waiting = tokio::time::timeout(Duration::from_secs(1000), asking).await;
         assert!(waiting.is_err(), "{waiting:?}");
     }
 
     #[tokio::test]
     async fn a_request_gets_its_whole_timeout_again_after_the_user_answered() {
-        let on_line = r#"
-    *'"tools/call"'*) call=$id ;;
-    *'"action"'*) sleep 1; say '{"jsonrpc":"2.0","id":'$call',"result":{"content":[]}}' ;;"#;
-        let connection = connect(ASK_USER, on_line).await;
-        let id = asked_user(&connection).await;
+        let on_line = format!(
+            r#"
+    *'"tools/call"'*) call=$id; {ASK_USER} ;;
+    *'"action"'*) sleep 1; say '{{"jsonrpc":"2.0","id":'$call',"result":{{"content":[]}}}}' ;;"#
+        );
+        let connection = connect("", &on_line).await;
         let answer = async {
+            let id = asked_user(&connection).await;
             tokio::time::sleep(Duration::from_millis(1500)).await;
             connection.respond(id, json!({"action": "decline"})).unwrap();
         };
-        let (outcome, ()) = tokio::join!(connection.request(call(2000)), answer);
+        let (outcome, ()) = tokio::join!(connection.request(request("tools/call")), answer);
         assert!(matches!(outcome, Ok(Outcome::Result(_))), "{outcome:?}");
     }
 
