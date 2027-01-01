@@ -140,7 +140,14 @@ fn split_camel_case(text: &str) -> String {
 }
 
 fn secretish(text: &str) -> bool {
-    let normalized: String = format!("{text} {}", split_camel_case(text))
+    names_secret(text)
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|identifier| names_secret(&split_camel_case(identifier)))
+}
+
+fn names_secret(text: &str) -> bool {
+    let normalized: String = text
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -908,12 +915,16 @@ mod tests {
                 validate_schema(&schema).is_err_and(|error| error.contains("credentials")),
                 "{name}"
             );
+            let question = format!("What is your {name}?");
+            assert!(validate_message(&question).is_err(), "{question}");
         }
         for question in [
             "Which API should the plugin call?",
             "Which key should the list be sorted by?",
             "Should the repository be private?",
             "What should maxTokenCount be?",
+            "Should the API expose the tokenCount field?",
+            "Which API returns the sortKey?",
         ] {
             assert_eq!(validate_message(question), Ok(()), "{question}");
         }
