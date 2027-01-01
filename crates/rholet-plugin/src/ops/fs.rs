@@ -212,19 +212,29 @@ fn grep(cwd: &Path, args: Grep, cancelled: &AtomicBool) -> OpResult {
         .build()
         .map_err(PluginError::new)?;
     let filter = args.glob.as_deref().map(matcher).transpose()?;
-    let whole_path = root.is_file() || args.glob.is_some_and(|glob| glob.starts_with('/'));
+    let absolute = args.glob.is_some_and(|glob| glob.starts_with('/'));
+    let searched = match root.parent() {
+        Some(parent) if root.is_file() => parent,
+        _ => &root,
+    };
+    let selected = |path: &Path| {
+        filter.as_ref().is_none_or(|filter| {
+            let below = |base| path.strip_prefix(base).is_ok_and(|path| filter.is_match(path));
+            if absolute {
+                filter.is_match(path)
+            } else {
+                below(searched) || below(cwd)
+            }
+        })
+    };
     let mut matches = Vec::new();
     for entry in walk(&root).flatten() {
         if cancelled.load(Ordering::Relaxed) {
             return Err(PluginError::aborted());
         }
         let path = entry.path();
-        let named = match path.strip_prefix(&root) {
-            Ok(relative) if !whole_path => relative,
-            _ => path,
-        };
         if !entry.file_type().is_some_and(|t| t.is_file())
-            || filter.as_ref().is_some_and(|f| !f.is_match(named))
+            || !selected(path)
             || entry.metadata().is_ok_and(|m| m.len() > MAX_GREP_FILE)
         {
             continue;
@@ -319,6 +329,10 @@ mod tests {
         let absolute = format!("{}/src/*.rs", project.display());
         assert_eq!(found("src", &absolute), ["src/a.rs"]);
         assert_eq!(found(".", "**/tests/**"), ["src/tests/b.rs"]);
+        assert_eq!(found("src", "**/src/*.rs"), ["src/a.rs"]);
+        assert_eq!(found("src", "src/*.rs"), ["src/a.rs"]);
+        assert_eq!(found("src", "tests/*.rs"), ["src/tests/b.rs"]);
+        assert!(found("src/a.rs", "**/tests/**").is_empty());
     }
 
     #[test]

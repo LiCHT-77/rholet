@@ -48,6 +48,12 @@ pub struct Tokens {
     pub expires_at: u64,
 }
 
+impl Tokens {
+    pub fn expired_at(&self, time: u64) -> bool {
+        self.expires_at <= time
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
@@ -109,5 +115,22 @@ impl LockedStore {
         file.as_file().sync_all()?;
         file.persist(&self.store.file)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_has_expired_from_the_moment_it_names() {
+        let tokens = Tokens {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 1000,
+        };
+        assert!(!tokens.expired_at(999));
+        assert!(tokens.expired_at(1000));
+        assert!(tokens.expired_at(1001));
     }
 }

@@ -42,11 +42,13 @@ impl Endpoint {
                 }
                 _ => (rest, None),
             };
+            let (user, host) = destination.split_at(destination.rfind('@').map_or(0, |at| at + 1));
             // ssh looks up a host in brackets by name instead of reading it as an address.
-            let destination = destination.replace(['[', ']'], "");
-            ensure!(!destination.is_empty(), "{url} names no host");
+            let address = host.strip_prefix('[').and_then(|host| host.strip_suffix(']'));
+            let host = address.unwrap_or(host);
+            ensure!(!host.is_empty(), "{url} names no host");
             return Ok(Self::Ssh {
-                destination,
+                destination: format!("{user}{host}"),
                 port,
                 rh,
             });
@@ -273,6 +275,9 @@ mod tests {
         };
         assert_eq!(ssh("ssh://[::1]"), ("::1".into(), None));
         assert_eq!(ssh("ssh://me@[fe80::1]:2222/"), ("me@fe80::1".into(), Some(2222)));
+        assert_eq!(ssh("ssh://a[b]@host"), ("a[b]@host".into(), None));
+        assert_eq!(ssh("ssh://a[b]@[::1]:22"), ("a[b]@::1".into(), Some(22)));
+        assert!(Endpoint::remote("ssh://me@[]", None, "rh".into()).is_err());
     }
 
     #[tokio::test]
