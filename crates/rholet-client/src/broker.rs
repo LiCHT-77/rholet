@@ -160,9 +160,10 @@ impl LocalBroker {
             match self.spawn(id).await? {
                 StartReport::Ready => {}
                 // Losing the race for the lock means someone else is starting the session.
-                StartReport::Failed(reason) => {
-                    ensure!(self.probe(id).is_some(), "cannot start the session: {reason}")
-                }
+                StartReport::Failed(reason) => ensure!(
+                    lock::is_held(&self.paths.lock_file(id)),
+                    "cannot start the session: {reason}"
+                ),
             }
             ensure!(Instant::now() < deadline, "the session did not start in time");
         }
@@ -466,5 +467,28 @@ mod tests {
             machine.broker.list().await.unwrap()[0].status,
             SessionStatus::Stopped
         );
+    }
+
+    #[tokio::test]
+    async fn starting_waits_for_another_client_that_is_starting_the_session() {
+        let machine = Machine::new();
+        let started = machine.dir.path().join("started");
+        fs::write(
+            &machine.broker.exe,
+            format!(
+                "#!/bin/sh\necho >> {}\necho '{{\"failed\":\"the session is already running\"}}'\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&machine.broker.exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut lock = machine.lock("s");
+        let broker = machine.broker.clone();
+        let starting = tokio::spawn(async move { broker.start(&"s".into()).await });
+        while !starting.is_finished() && fs::read(&started).unwrap_or_default().len() < 2 {
+            sleep(POLL).await;
+        }
+        lock.publish(Path::new("/x.sock")).unwrap();
+        assert_eq!(starting.await.unwrap().unwrap(), Path::new("/x.sock"));
     }
 }

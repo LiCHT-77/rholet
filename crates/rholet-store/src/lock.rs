@@ -61,6 +61,11 @@ pub fn probe(path: &Path) -> Option<LiveSession> {
     serde_json::from_str(&text).ok()
 }
 
+/// Whether a session process holds the lock, even one that has not published its socket yet.
+pub fn is_held(path: &Path) -> bool {
+    File::open(path).is_ok_and(|file| flock(&file, FlockOperation::NonBlockingLockShared).is_err())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,13 +75,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock");
         assert!(probe(&path).is_none());
+        assert!(!is_held(&path));
         let mut lock = SessionLock::acquire(&path).unwrap().unwrap();
         assert!(probe(&path).is_none());
+        assert!(is_held(&path));
         lock.publish(Path::new("/x.sock")).unwrap();
         assert_eq!(probe(&path).unwrap().socket, Path::new("/x.sock"));
         assert!(SessionLock::acquire(&path).unwrap().is_none());
         drop(lock);
         assert!(probe(&path).is_none());
+        assert!(!is_held(&path));
         assert!(SessionLock::acquire(&path).unwrap().is_some());
     }
 }
