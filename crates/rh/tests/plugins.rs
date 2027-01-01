@@ -92,6 +92,19 @@ async fn codemode_reports_script_errors_and_keeps_state() {
 }
 
 #[tokio::test]
+async fn codemode_rejects_malformed_unicode_store_keys() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let input = json!({"script":"store('�', 2); try { store('😀'.slice(0, 1), 1) } catch (error) { return error.message }; return 'bad'"});
+    let answer = client.ask(&format!("call codemode {input}")).await;
+    assert!(answer.contains("well-formed Unicode"), "{answer}");
+    assert!(!answer.contains("bad"), "{answer}");
+    let answer = client.ask(r#"call codemode {"script":"return load('�')"}"#).await;
+    assert!(answer.contains("2"), "{answer}");
+}
+
+#[tokio::test]
 async fn codemode_discovers_tools_and_runs_calls_in_parallel() {
     let home = Home::new(AUTO).await;
     home.write("one.txt", "one");

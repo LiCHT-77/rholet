@@ -366,9 +366,24 @@
 	const STORE_HINT =
 		"store() is for small state such as IDs or summaries. Show images with image(), keep large data in variables, or write it to a file with a tool.";
 
+	function wellFormed(text) {
+		for (let index = 0; index < text.length; index++) {
+			const code = text.charCodeAt(index);
+			if (code >= 0xd800 && code <= 0xdbff) {
+				const next = text.charCodeAt(index + 1);
+				if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+				index++;
+			} else if (code >= 0xdc00 && code <= 0xdfff) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	function checkKey(name, key) {
 		if (typeof key !== "string") throw new TypeError(name + "() key must be a string");
 		if (key.length === 0) throw new TypeError(name + "() key must not be empty");
+		if (!wellFormed(key)) throw new TypeError(name + "() key must be well-formed Unicode");
 	}
 
 	function store(key, value) {
