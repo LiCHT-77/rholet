@@ -947,6 +947,9 @@ async fn a_registration_belongs_to_the_service_that_issued_it() {
     let (output, asked) = one.login(&home, &[], "client-1").await;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(asked["client_id"], "dynamic_agent_client");
+    let revoked = two.forms("/auth/revoke");
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0]["token"], "refresh-1");
 }
 
 #[tokio::test]
