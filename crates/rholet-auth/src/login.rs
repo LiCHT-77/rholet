@@ -64,7 +64,7 @@ async fn read_target(stream: &mut TcpStream) -> Option<String> {
             return None;
         }
     }
-    let line = String::from_utf8(request).ok()?;
+    let line = String::from_utf8_lossy(&request);
     Some(line.strip_prefix("GET ")?.split(' ').next()?.to_owned())
 }
 

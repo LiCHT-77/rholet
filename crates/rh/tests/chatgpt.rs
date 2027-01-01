@@ -1025,7 +1025,7 @@ async fn the_page_that_waits_for_the_browser_copes_with_any_request() {
 
     let back = come_back(&form, "client-1");
     let target = format!("{}?{}", back.path(), back.query().unwrap());
-    let answer = send_raw(&form, &request(&target, b"name=value")).await;
+    let answer = send_raw(&form, &request(&target, b"name=Andr\xe9")).await;
     assert!(answer.contains("You are signed in"), "{answer:?}");
     assert!(child.wait_with_output().await.unwrap().status.success());
 }
