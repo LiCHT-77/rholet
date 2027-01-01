@@ -344,11 +344,22 @@ fn namespace_tools<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a Co
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp__"))
     {
-        let wanted = namespace.to_lowercase();
-        return tools
-            .iter()
-            .filter(|tool| namespace_of(&tool.name).is_some_and(|found| found.to_lowercase() == wanted))
-            .collect();
+        let wanted = comparable(namespace);
+        let mut namespaces = HashSet::new();
+        for found in tools.iter().filter_map(|tool| namespace_of(&tool.name)) {
+            if comparable(&found) == wanted {
+                namespaces.insert(found);
+            }
+        }
+        return if namespaces.len() == 1 {
+            let wanted = namespaces.iter().next().expect("one namespace");
+            tools
+                .iter()
+                .filter(|tool| namespace_of(&tool.name).is_some_and(|found| &found == wanted))
+                .collect()
+        } else {
+            Vec::new()
+        };
     }
     let wanted = comparable(namespace);
     tools
@@ -1227,6 +1238,18 @@ mod tests {
         let found = namespace_tools(&tools, "MCP__DOCS");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "mcp__docs__lookup");
+    }
+
+    #[test]
+    fn normalized_full_namespace_aliases_match_one_server() {
+        let tools = [
+            namespace_tool("mcp__docs__lookup"),
+            namespace_tool("mcp__mcp-docs__lookup"),
+        ];
+
+        let found = namespace_tools(&tools, "mcp__mcp_docs");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__mcp-docs__lookup");
     }
 
     #[test]
