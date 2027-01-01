@@ -27,7 +27,10 @@ impl Acp {
     }
 
     async fn start_with_elicitation(home: &Home, elicitation: Value) -> Self {
-        let mut command = home.command(&["acp"]);
+        Self::start_command(home.command(&["acp"]), elicitation).await
+    }
+
+    async fn start_command(mut command: std::process::Command, elicitation: Value) -> Self {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -277,6 +280,46 @@ async fn acp_runs_a_tool_only_as_far_as_the_user_allowed_it() {
     acp.prompt(&session, call).await;
     assert_eq!(acp.permission_requests.len(), 5);
     assert_eq!(home.read("acp.txt").unwrap(), "yes\nyes\nyes\n");
+}
+
+#[tokio::test]
+async fn acp_reports_no_location_in_the_unknown_home_of_a_remote() {
+    let home = Home::new("").await;
+    let mut server = home.command(&["serve", "--listen", "127.0.0.1:0"]);
+    server.stdout(Stdio::piped());
+    let mut server = tokio::process::Command::from(server)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut url)
+        .await
+        .unwrap();
+    let token = home.ok(&["serve", "--print-token"]).await;
+    let command = home.command(&["--remote", url.trim(), "--token", &token, "acp"]);
+    let mut acp = Acp::start_command(command, json!({"form": {}})).await;
+    let session = acp.new_session(&home).await;
+
+    for (path, expected) in [
+        ("~/notes.txt", None),
+        ("notes.txt", Some(home.project().join("notes.txt"))),
+    ] {
+        acp.updates.clear();
+        let call = format!("call read {}", json!({"path": path}));
+        acp.prompt(&session, &call).await;
+        let calls: Vec<_> = acp
+            .updates
+            .iter()
+            .map(|message| &message["params"]["update"])
+            .filter(|update| update["toolCallId"].is_string())
+            .collect();
+        assert!(!calls.is_empty(), "{path}");
+        for call in calls {
+            let found = call["locations"][0]["path"].as_str();
+            assert_eq!(found, expected.as_ref().and_then(|path| path.to_str()), "{call}");
+        }
+    }
 }
 
 #[tokio::test]
