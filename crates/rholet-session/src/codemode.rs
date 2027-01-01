@@ -1,7 +1,7 @@
 use crate::{session::Session, tools::ToolCall};
 use rholet_plugin::{PluginError, host::OpResult};
 use rholet_protocol::{Block, CallId};
-use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value as JsValue};
+use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value as JsValue, context::EvalOptions};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -974,7 +974,12 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
         let events = Rc::new(RefCell::new(Vec::new()));
         let inner = (|| -> Result<(Function, Function, Function), String> {
             let bridge = install_bridge(&ctx, events.clone()).map_err(error_text)?;
-            let prelude: Function = ctx.eval(PRELUDE).catch(&ctx).map_err(error_text)?;
+            let mut options = EvalOptions::default();
+            options.filename = Some("codemode-prelude.js".into());
+            let prelude: Function = ctx
+                .eval_with_options(PRELUDE, options)
+                .catch(&ctx)
+                .map_err(error_text)?;
             let api: Object = prelude
                 .call((bridge, tools_json, globals_json, store_json, "[]"))
                 .catch(&ctx)
@@ -1453,5 +1458,12 @@ mod tests {
                 "{code}: {answer}"
             );
         }
+    }
+
+    #[test]
+    fn errors_show_only_the_frames_of_the_script() {
+        let answer = shown(run_script("throw new Error('broken')", Duration::from_secs(60)));
+        assert!(answer.contains("Error: broken\n    at <anonymous>"), "{answer}");
+        assert!(!answer.contains("at run"), "{answer}");
     }
 }
