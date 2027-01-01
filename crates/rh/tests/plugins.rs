@@ -1592,6 +1592,32 @@ async fn what_a_plugin_registers_while_it_is_unloaded_goes_with_it() {
 }
 
 #[tokio::test]
+async fn a_closed_session_connection_does_not_reach_the_one_opened_after_it() {
+    let home = Home::new(r#"{"plugins":{"peer":{"path":"peer.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/peer.ts"),
+        r#"export default (rholet) => {
+          rholet.commands.register({
+            name: "stale",
+            async run() {
+              const first = await rholet.sessions.connect(rholet.session.id);
+              first.close();
+              const second = await rholet.sessions.connect(rholet.session.id);
+              const answer = first.call("session.summary").then(() => "reached the other one", (e) => e.message);
+              return answer.finally(() => second.close());
+            },
+          });
+        }"#,
+    )
+    .unwrap();
+    let client = home.session().await;
+    assert_eq!(
+        client.prompt("/stale").await["output"],
+        "the connection is closed"
+    );
+}
+
+#[tokio::test]
 async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() {
     let home = Home::new(r#"{"plugins":{"subagent":{"enabled":false},"broken":{"path":"broken.ts"}}}"#).await;
     fs::write(
