@@ -1,5 +1,6 @@
 mod common;
 
+use base64::prelude::*;
 use common::{mcp::*, *};
 use rholet_protocol::{Elicitation, ElicitationMode, Event};
 use serde_json::{Value, json};
@@ -236,6 +237,133 @@ async fn signing_in_opens_a_server_until_the_user_signs_out() {
     let mut third = home.session().await;
     third.ask("hi").await;
     assert!(has_notice(&third, "run /mcp login stub"));
+}
+
+/// Exchanges the token of a signed-in user for a grant to use the server at `resource`.
+fn identity_provider(ask: &Ask, url: &str, resource: &str) -> Answer {
+    let form: std::collections::HashMap<String, String> =
+        reqwest::Url::parse(&format!("{url}/?{}", ask.text))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+    match ask.path.split('?').next().unwrap() {
+        "/.well-known/oauth-authorization-server" => page(json!({
+            "issuer": url,
+            "authorization_endpoint": format!("{url}/authorize"),
+            "token_endpoint": format!("{url}/token"),
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"],
+        })),
+        "/token" if form["grant_type"] == "authorization_code" => page(json!({
+            "access_token": "unused", "token_type": "Bearer", "id_token": "who", "refresh_token": "renew",
+        })),
+        "/token" => {
+            let encode = |part: Value| BASE64_URL_SAFE_NO_PAD.encode(part.to_string());
+            let header = encode(json!({"alg": "ES256", "typ": "oauth-id-jag+jwt"}));
+            let claims = encode(json!({
+                "iss": url, "sub": "ada", "aud": resource, "client_id": "at-server", "jti": "1",
+                "exp": 4_000_000_000_u64, "iat": 0, "scope": form["scope"],
+            }));
+            page(json!({
+                "access_token": format!("{header}.{claims}.c2ln"),
+                "issued_token_type": "urn:ietf:params:oauth:token-type:id-jag",
+                "token_type": "N_A",
+            }))
+        }
+        _ => Answer::Http {
+            status: "404 Not Found",
+            headers: vec![],
+            body: String::new(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_at_the_identity_provider_opens_the_servers_it_covers() {
+    let stub = guarded_stub(|ask| match ask.rpc() {
+        "initialize" => json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "guarded", "version": "2"},
+        })
+        .into(),
+        "tools/list" => json!({"tools": [tool("open")]}).into(),
+        "tools/call" => text("opened"),
+        _ => not_found(),
+    })
+    .await;
+    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let (own, resource) = (base.clone(), stub.url.clone());
+    let idp = Stub::start(move |ask| identity_provider(ask, own.get().unwrap(), &resource)).await;
+    base.set(idp.url.clone()).unwrap();
+    let home = home(json!({"stub": {"url": format!("{}/mcp", stub.url), "auth": {
+        "type": "enterprise",
+        "client_id": "at-server",
+        "client_secret": "s1",
+        "idp": {"issuer": idp.url, "client_id": "at-idp", "client_secret": "s2"},
+    }}}))
+    .await;
+    let mut client = home.session().await;
+    client.ask("hi").await;
+    assert!(has_notice(&client, "run /mcp login stub"));
+
+    let rpc = client.session.rpc.clone();
+    let login = tokio::spawn(async move {
+        rpc.call::<Value>("session.prompt", json!({"text": "/mcp login stub"}))
+            .await
+    });
+    let elicitation = asked_user(&mut client).await;
+    let ElicitationMode::Url { url } = &elicitation.mode else {
+        panic!("not a page: {elicitation:?}")
+    };
+    answer_user(&client, &elicitation, json!({"action": "accept"})).await;
+    let sign_in = reqwest::Url::parse(url).unwrap();
+    assert!(url.starts_with(&format!("{}/authorize", idp.url)), "{url}");
+    let query: std::collections::HashMap<_, _> = sign_in.query_pairs().into_owned().collect();
+    assert_eq!(query["client_id"], "at-idp");
+    assert_eq!(query["scope"], "openid offline_access");
+    let back = reqwest::Url::parse_with_params(
+        &query["redirect_uri"],
+        [("code", "c"), ("state", &query["state"])],
+    );
+    assert_eq!(reqwest::get(back.unwrap()).await.unwrap().status(), 200);
+    let done = login.await.unwrap().unwrap();
+    assert_eq!(
+        done["output"],
+        "stub: guarded 2, protocol 2025-11-25, 1 tools, 0 prompts"
+    );
+    assert_eq!(client.ask("call mcp__stub__open {}").await, "done: opened");
+
+    let basic =
+        |id: &str, secret: &str| format!("Basic {}", BASE64_STANDARD.encode(format!("{id}:{secret}")));
+    let exchange = idp.fetched("/token").pop().unwrap();
+    assert!(exchange.text.contains("subject_token=renew"), "{}", exchange.text);
+    assert_eq!(exchange.headers["authorization"], basic("at-idp", "s2"));
+    let grant = stub.fetched("/token").pop().unwrap();
+    assert!(grant.text.contains("jwt-bearer"), "{}", grant.text);
+    assert_eq!(grant.headers["authorization"], basic("at-server", "s1"));
+}
+
+#[tokio::test]
+async fn configured_headers_do_not_follow_a_redirect_to_another_origin() {
+    let other = Stub::start(|_| not_found()).await;
+    let target = format!("{}/mcp", other.url);
+    let stub = Stub::start(move |_| Answer::Http {
+        status: "307 Temporary Redirect",
+        headers: vec![("location", target.clone())],
+        body: String::new(),
+    })
+    .await;
+    let home = home(json!({"stub": {"url": format!("{}/mcp", stub.url), "headers": {"X-Key": "k"}}})).await;
+    let mut client = home.session().await;
+    client.ask("hi").await;
+    assert!(
+        has_notice(&client, "the server redirects to another origin"),
+        "{:?}",
+        client.state().notices
+    );
+    assert!(other.fetched("/mcp").is_empty());
 }
 
 fn guarded_stub(answer: fn(&Ask) -> Answer) -> impl Future<Output = Stub> {
