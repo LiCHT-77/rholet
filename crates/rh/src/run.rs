@@ -108,7 +108,15 @@ pub async fn run(
         Ok(())
     };
 
-    let sent = send(&session, prompt).await?;
+    let sent = match send(&session, prompt).await {
+        Ok(sent) => sent,
+        Err(error) => {
+            if created {
+                let _ = stop_created_session(endpoint, &session, &id).await;
+            }
+            return Err(error);
+        }
+    };
     let prompt_id = match sent {
         PromptResult::Command { output, .. } => {
             print(output)?;

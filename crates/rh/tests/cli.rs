@@ -53,6 +53,19 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
 }
 
 #[tokio::test]
+async fn run_stops_the_session_it_started_when_the_prompt_is_refused() {
+    let home = Home::new("").await;
+    let output = home.rh(&["run", "/model nonsense"]).await;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("provider/model"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(home.json(&["list", "--json"]).await[0]["status"], "stopped");
+}
+
+#[tokio::test]
 async fn run_answers_an_approval_that_was_requested_while_events_were_dropped() {
     let home = Home::new(FLOOD_CONFIG).await;
     home.write_flood_plugin();
