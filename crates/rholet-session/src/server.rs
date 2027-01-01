@@ -48,8 +48,7 @@ pub async fn run(paths: Paths, id: SessionId, exe: PathBuf) -> Result<()> {
     match open(paths, &id, exe) {
         Ok((session, listener, resumed, lock)) => {
             report(&StartReport::Ready);
-            serve(session, listener, resumed).await;
-            drop(lock);
+            serve(session, listener, resumed, lock).await;
             Ok(())
         }
         Err(e) => {
@@ -170,10 +169,10 @@ fn text_block(text: &str) -> rholet_protocol::Block {
     rholet_protocol::Block::Text { text: text.into() }
 }
 
-async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<TurnId>) {
+async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<TurnId>, lock: SessionLock) {
     let shutdown = session.shutdown.clone();
     let turns = tokio::spawn(session.clone().run_turns(resumed));
-    tokio::spawn(keep_index(session.clone()));
+    let index = tokio::spawn(keep_index(session.clone()));
     session.dispatch_events();
     if session
         .available()
@@ -222,9 +221,12 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
             .socket_file(&session.hub.read(|s| s.meta.id.clone())),
     );
     farewell.cancel();
+    index.abort();
     if let Err(e) = write_index(session).await {
         tracing::error!("cannot update the index: {e:#}");
     }
+    // Nothing is written to the session any more, so a new process need not wait for slow clients.
+    drop(lock);
     let _ = timeout(FAREWELL_TIMEOUT, async {
         while connections.join_next().await.is_some() {}
     })
