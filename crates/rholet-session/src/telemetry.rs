@@ -255,7 +255,6 @@ impl Span {
 impl Drop for Span {
     fn drop(&mut self) {
         if let Some(data) = self.data.take() {
-            // The next process finds such a turn in the journal and records it as interrupted.
             let unfinished_turn = self
                 .telemetry
                 .turns

@@ -511,8 +511,6 @@ impl Session {
         if process.info.lock().unwrap().status.is_finished() {
             return;
         }
-        // The process is gone even when the journal cannot say so. Waiters have to learn that, and
-        // its process group must not be signalled again.
         if let Err(error) = self.hub.commit(Event::ExecFinished {
             exec_id: id.clone(),
             status,

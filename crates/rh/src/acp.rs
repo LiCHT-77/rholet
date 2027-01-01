@@ -471,7 +471,6 @@ impl Bridge {
         let id = request.session_id.0.as_ref();
         let (handle, _snapshot) = self.attach(id, connection.clone(), false).await?;
         let (text, images) = prompt_input(request.prompt)?;
-        // The session ignores a cancel that reaches it before the prompt.
         if self.cancel_count(id) != cancels {
             return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
         }

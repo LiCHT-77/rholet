@@ -268,7 +268,6 @@ impl Session {
                     }
                 }
             }
-            // An event that was on its way when the listener went can have opened the lane again.
             session.close_event_lane(&listener);
         });
         lane
@@ -279,7 +278,6 @@ impl Session {
         let host = self.host.lock().unwrap().as_ref().cloned();
         if let Some(host) = host {
             let _ = host.unload(name).await;
-            // Until then the plugin thread could still run its code, which may have registered more.
             self.forget(name);
         }
     }
@@ -425,7 +423,6 @@ impl Session {
     }
 
     pub async fn unload_all(&self) {
-        // `specs` lacks the plugins that left the configuration while they ran.
         let plugins = self.hub.read(|s| s.plugins.clone());
         for plugin in plugins {
             self.unload(&plugin.name).await;

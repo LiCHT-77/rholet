@@ -1071,7 +1071,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let width = area.width.max(4) as usize;
     let (rows, (cursor_row, cursor_column)) = app.editor.layout(width - 2);
-    let other_rows = 4; // the transcript, the two input borders and the status line
+    let other_rows = 4;
     let max_input_rows = (area.height as usize).saturating_sub(other_rows).max(1);
     let input_rows = rows.len().min(MAX_INPUT_ROWS).min(max_input_rows);
     let first_row = (cursor_row + 1).saturating_sub(input_rows);
@@ -3818,7 +3818,6 @@ pub(crate) mod tests {
         f.server.tx.send(page.to_string()).await.unwrap();
         let page = f._inbox.recv().await.unwrap();
         f.app.on_message(page);
-        // 24 rows were scrolled over the 18 there were, so the view moves 6 rows further up.
         assert!(
             f.screen().starts_with("• o4\n• o5\n• o6\n• o7\n"),
             "{}",

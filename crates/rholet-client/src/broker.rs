@@ -65,7 +65,6 @@ impl LocalBroker {
             if self.probe(&session.meta.id).is_none() {
                 session.status = SessionStatus::Stopped;
             } else if session.status == SessionStatus::Stopped {
-                // A rebuilt index has every session as stopped until something happens in it.
                 session.status = SessionStatus::Idle;
             }
         }
