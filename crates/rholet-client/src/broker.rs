@@ -232,12 +232,7 @@ impl LocalBroker {
     }
 
     pub async fn stop_children(&self, id: &SessionId) -> Result<()> {
-        for child in self
-            .children(id)
-            .await?
-            .iter()
-            .filter(|s| s.status != SessionStatus::Stopped)
-        {
+        for child in self.children(id).await? {
             self.stop(&child.meta.id).await?;
         }
         Ok(())

@@ -26,16 +26,17 @@ impl Journal {
             .with_context(|| format!("cannot open {}", path.display()))?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
-        let complete = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        if complete < text.len() {
-            file.set_len(complete as u64)?;
+        let complete = complete_lines(&text);
+        let len = complete.len() as u64;
+        if complete.len() < text.len() {
+            file.set_len(len)?;
         }
-        let (generation, events) = parse_with_generation(&text[..complete], path)?;
+        let (generation, events) = parse_with_generation(complete, path)?;
         Ok((
             Self {
                 file,
                 path: path.to_owned(),
-                len: complete as u64,
+                len,
                 compacted_len: 0,
                 generation,
             },
@@ -85,8 +86,8 @@ impl Journal {
         let mut file = File::open(path)?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
-        let complete = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let generation = text[..complete]
+        let complete = complete_lines(&text);
+        let generation = complete
             .split(|b| *b == b'\n')
             .find(|line| !line.is_empty())
             .and_then(generation_header)
@@ -99,10 +100,7 @@ impl Journal {
         let mut events = Vec::new();
         let mut bytes = 1024;
         let mut has_more = false;
-        for line in text[..complete]
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-        {
+        for line in complete.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
             if generation_header(line).is_some() {
                 continue;
             }
@@ -112,11 +110,7 @@ impl Journal {
                 continue;
             }
             let cost = line.len() + 1;
-            if !events.is_empty() && (events.len() >= limit || bytes + cost > byte_budget) {
-                has_more = true;
-                break;
-            }
-            if events.len() >= limit {
+            if events.len() >= limit || (!events.is_empty() && bytes + cost > byte_budget) {
                 has_more = true;
                 break;
             }
@@ -163,6 +157,12 @@ impl Journal {
         }
         result
     }
+}
+
+/// Leaves out the start of a line that a crash cut off.
+fn complete_lines(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    &text[..end]
 }
 
 fn generation_header(line: &[u8]) -> Option<u64> {
@@ -290,8 +290,7 @@ pub fn compact_events(state: &SessionState, seq: u64, at: u64) -> Vec<EventEnvel
 
 pub fn summarize(path: &Path) -> Result<Option<SessionSummary>> {
     let text = std::fs::read(path)?;
-    let complete = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    let events = parse(&text[..complete], path)?;
+    let events = parse(complete_lines(&text), path)?;
     Ok(fold(&events).map(|state| SessionSummary {
         status: rholet_protocol::SessionStatus::Stopped,
         updated_at: events.last().map_or(0, |e| e.at),

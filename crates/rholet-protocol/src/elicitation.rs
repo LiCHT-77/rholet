@@ -77,10 +77,9 @@ fn number_value(object: &Map<String, Value>, key: &str, path: &str) -> Result<Op
     }
 }
 
-fn boolean(object: &Map<String, Value>, key: &str, path: &str) -> Result<Option<bool>, String> {
+fn boolean(object: &Map<String, Value>, key: &str, path: &str) -> Result<(), String> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
+        None | Some(Value::Null | Value::Bool(_)) => Ok(()),
         _ => Err(error(path, format!("{key} must be a boolean"))),
     }
 }
@@ -224,11 +223,7 @@ fn common_text(object: &Map<String, Value>, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn titled_options(
-    object: &Map<String, Value>,
-    key: &str,
-    path: &str,
-) -> Result<Option<Vec<(String, String)>>, String> {
+fn titled_options(object: &Map<String, Value>, key: &str, path: &str) -> Result<Option<Vec<String>>, String> {
     let Some(options) = object.get(key) else {
         return Ok(None);
     };
@@ -244,30 +239,23 @@ fn titled_options(
         keys(option, OPTION_KEYS, path)?;
         let value =
             string(option, "const", path)?.ok_or_else(|| error(path, "an option needs a const string"))?;
-        let title =
-            string(option, "title", path)?.ok_or_else(|| error(path, "an option needs a title string"))?;
+        string(option, "title", path)?.ok_or_else(|| error(path, "an option needs a title string"))?;
         string(option, "description", path)?;
-        out.push((value.to_owned(), title.to_owned()));
+        out.push(value.to_owned());
     }
     Ok(Some(out))
 }
 
-fn validate_enum(object: &Map<String, Value>, path: &str) -> Result<Vec<String>, String> {
+fn validate_enum(object: &Map<String, Value>, path: &str) -> Result<(), String> {
     let untitled = strings(object, "enum", path)?;
     let titled = titled_options(object, "oneOf", path)?;
     if untitled.is_some() && titled.is_some() {
         return Err(error(path, "enum and oneOf cannot both be present"));
     }
-    if let Some(values) = untitled {
-        if values.is_empty() {
-            return Err(error(path, "enum must not be empty"));
-        }
-        return Ok(values.into_iter().map(str::to_owned).collect());
+    if untitled.is_some_and(|values| values.is_empty()) {
+        return Err(error(path, "enum must not be empty"));
     }
-    if let Some(options) = titled {
-        return Ok(options.into_iter().map(|(value, _)| value.to_owned()).collect());
-    }
-    Ok(Vec::new())
+    Ok(())
 }
 
 fn validate_items(object: &Map<String, Value>, path: &str) -> Result<Vec<String>, String> {
@@ -295,22 +283,16 @@ fn validate_items(object: &Map<String, Value>, path: &str) -> Result<Vec<String>
     if typed && untitled.is_none() {
         return Err(error(path, "string items need enum"));
     }
-    if !typed && titled.is_none() {
-        return Err(error(path, "items need enum or anyOf"));
-    }
     if let Some(values) = untitled {
         if values.is_empty() {
             return Err(error(path, "items.enum must not be empty"));
         }
         return Ok(values.into_iter().map(str::to_owned).collect());
     }
-    if let Some(options) = titled {
-        return Ok(options.into_iter().map(|(value, _)| value.to_owned()).collect());
-    }
-    Err(error(path, "items need enum or anyOf"))
+    titled.ok_or_else(|| error(path, "items need enum or anyOf"))
 }
 
-fn validate_property(name: &str, property: &Value) -> Result<Vec<String>, String> {
+fn validate_property(name: &str, property: &Value) -> Result<(), String> {
     let path = &format!("properties.{name}");
     if secretish(name) {
         return Err(error(
@@ -365,12 +347,11 @@ fn validate_property(name: &str, property: &Value) -> Result<Vec<String>, String
                     }
                 }
             }
-            Ok(Vec::new())
+            Ok(())
         }
         "boolean" => {
             keys(property, BOOLEAN_KEYS, path)?;
-            boolean(property, "default", path)?;
-            Ok(Vec::new())
+            boolean(property, "default", path)
         }
         "array" => {
             keys(property, ARRAY_KEYS, path)?;
@@ -379,17 +360,15 @@ fn validate_property(name: &str, property: &Value) -> Result<Vec<String>, String
             if min.is_some() && max.is_some() && min > max {
                 return Err(error(path, "minItems cannot exceed maxItems"));
             }
-            if let Some(values) = strings(property, "default", path)? {
-                let allowed = validate_items(property, path)?;
-                if values
-                    .iter()
-                    .any(|value| !allowed.iter().any(|option| option == value))
-                {
-                    return Err(error(path, "default contains a value outside items"));
-                }
-                return Ok(allowed);
+            let default = strings(property, "default", path)?.unwrap_or_default();
+            let allowed = validate_items(property, path)?;
+            if default
+                .iter()
+                .any(|value| !allowed.iter().any(|option| option == value))
+            {
+                return Err(error(path, "default contains a value outside items"));
             }
-            validate_items(property, path)
+            Ok(())
         }
         _ => Err(error(path, format!("unsupported type {type_}"))),
     }
