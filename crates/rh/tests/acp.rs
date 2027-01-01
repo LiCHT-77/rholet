@@ -254,6 +254,32 @@ async fn acp_tool_locations_are_absolute() {
 }
 
 #[tokio::test]
+async fn acp_runs_a_tool_only_as_far_as_the_user_allowed_it() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let call = r#"call bash {"command": "echo yes >> acp.txt"}"#;
+
+    for refusal in ["cancelled", "deny", "unknown"] {
+        acp.permission_option = refusal;
+        acp.prompt(&session, call).await;
+        assert_eq!(home.read("acp.txt"), None, "{refusal}");
+    }
+    assert_eq!(acp.permission_requests.len(), 3);
+
+    acp.permission_option = "allow";
+    acp.prompt(&session, call).await;
+    assert_eq!(home.read("acp.txt").unwrap(), "yes\n");
+    acp.permission_option = "allow_always";
+    acp.prompt(&session, call).await;
+    assert_eq!(acp.permission_requests.len(), 5);
+
+    acp.prompt(&session, call).await;
+    assert_eq!(acp.permission_requests.len(), 5);
+    assert_eq!(home.read("acp.txt").unwrap(), "yes\nyes\nyes\n");
+}
+
+#[tokio::test]
 async fn acp_cancel_stops_the_prompt() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;
