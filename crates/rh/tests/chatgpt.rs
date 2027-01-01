@@ -1070,6 +1070,24 @@ fn provider_plugin(home: &Home, name: &str, manifest: &str, body: &str) -> Value
 }
 
 #[tokio::test]
+async fn a_provider_can_look_around_while_it_declares_its_sign_in() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let body = r#"
+        rholet.log.info("declaring");
+        rholet.ui.notify("using the preview");
+        provider("draft", {}).dispose();
+        provider("final", { display_name: rholet.env("HOME") ? "Final" : "Homeless" });
+    "#;
+    let plugin = provider_plugin(&home, "looker", "", body);
+    home.configure(&json!({"plugins": {"chatgpt": {"enabled": false}, "looker": plugin}}).to_string());
+    let (output, _) = openai.login(&home, &[], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Signed in to Final"));
+    assert!(stderr(&output).contains("rh: looker: using the preview\n"));
+}
+
+#[tokio::test]
 async fn a_provider_that_is_off_or_needs_configuration_does_not_sign_in() {
     let openai = OpenAi::start().await;
     let home = openai.home("").await;

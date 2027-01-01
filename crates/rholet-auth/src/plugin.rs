@@ -59,7 +59,7 @@ impl HostOps for DeclarationOps {
                 self.messages
                     .lock()
                     .unwrap()
-                    .push(format!("{}: {plugin}", args["text"].as_str().unwrap_or_default()));
+                    .push(format!("{plugin}: {}", args["text"].as_str().unwrap_or_default()));
             }
             _ => {
                 return Err(PluginError::new(format!(
