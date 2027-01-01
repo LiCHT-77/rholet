@@ -122,6 +122,24 @@ async fn new_without_a_usable_prompt_starts_no_session() {
 }
 
 #[tokio::test]
+async fn show_does_not_call_a_running_tool_failed() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let command = long_sleep(60);
+    let id = home.ok(&["new"]).await;
+    home.ok(&["send", &id, &format!(r#"call bash {{"command": "{command}"}}"#)])
+        .await;
+    eventually("the command runs", async || {
+        home.json(&["show", &id, "--json"]).await["state"]["tools"][0]["status"] == "running"
+    })
+    .await;
+    let shown = home.ok(&["show", &id]).await;
+    assert!(
+        shown.ends_with(&format!("[bash] $ {command} (running)")),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
 async fn run_leaves_a_session_with_running_executions_alive() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let continued = home.path("continued.txt");
