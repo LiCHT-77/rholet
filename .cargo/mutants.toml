@@ -13,7 +13,5 @@ exclude_re = [
     "replace \\| with \\^ in Renderer<'_>::block$",
     'replace \+= with -= in RpcClient::call$',
     'replace < with <= in Journal::open$',
-    'replace > with >= in Account::access$',
-    'replace > with >= in OAuthProvider::renew$',
     'replace > with >= in Registry::unique$',
 ]
