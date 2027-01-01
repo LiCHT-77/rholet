@@ -114,14 +114,14 @@ fn js_error_text(value: &JsValue) -> String {
             let value = object.get::<_, JsValue>(key).ok()?;
             js_string(&value).ok().flatten()
         };
-        if let Some(stack) = read("stack").filter(|stack| !stack.trim().is_empty()) {
-            return stack;
+        let mut text = read("name").unwrap_or_else(|| "Error".into());
+        for (separator, key) in [(": ", "message"), ("\n", "stack")] {
+            if let Some(part) = read(key).filter(|part| !part.trim().is_empty()) {
+                text.push_str(separator);
+                text.push_str(part.trim_end());
+            }
         }
-        let name = read("name").unwrap_or_else(|| "Error".into());
-        if let Some(message) = read("message").filter(|message| !message.trim().is_empty()) {
-            return format!("{name}: {message}");
-        }
-        return name;
+        return text;
     }
     "a queued job threw an exception".into()
 }
@@ -924,6 +924,16 @@ struct WorkerConfig {
     timeout: Duration,
 }
 
+fn printed(events: &RefCell<Vec<VmEvent>>) -> Vec<OutputItem> {
+    let events = events.take().into_iter();
+    events
+        .filter_map(|event| match event {
+            VmEvent::Output(item) => Some(item),
+            _ => None,
+        })
+        .collect()
+}
+
 fn run_worker(config: WorkerConfig) -> WorkerOutcome {
     let WorkerConfig {
         code,
@@ -999,6 +1009,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
             }
         };
         if let Err(error) = run.call::<_, ()>((user,)).catch(&ctx) {
+            output.extend(printed(&events));
             return WorkerOutcome {
                 done: None,
                 error: Some(limit.explain(error_text(error))),
@@ -1117,6 +1128,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
                 }
             }
         }
+        output.extend(printed(&events));
         WorkerOutcome {
             done,
             error: engine_error,
@@ -1426,5 +1438,20 @@ mod tests {
             outcome.done.unwrap().writes.unwrap(),
             r#"[["key","\"\\ufffd\""]]"#
         );
+    }
+
+    #[test]
+    fn a_script_that_times_out_keeps_what_it_printed() {
+        for code in [
+            "text('progress'); while (true) {}",
+            "await null; text('progress'); while (true) {}",
+            "text('progress'); while (true) await null",
+        ] {
+            let answer = shown(run_script(code, Duration::from_millis(500)));
+            assert!(
+                answer.ends_with("\nScript error: the script timed out after 500 ms\nprogress"),
+                "{code}: {answer}"
+            );
+        }
     }
 }
