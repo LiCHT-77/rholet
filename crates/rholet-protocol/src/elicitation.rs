@@ -143,7 +143,8 @@ fn secretish(text: &str) -> bool {
     names_secret(text)
         || text
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|identifier| names_secret(&split_camel_case(identifier)))
+            .map(split_camel_case)
+            .any(|words| words.trim().contains(' ') && names_secret(&words))
 }
 
 fn names_secret(text: &str) -> bool {
@@ -924,6 +925,7 @@ mod tests {
             "Should the repository be private?",
             "What should maxTokenCount be?",
             "Should the API expose the tokenCount field?",
+            "Is this Token Budget enough?",
             "Which API returns the sortKey?",
         ] {
             assert_eq!(validate_message(question), Ok(()), "{question}");
