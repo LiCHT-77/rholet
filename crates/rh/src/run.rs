@@ -129,7 +129,7 @@ pub async fn run(
         let event = match Update::read(notification)? {
             Some(Update::Event(event)) => event,
             Some(Update::Lagged) => {
-                live = Live::subscribe(&session.rpc).await?;
+                let old = std::mem::replace(&mut live, Live::subscribe(&session.rpc).await?);
                 if let Some(message) = live
                     .0
                     .state
@@ -157,6 +157,16 @@ pub async fn run(
                         )
                         .await?;
                     break waited.outcome;
+                }
+                for approval in &live.0.state.approvals {
+                    if !old.0.state.approvals.contains(approval) {
+                        answer(approval).await?;
+                    }
+                }
+                if target_turn.is_some() {
+                    for elicitation in &live.0.state.elicitations {
+                        cancel_elicitation(elicitation).await?;
+                    }
                 }
                 continue;
             }
