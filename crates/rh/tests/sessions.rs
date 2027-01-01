@@ -798,6 +798,28 @@ async fn the_list_is_as_current_as_the_sessions() {
 }
 
 #[tokio::test]
+async fn a_turn_ended_by_a_stop_is_recorded_once_and_as_interrupted() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client.prompt("slow").await;
+    client.until(|e| matches!(e, Event::MessageDelta { .. })).await;
+    home.ok(&["stop", id.as_str()]).await;
+    home.attach(&id).await;
+
+    let records: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&id))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let spans = |name: &str| records.iter().filter(|r| r["name"] == name).collect::<Vec<_>>();
+    let (turns, requests) = (spans("rholet.turn"), spans("rholet.ai.request"));
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!(turns[0]["attributes"]["outcome"], "interrupted");
+    assert_eq!(requests[0]["parentId"], turns[0]["id"]);
+}
+
+#[tokio::test]
 async fn model_turn_and_tool_telemetry_are_recorded_without_content() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
