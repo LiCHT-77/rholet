@@ -343,6 +343,44 @@ async fn acp_large_image_prompt_survives_subscription_lag() {
         .await;
 
     assert_eq!(response["stopReason"], "end_turn");
+    assert_eq!(acp.update_texts("agent_message_chunk"), "echo: hello");
+}
+
+#[tokio::test]
+async fn acp_catches_up_with_what_happened_while_events_were_dropped() {
+    let home = Home::new(common::FLOOD_CONFIG).await;
+    home.write_flood_plugin();
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let other = home.attach(&session.as_str().into()).await;
+    let pid = acp.child.id().unwrap();
+
+    common::kill(pid, "STOP");
+    other.prompt("call flood {}").await;
+    other.call("session.wait", json!({})).await;
+    other
+        .prompt(r#"call bash {"command": "echo yes > acp.txt"}"#)
+        .await;
+    eventually("the command waits for approval", async || {
+        other.call("approval.list", json!({})).await != json!([])
+    })
+    .await;
+    common::kill(pid, "CONT");
+
+    while acp.update_texts("agent_message_chunk").matches("done: ").count() < 2 {
+        let message = acp.read_message().await;
+        acp.updates.push(message);
+    }
+
+    assert_eq!(acp.permission_requests.len(), 1);
+    let tools: Vec<_> = acp
+        .updates
+        .iter()
+        .map(|message| &message["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "tool_call")
+        .map(|update| update["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["flood", "bash"]);
 }
 
 #[cfg(unix)]

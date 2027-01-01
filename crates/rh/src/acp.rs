@@ -4,8 +4,9 @@ use agent_client_protocol::{Agent, Client, Error as AcpError, ErrorCode, Stdio};
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient};
 use rholet_protocol::{
-    Approval, Block, Decision, DeltaKind, Elicitation, ElicitationAction, ElicitationMode, ErrorObject,
-    Event, EventEnvelope, NoticeLevel, Role, SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
+    Approval, Block, ChatMessage, Decision, DeltaKind, Elicitation, ElicitationAction, ElicitationMode,
+    ErrorObject, Event, EventEnvelope, NoticeLevel, Role, SessionState, SessionStatus, Snapshot, ToolRun,
+    ToolStatus, TurnOutcome,
     method::{self, CommandInfo, notification, session},
 };
 use serde::de::DeserializeOwned;
@@ -658,8 +659,17 @@ async fn forward_events(
         if notification.method == notification::LAGGED {
             match Live::subscribe(&handle.rpc).await {
                 Ok(fresh) => {
-                    live = fresh;
+                    let old = std::mem::replace(&mut live, fresh);
                     handle.set_model(live.0.state.meta.model.clone());
+                    let caught_up = missed_events(&old.0.state, &live.0.state)
+                        .iter()
+                        .try_for_each(|event| {
+                            forward_event(&connection, &id, event, &live.0, &handle, &client_capabilities)
+                        });
+                    if let Err(error) = caught_up {
+                        eprintln!("rh acp: cannot forward an update: {error}");
+                        break;
+                    }
                     handle.seq.send_replace(live.0.seq);
                 }
                 Err(_) => break,
@@ -672,6 +682,9 @@ async fn forward_events(
         let Ok(envelope) = serde_json::from_value::<EventEnvelope>(notification.params) else {
             continue;
         };
+        if envelope.seq <= live.0.seq {
+            continue;
+        }
         live.apply(&envelope);
         handle.set_model(live.0.state.meta.model.clone());
         if let Err(error) = forward_event(
@@ -694,6 +707,91 @@ async fn forward_events(
     {
         sessions.remove(&id);
     }
+}
+
+/// Events that lead a client from one state to a later one when the real ones were dropped.
+fn missed_events(old: &SessionState, new: &SessionState) -> Vec<Event> {
+    let mut events = Vec::new();
+    if new.meta.title != old.meta.title || new.meta.model != old.meta.model {
+        events.push(Event::SessionUpdated {
+            title: new.meta.title.clone(),
+            model: new.meta.model.clone(),
+            effort: None,
+            model_from_config: None,
+            effort_from_config: None,
+            clear_model: new.meta.model.is_none(),
+            clear_effort: false,
+        });
+    }
+    for run in &new.tools {
+        if old.tool(&run.call_id).is_some_and(|known| known != run) {
+            events.push(Event::ToolStatusChanged {
+                call_id: run.call_id.clone(),
+                status: run.status,
+            });
+        }
+    }
+    let known = |message: &ChatMessage| old.messages.iter().find(|known| known.id == message.id);
+    let first = new
+        .messages
+        .iter()
+        .rposition(|message| known(message).is_some())
+        .unwrap_or(0);
+    for message in new.messages[first..]
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+    {
+        let sent = known(message).map_or(&[][..], |known| &known.blocks);
+        for (index, block) in message.blocks.iter().enumerate() {
+            let (kind, text, sent) = match (block, sent.get(index)) {
+                (Block::Text { text }, Some(Block::Text { text: sent })) => {
+                    (DeltaKind::Text, text, sent.as_str())
+                }
+                (Block::Text { text }, _) => (DeltaKind::Text, text, ""),
+                (Block::Thinking { text, .. }, Some(Block::Thinking { text: sent, .. })) => {
+                    (DeltaKind::Thinking, text, sent.as_str())
+                }
+                (Block::Thinking { text, .. }, _) => (DeltaKind::Thinking, text, ""),
+                (Block::ToolCall { id, .. }, _) => {
+                    if let Some(run) = new.tool(id).filter(|_| old.tool(id).is_none()) {
+                        events.push(Event::ToolStarted { run: run.clone() });
+                    }
+                    continue;
+                }
+                (Block::Image { .. }, _) => continue,
+            };
+            if let Some(rest) = text.strip_prefix(sent).filter(|rest| !rest.is_empty()) {
+                events.push(Event::MessageDelta {
+                    message_id: message.id.clone(),
+                    kind,
+                    text: rest.to_owned(),
+                });
+            }
+        }
+    }
+    for notice in &new.notices {
+        if !old.notices.iter().any(|known| known.id == notice.id) {
+            events.push(Event::Notice {
+                notice: notice.clone(),
+            });
+        }
+    }
+    for approval in &new.approvals {
+        if !old.approvals.contains(approval) {
+            events.push(Event::ApprovalRequested {
+                approval: approval.clone(),
+            });
+        }
+    }
+    for elicitation in &new.elicitations {
+        if !old.elicitations.contains(elicitation) {
+            events.push(Event::ElicitationRequested {
+                elicitation: elicitation.clone(),
+            });
+        }
+    }
+    events.push(Event::CommandsChanged);
+    events
 }
 
 async fn wait_for_seq(handle: &Arc<SessionHandle>, target: u64) {

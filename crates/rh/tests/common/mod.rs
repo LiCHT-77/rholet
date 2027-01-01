@@ -365,6 +365,8 @@ impl Model {
 pub const PAGE_CONFIG: &str =
     r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"page":{"path":"page.ts"}}}"#;
 
+pub const FLOOD_CONFIG: &str = r#"{"plugins":{"flood":{"path":"flood.ts"}}}"#;
+
 pub struct Home {
     pub dir: tempfile::TempDir,
     pub model: Model,
@@ -389,6 +391,22 @@ export default definePlugin((rholet) => {
 });
 "#;
         std::fs::write(self.path("config/rholet/page.ts"), code).unwrap();
+    }
+
+    /// Adds the `flood` tool that [`FLOOD_CONFIG`] enables. Its result is too large for the event
+    /// queue of a client, so the events right after it are dropped.
+    pub fn write_flood_plugin(&self) {
+        let code = r#"export default (rholet) => {
+  rholet.tools.register({
+    name: "flood",
+    description: "Returns a large image",
+    parameters: { type: "object", properties: {} },
+    permission: () => ({ kind: "none", title: "flood" }),
+    run: () => ({ content: [{ type: "image", media_type: "image/png", data: "A".repeat(9 * 1024 * 1024) }] }),
+  });
+};
+"#;
+        std::fs::write(self.path("config/rholet/flood.ts"), code).unwrap();
     }
 
     pub async fn new(extra_config: &str) -> Self {
