@@ -680,13 +680,14 @@ fn content_error(content: &[Block]) -> String {
 }
 
 fn truncate_middle(text: &mut String, max_chars: usize) {
-    if text.chars().count() <= max_chars {
+    let total = text.chars().count();
+    if total <= max_chars {
         return;
     }
-    let omitted = text.chars().count() - max_chars;
     let keep = max_chars.saturating_sub(80) / 2;
+    let omitted = total - 2 * keep;
     let head: String = text.chars().take(keep).collect();
-    let tail: String = text.chars().skip(text.chars().count() - keep).collect();
+    let tail: String = text.chars().skip(total - keep).collect();
     *text = format!("{head}\n(... {omitted} characters omitted ...)\n{tail}");
 }
 
@@ -1382,6 +1383,16 @@ mod tests {
         assert_eq!(
             api_answer(&tools, &[json!("a-b")]).unwrap(),
             json!("The hyphen\n\ntools[\"a-b\"](input: Record<string, unknown>): Promise<unknown>;")
+        );
+    }
+
+    #[test]
+    fn truncation_counts_every_character_it_removes() {
+        let mut text = "あ".repeat(1000);
+        truncate_middle(&mut text, 100);
+        assert_eq!(
+            text,
+            "ああああああああああ\n(... 980 characters omitted ...)\nああああああああああ"
         );
     }
 }
