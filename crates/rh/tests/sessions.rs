@@ -378,6 +378,40 @@ async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
 }
 
 #[tokio::test]
+async fn calls_that_never_started_before_a_crash_are_answered() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .prompt(r#"calls bash {"command": "echo x >> first.txt; sleep 30"} | bash {"command": "echo x >> second.txt"}"#)
+        .await;
+    eventually("the first command started", async || {
+        home.read("first.txt").is_some()
+    })
+    .await;
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+
+    let mut client = home.attach(&id).await;
+    let statuses: Vec<_> = client.state().tools.iter().map(|run| run.status).collect();
+    assert_eq!(statuses, [ToolStatus::Interrupted, ToolStatus::Interrupted]);
+    assert_eq!(client.ask("hello").await, "echo: hello");
+    let request = home.model.request(1).to_string();
+    assert!(
+        request.contains("the session process stopped while this ran"),
+        "{request}"
+    );
+    assert!(
+        request.contains("the session process stopped before this ran"),
+        "{request}"
+    );
+    assert_eq!(home.read("second.txt"), None);
+}
+
+#[tokio::test]
 async fn cancelling_compaction_records_an_aborted_model_request() {
     let home = Home::new(r#"{"plugins":{"context":{"config":{"max_tokens":300,"keep_tokens":20}}}}"#).await;
     let mut client = home.session().await;
