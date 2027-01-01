@@ -64,6 +64,9 @@ impl LocalBroker {
         for session in &mut sessions {
             if self.probe(&session.meta.id).is_none() {
                 session.status = SessionStatus::Stopped;
+            } else if session.status == SessionStatus::Stopped {
+                // A rebuilt index has every session as stopped until something happens in it.
+                session.status = SessionStatus::Idle;
             }
         }
         Ok(sessions)
@@ -444,5 +447,24 @@ mod tests {
             .unwrap();
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(process.wait().await.unwrap().signal(), Some(9));
+    }
+
+    #[tokio::test]
+    async fn a_running_session_is_not_stopped_because_a_rebuilt_index_says_so() {
+        let machine = Machine::new();
+        machine
+            .index("child", Some("parent"), SessionStatus::Stopped)
+            .await;
+        machine.run("child");
+        assert_eq!(
+            machine.broker.list().await.unwrap()[0].status,
+            SessionStatus::Idle
+        );
+        machine.broker.stop_children(&"parent".into()).await.unwrap();
+        assert!(!machine.is_running("child"));
+        assert_eq!(
+            machine.broker.list().await.unwrap()[0].status,
+            SessionStatus::Stopped
+        );
     }
 }
