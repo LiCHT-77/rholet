@@ -1117,6 +1117,45 @@ async fn config_reload_blocks_prompts_until_plugins_are_reloaded() {
 }
 
 #[tokio::test]
+async fn a_prompt_sent_after_a_cancel_is_kept_while_the_cancelled_one_still_waits() {
+    let home = Home::new(r#"{"plugins":{"slow":{"path":"slow.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/slow.ts"),
+        r#"export default async (rholet) => {
+          await rholet.fs.writeText("loading-started", "");
+          while ((await rholet.fs.stat("release")) === null) await rholet.sleep(10);
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+    eventually("the startup plugin starts loading", async || {
+        home.read("loading-started").is_some()
+    })
+    .await;
+
+    let send = |text: &'static str| {
+        let rpc = client.session.rpc.clone();
+        tokio::spawn(async move { rpc.call::<Value>("session.prompt", json!({"text": text})).await })
+    };
+    let first = send("first");
+    eventually("the first prompt is cancelled", async || {
+        client.call("session.cancel", json!({})).await["cancelled"] == true
+    })
+    .await;
+    let second = send("second");
+    client.call("session.summary", json!({})).await;
+    home.write("release", "");
+
+    assert_eq!(
+        first.await.unwrap().unwrap_err().message,
+        "the prompt was cancelled"
+    );
+    second.await.unwrap().unwrap();
+    client.until_idle().await;
+    assert_eq!(client.state().final_text().unwrap(), "echo: second");
+}
+
+#[tokio::test]
 async fn config_reload_waits_for_turn_after_hooks() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"hooks":{"config":{"hooks":[{"on":"turn.after","command":"sleep 1; touch after-done"}]}}}}"#,

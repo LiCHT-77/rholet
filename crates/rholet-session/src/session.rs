@@ -206,7 +206,7 @@ impl Session {
 
     fn begin_submission(self: &Arc<Self>) -> (CancellationToken, SubmissionGuard) {
         let mut submissions = self.submissions.lock().unwrap();
-        if submissions.0 == 0 {
+        if submissions.0 == 0 || submissions.2.is_cancelled() {
             submissions.2 = self.shutdown.child_token();
         }
         submissions.0 += 1;
