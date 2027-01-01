@@ -174,10 +174,6 @@ impl OAuthProvider {
     pub fn spec(&self) -> &OAuthSpec {
         &self.spec
     }
-
-    pub fn provider(&self) -> &str {
-        &self.provider
-    }
 }
 
 enum AccountAccess {
