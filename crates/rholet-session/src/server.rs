@@ -115,12 +115,20 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
     Ok((session, listener, resumed, lock))
 }
 
+const NEVER_RAN: &str = "the session process stopped before this ran";
+
 fn recover(session: &Session) -> Option<TurnId> {
     let state = session.hub.snapshot().state;
+    // Only these can resume. A call made by a script ended with the script.
+    let resumable: Vec<_> = session.open_calls().into_iter().map(|call| call.id).collect();
     let mut waiting = false;
     for approval in &state.approvals {
         let call = approval.call_id.as_ref().and_then(|id| state.tool(id));
-        if state.turn.is_some() && call.is_some_and(|run| run.status == ToolStatus::AwaitingApproval) {
+        if state.turn.is_some()
+            && call.is_some_and(|run| {
+                run.status == ToolStatus::AwaitingApproval && resumable.contains(&run.call_id)
+            })
+        {
             waiting = true;
         } else {
             let approval_id = approval.id.clone();
@@ -136,18 +144,21 @@ fn recover(session: &Session) -> Option<TurnId> {
             action: rholet_protocol::ElicitationAction::Cancel,
         });
     }
-    let reason = "the session process stopped while this ran, so its effects are unknown";
-    for run in state.tools.iter().filter(|run| run.status == ToolStatus::Running) {
+    for run in state.tools.iter().filter(|run| !run.status.is_finished()) {
+        let reason = if run.status == ToolStatus::Running {
+            "the session process stopped while this ran, so its effects are unknown"
+        } else if !resumable.contains(&run.call_id) {
+            NEVER_RAN
+        } else {
+            continue;
+        };
         let _ = session.finish_tool(&run.call_id, ToolStatus::Interrupted, vec![text_block(reason)]);
     }
     let turn_id = state.turn?;
     if waiting {
         return Some(turn_id);
     }
-    session.settle_calls(
-        ToolStatus::Interrupted,
-        "the session process stopped before this ran",
-    );
+    session.settle_calls(ToolStatus::Interrupted, NEVER_RAN);
     let finished = session.hub.commit(Event::TurnFinished {
         turn_id: turn_id.clone(),
         outcome: TurnOutcome::Interrupted,

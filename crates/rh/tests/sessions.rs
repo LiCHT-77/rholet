@@ -89,6 +89,36 @@ async fn an_approval_survives_a_crash_and_the_turn_continues_with_the_answer() {
 }
 
 #[tokio::test]
+async fn an_approval_inside_a_script_does_not_outlive_a_crash() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .prompt(r#"call codemode {"script": "return await tools.bash({command: 'echo yes > crash.txt'})"}"#)
+        .await;
+    client
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+
+    let mut client = home.attach(&id).await;
+    assert_eq!(client.state().approvals, []);
+    assert_eq!(client.state().last_outcome, Some(TurnOutcome::Interrupted));
+    let unfinished = client
+        .state()
+        .tools
+        .iter()
+        .filter(|run| !run.status.is_finished());
+    assert_eq!(unfinished.count(), 0);
+    assert_eq!(home.read("crash.txt"), None);
+    assert_eq!(client.ask("hello").await, "echo: hello");
+}
+
+#[tokio::test]
 async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     const LIMIT_BLOCKS: usize = 2;

@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Deserialize)]
 pub struct ToolCall {
-    id: CallId,
+    pub(crate) id: CallId,
     name: String,
     #[serde(default)]
     input: Value,
