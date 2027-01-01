@@ -1052,6 +1052,7 @@ fn forward_event(
     handle: &Arc<SessionHandle>,
     client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>,
 ) -> BridgeResult<()> {
+    let cwd = snapshot.state.meta.cwd.as_str();
     match event {
         Event::MessageDelta { kind, text, .. } => {
             let update = match kind {
@@ -1060,24 +1061,24 @@ fn forward_event(
             };
             notify(connection, id, update)
         }
-        Event::ToolStarted { run } => notify_tool_call(connection, id, run),
+        Event::ToolStarted { run } => notify_tool_call(connection, id, cwd, run),
         Event::ToolStatusChanged { call_id, status } => {
             if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, run, Some(*status))
+                notify_tool_update(connection, id, cwd, run, Some(*status))
             } else {
                 Ok(())
             }
         }
         Event::ToolOutput { call_id, .. } => {
             if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, run, None)
+                notify_tool_update(connection, id, cwd, run, None)
             } else {
                 Ok(())
             }
         }
         Event::ToolFinished { call_id, .. } => {
             if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, run, None)
+                notify_tool_update(connection, id, cwd, run, None)
             } else {
                 Ok(())
             }
@@ -1187,6 +1188,7 @@ async fn replay_history(
     connection: &v1::ConnectionTo<Client>,
 ) -> BridgeResult<()> {
     let id = snapshot.state.meta.id.as_str();
+    let cwd = snapshot.state.meta.cwd.as_str();
     let mut pages = Vec::new();
     let mut before = snapshot.history_before.clone();
     while let Some(cursor) = before {
@@ -1198,11 +1200,12 @@ async fn replay_history(
 
     let mut sent_tools = HashSet::new();
     for page in pages.iter().rev() {
-        replay_messages(connection, id, &page.messages, &page.tools, &mut sent_tools)?;
+        replay_messages(connection, id, cwd, &page.messages, &page.tools, &mut sent_tools)?;
     }
     replay_messages(
         connection,
         id,
+        cwd,
         &snapshot.state.messages,
         &snapshot.state.tools,
         &mut sent_tools,
@@ -1220,7 +1223,8 @@ async fn replay_history(
 fn replay_messages(
     connection: &v1::ConnectionTo<Client>,
     session_id: &str,
-    messages: &[rholet_protocol::ChatMessage],
+    cwd: &str,
+    messages: &[ChatMessage],
     tools: &[ToolRun],
     sent_tools: &mut HashSet<String>,
 ) -> BridgeResult<()> {
@@ -1230,7 +1234,7 @@ fn replay_messages(
                 if sent_tools.insert(id.to_string())
                     && let Some(run) = tools.iter().find(|run| &run.call_id == id)
                 {
-                    notify_tool_call(connection, session_id, run)?;
+                    notify_tool_call(connection, session_id, cwd, run)?;
                 }
                 continue;
             }
@@ -1248,7 +1252,7 @@ fn replay_messages(
     }
     for run in tools {
         if !run.status.is_finished() && sent_tools.insert(run.call_id.to_string()) {
-            notify_tool_call(connection, session_id, run)?;
+            notify_tool_call(connection, session_id, cwd, run)?;
         }
     }
     Ok(())
@@ -1310,7 +1314,7 @@ fn tool_status(status: &ToolStatus) -> acp::ToolCallStatus {
     }
 }
 
-fn locations(run: &ToolRun) -> Vec<acp::ToolCallLocation> {
+fn locations(run: &ToolRun, cwd: &str) -> Vec<acp::ToolCallLocation> {
     let input = &run.input;
     let path = input
         .get("path")
@@ -1322,8 +1326,12 @@ fn locations(run: &ToolRun) -> Vec<acp::ToolCallLocation> {
                 .and_then(|_| input.get("root"))
                 .and_then(Value::as_str)
         });
-    path.map(|path| vec![acp::ToolCallLocation::new(path)])
-        .unwrap_or_default()
+    path.map(|path| match (path.strip_prefix("~/"), std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => std::path::Path::new(cwd).join(path).components().collect(),
+    })
+    .map(|path| vec![acp::ToolCallLocation::new(path)])
+    .unwrap_or_default()
 }
 
 fn tool_content(run: &ToolRun) -> Vec<acp::ToolCallContent> {
@@ -1351,13 +1359,18 @@ fn tool_content(run: &ToolRun) -> Vec<acp::ToolCallContent> {
     content
 }
 
-fn notify_tool_call(connection: &v1::ConnectionTo<Client>, id: &str, run: &ToolRun) -> BridgeResult<()> {
+fn notify_tool_call(
+    connection: &v1::ConnectionTo<Client>,
+    id: &str,
+    cwd: &str,
+    run: &ToolRun,
+) -> BridgeResult<()> {
     let call = acp::ToolCall::new(run.call_id.to_string(), run.title.clone())
         .name(run.name.clone())
         .kind(tool_kind(&run.name, &run.input))
         .status(tool_status(&run.status))
         .content(tool_content(run))
-        .locations(locations(run))
+        .locations(locations(run, cwd))
         .raw_input(run.input.clone());
     notify(connection, id, acp::SessionUpdate::ToolCall(call))
 }
@@ -1365,6 +1378,7 @@ fn notify_tool_call(connection: &v1::ConnectionTo<Client>, id: &str, run: &ToolR
 fn notify_tool_update(
     connection: &v1::ConnectionTo<Client>,
     id: &str,
+    cwd: &str,
     run: &ToolRun,
     status: Option<ToolStatus>,
 ) -> BridgeResult<()> {
@@ -1373,7 +1387,7 @@ fn notify_tool_update(
         .name(run.name.clone())
         .kind(tool_kind(&run.name, &run.input))
         .content(tool_content(run))
-        .locations(locations(run))
+        .locations(locations(run, cwd))
         .raw_input(run.input.clone());
     let status = status.unwrap_or(run.status);
     fields = fields.status(tool_status(&status));

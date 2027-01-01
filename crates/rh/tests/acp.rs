@@ -226,6 +226,34 @@ async fn acp_permission_request_controls_a_tool_call() {
 }
 
 #[tokio::test]
+async fn acp_tool_locations_are_absolute() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+
+    for (path, expected) in [
+        ("notes.txt", home.project().join("notes.txt")),
+        (".", home.project()),
+        ("~/notes.txt", home.path("home/notes.txt")),
+        ("/notes.txt", "/notes.txt".into()),
+    ] {
+        acp.updates.clear();
+        let call = format!("call read {}", json!({"path": path}));
+        acp.prompt(&session, &call).await;
+        let locations: Vec<_> = acp
+            .updates
+            .iter()
+            .filter_map(|message| message["params"]["update"]["locations"][0]["path"].as_str())
+            .collect();
+        assert!(!locations.is_empty(), "{path}");
+        assert!(
+            locations.iter().all(|found| *found == expected.to_str().unwrap()),
+            "{path}: {locations:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn acp_cancel_stops_the_prompt() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;
