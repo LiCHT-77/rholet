@@ -332,14 +332,32 @@ fn search_score(query: &str, text: &str) -> usize {
     score
 }
 
-fn search_tools(tools: &[CodemodeTool], query: &str, limit: usize, namespace: Option<&str>) -> Vec<Value> {
-    let mut scored: Vec<_> = tools
+fn namespace_tools<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a CodemodeTool> {
+    let wanted = comparable(namespace);
+    let exact: Vec<_> = tools
+        .iter()
+        .filter(|tool| namespace_of(&tool.name).is_some_and(|found| found == namespace))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    tools
         .iter()
         .filter(|tool| {
-            namespace.is_none_or(|namespace| {
-                namespace_of(&tool.name).is_some_and(|found| comparable(&found) == comparable(namespace))
+            namespace_of(&tool.name).is_some_and(|found| {
+                comparable(&found) == wanted || comparable(found.trim_start_matches("mcp__")) == wanted
             })
         })
+        .collect()
+}
+
+fn search_tools(tools: &[CodemodeTool], query: &str, limit: usize, namespace: Option<&str>) -> Vec<Value> {
+    let selected: Vec<_> = match namespace {
+        Some(namespace) => namespace_tools(tools, namespace),
+        None => tools.iter().collect(),
+    };
+    let mut scored: Vec<_> = selected
+        .into_iter()
         .map(|tool| {
             (
                 search_score(query, &format!("{} {}", tool.name, tool.description)),
@@ -372,15 +390,7 @@ fn find_tool<'a>(tools: &'a [CodemodeTool], name: &str) -> Option<&'a CodemodeTo
 }
 
 fn namespace_answer(tools: &[CodemodeTool], namespace: &str) -> Option<String> {
-    let wanted = comparable(namespace);
-    let found: Vec<_> = tools
-        .iter()
-        .filter(|tool| {
-            namespace_of(&tool.name).is_some_and(|name| {
-                comparable(&name) == wanted || comparable(name.trim_start_matches("mcp__")) == wanted
-            })
-        })
-        .collect();
+    let found = namespace_tools(tools, namespace);
     if found.is_empty() {
         return None;
     }
@@ -505,15 +515,8 @@ fn execute_global(name: &str, args_json: Option<&str>, tools: &[CodemodeTool]) -
         }
         "describeNamespace" => {
             let name = args.first().and_then(Value::as_str).unwrap_or_default();
-            let wanted = comparable(name);
-            let members: Vec<Value> = tools
-                .iter()
-                .filter(|tool| {
-                    namespace_of(&tool.name).is_some_and(|namespace| {
-                        comparable(&namespace) == wanted
-                            || comparable(namespace.trim_start_matches("mcp__")) == wanted
-                    })
-                })
+            let members: Vec<Value> = namespace_tools(tools, name)
+                .into_iter()
                 .map(|tool| Value::String(tool.js_name.clone()))
                 .collect();
             Ok(if members.is_empty() {
@@ -1182,4 +1185,49 @@ pub async fn run(session: Arc<Session>, plugin: String, args: Value) -> OpResult
         .ok_or_else(|| PluginError::new("script must be a string"))?
         .to_owned();
     execute(session, plugin, script).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn namespace_tool(name: &str) -> CodemodeTool {
+        CodemodeTool {
+            name: name.into(),
+            js_name: identifier(name),
+            description: "lookup".into(),
+            parameters: json!({"type": "object"}),
+            parallel: true,
+        }
+    }
+
+    #[test]
+    fn exact_namespace_wins_over_another_servers_normalized_name() {
+        let tools = [
+            namespace_tool("mcp__docs__lookup"),
+            namespace_tool("mcp__mcp-docs__lookup"),
+        ];
+
+        let found = namespace_tools(&tools, "mcp__docs");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs__lookup");
+        let results = search_tools(&tools, "lookup", 6, Some("mcp__docs"));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["name"], "mcp__docs__lookup");
+    }
+
+    #[test]
+    fn shorthand_namespace_still_matches_the_mcp_prefix() {
+        let tools = [
+            namespace_tool("mcp__docs__lookup"),
+            namespace_tool("mcp__mcp-docs__lookup"),
+        ];
+
+        let found = namespace_tools(&tools, "docs");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs__lookup");
+        let found = namespace_tools(&tools, "mcp__mcp-docs");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__mcp-docs__lookup");
+    }
 }
