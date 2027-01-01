@@ -212,17 +212,19 @@ fn grep(cwd: &Path, args: Grep, cancelled: &AtomicBool) -> OpResult {
         .build()
         .map_err(PluginError::new)?;
     let filter = args.glob.as_deref().map(matcher).transpose()?;
+    let whole_path = root.is_file() || args.glob.is_some_and(|glob| glob.starts_with('/'));
     let mut matches = Vec::new();
     for entry in walk(&root).flatten() {
         if cancelled.load(Ordering::Relaxed) {
             return Err(PluginError::aborted());
         }
         let path = entry.path();
-        let relative = path.strip_prefix(&root).unwrap_or(path);
+        let named = match path.strip_prefix(&root) {
+            Ok(relative) if !whole_path => relative,
+            _ => path,
+        };
         if !entry.file_type().is_some_and(|t| t.is_file())
-            || filter
-                .as_ref()
-                .is_some_and(|f| !f.is_match(relative) && !f.is_match(path))
+            || filter.as_ref().is_some_and(|f| !f.is_match(named))
             || entry.metadata().is_ok_and(|m| m.len() > MAX_GREP_FILE)
         {
             continue;
@@ -291,6 +293,32 @@ mod tests {
         );
         let args = json!({"pattern": "fn", "path": ".", "ignore_case": false, "limit": 1});
         assert_eq!(call(dir.path(), "fs.grep", args).unwrap()["truncated"], true);
+    }
+
+    #[test]
+    fn grep_searches_only_the_files_its_glob_selects() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("tests/project");
+        fs::create_dir_all(project.join("src/tests")).unwrap();
+        for file in ["src/a.rs", "src/a.md", "src/tests/b.rs"] {
+            fs::write(project.join(file), "needle\n").unwrap();
+        }
+        let found = |path: &str, glob: &str| {
+            let args =
+                json!({"pattern": "needle", "path": path, "glob": glob, "ignore_case": false, "limit": 10});
+            let result = call(&project, "fs.grep", args).unwrap();
+            let matches = result["matches"].as_array().unwrap().iter();
+            matches
+                .map(|m| m["path"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found(".", "*.rs"), ["src/a.rs", "src/tests/b.rs"]);
+        assert_eq!(found(".", "src/*.rs"), ["src/a.rs"]);
+        assert_eq!(found("src/a.rs", "*.rs"), ["src/a.rs"]);
+        assert!(found("src/a.md", "*.rs").is_empty());
+        let absolute = format!("{}/src/*.rs", project.display());
+        assert_eq!(found("src", &absolute), ["src/a.rs"]);
+        assert_eq!(found(".", "**/tests/**"), ["src/tests/b.rs"]);
     }
 
     #[test]
