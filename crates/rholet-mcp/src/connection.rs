@@ -18,13 +18,14 @@ use rmcp::{
     transport::{
         StreamableHttpClientTransport, TokioChildProcess,
         auth::{AuthClient, AuthError},
-        streamable_http_client::StreamableHttpClientTransportConfig,
+        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
+    error::Error,
     path::Path,
     process::Stdio,
     sync::{
@@ -137,7 +138,7 @@ impl From<ClientInitializeError> for ConnectError {
         if let ClientInitializeError::NoCompatibleProtocolVersion { .. } = e {
             return Self::Incompatible(e.to_string());
         }
-        Self::Failed(e.to_string())
+        Self::Failed(describe(&e))
     }
 }
 
@@ -547,15 +548,26 @@ impl Drop for Connection {
     }
 }
 
-fn describe(error: &ServiceError) -> String {
+/// The SDK does not report these causes as the `source` of its errors.
+fn cause<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    if let Some(ClientInitializeError::TransportError { error, .. }) = error.downcast_ref() {
+        return Some(error);
+    }
+    if let Some(StreamableHttpError::<reqwest::Error>::Client(error)) = error.downcast_ref() {
+        return Some(error);
+    }
+    error.source()
+}
+
+fn describe(error: &(dyn Error + 'static)) -> String {
     let mut text = error.to_string();
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
+    let mut source = cause(error);
+    while let Some(inner) = source {
+        let cause_text = inner.to_string();
         if !text.contains(&cause_text) {
             text = format!("{text}: {cause_text}");
         }
-        source = cause.source();
+        source = cause(inner);
     }
     text
 }

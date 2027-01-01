@@ -450,6 +450,21 @@ async fn colliding_names_from_two_servers_keep_their_own_targets() {
 }
 
 #[tokio::test]
+async fn an_unreachable_server_is_reported_with_the_reason() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let home = home(json!({"stub": {"url": format!("http://{address}/mcp")}})).await;
+    let mut client = home.session().await;
+    client.ask("hi").await;
+    assert!(
+        has_notice(&client, "Connection refused"),
+        "{:?}",
+        client.state().notices
+    );
+}
+
+#[tokio::test]
 async fn a_server_that_refuses_to_list_prompts_keeps_its_tools() {
     let stub = Stub::modern(json!({"tools": {}, "prompts": {}}), |ask| match ask.rpc() {
         "tools/list" => json!({"tools": [tool("hi")]}).into(),
