@@ -1518,6 +1518,48 @@ async fn a_failed_event_listener_is_told_how_to_resynchronize() {
 }
 
 #[tokio::test]
+async fn a_listener_that_is_gone_is_not_said_to_miss_events() {
+    for disable in [false, true] {
+        let home = Home::new(r#"{"plugins":{"watcher":{"path":"watcher.ts"}}}"#).await;
+        fs::write(
+            home.path("config/rholet/watcher.ts"),
+            r#"export default (rholet) => {
+              const listener = rholet.events.on("session.updated", async () => {
+                rholet.state.set("started", true);
+                while ((await rholet.fs.stat("release")) === null) await rholet.sleep(10);
+                rholet.state.set("ended", true);
+              });
+              rholet.commands.register({ name: "quiet", run() { listener.dispose(); } });
+            }"#,
+        )
+        .unwrap();
+        let mut client = home.session().await;
+        let state = async |key: &str| {
+            client.call("session.get", json!({})).await["state"]["plugin_state"]["watcher"][key] == true
+        };
+        eventually("the watcher loads", async || {
+            let commands = client.call("command.list", json!({})).await;
+            commands.as_array().unwrap().iter().any(|c| c["name"] == "quiet")
+        })
+        .await;
+        for title in ["a", "b", "c"] {
+            client.call("session.update", json!({"title": title})).await;
+        }
+        eventually("the listener starts", async || state("started").await).await;
+        if disable {
+            client.call("plugin.disable", json!({"name": "watcher"})).await;
+        } else {
+            client.prompt("/quiet").await;
+            home.write("release", "");
+            eventually("the listener ends", async || state("ended").await).await;
+        }
+        client.ask("hi").await;
+        let notices = &client.call("session.get", json!({})).await["state"]["notices"];
+        assert_eq!(notices, &json!([]), "disable: {disable}");
+    }
+}
+
+#[tokio::test]
 async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() {
     let home = Home::new(r#"{"plugins":{"subagent":{"enabled":false},"broken":{"path":"broken.ts"}}}"#).await;
     fs::write(

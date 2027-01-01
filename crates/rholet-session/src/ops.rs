@@ -275,8 +275,11 @@ impl HostOps for Session {
                     .lock()
                     .unwrap()
                     .remove(plugin, args["id"].as_u64().unwrap_or_default() as u32);
-                if removed.is_some_and(|entry| entry.offer.kind == Kind::Command) {
-                    let _ = self.hub.commit(Event::CommandsChanged);
+                if let Some(entry) = removed {
+                    self.close_event_lane(&entry);
+                    if entry.offer.kind == Kind::Command {
+                        let _ = self.hub.commit(Event::CommandsChanged);
+                    }
                 }
             }
             "messages" => return Ok(json!(self.hub.read(|s| s.model_messages()))),
