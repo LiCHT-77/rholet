@@ -94,9 +94,14 @@
           runtimeInputs = lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.mold;
           text = ''
             base=''${1:-origin/main}
-            diff=$(mktemp)
-            trap 'rm -f "$diff"' EXIT
-            git diff "$(git merge-base "$base" HEAD)" > "$diff"
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            diff=$work/diff
+            # A copy of the index, so that new files count without being staged.
+            cp "$(git rev-parse --git-path index)" "$work/index"
+            GIT_INDEX_FILE=$work/index git add --intent-to-add -- ':/*.rs'
+            GIT_INDEX_FILE=$work/index git diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
+              "$(git merge-base "$base" HEAD)" > "$diff"
             CARGO_TARGET_DIR=$(git rev-parse --show-toplevel)/target/mutants-in-diff
             export CARGO_TARGET_DIR
           ''
