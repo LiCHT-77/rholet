@@ -333,7 +333,6 @@ fn search_score(query: &str, text: &str) -> usize {
 }
 
 fn namespace_tools<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a CodemodeTool> {
-    let wanted = comparable(namespace);
     let exact: Vec<_> = tools
         .iter()
         .filter(|tool| namespace_of(&tool.name).is_some_and(|found| found == namespace))
@@ -341,6 +340,17 @@ fn namespace_tools<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a Co
     if !exact.is_empty() {
         return exact;
     }
+    if namespace
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp__"))
+    {
+        let wanted = namespace.to_lowercase();
+        return tools
+            .iter()
+            .filter(|tool| namespace_of(&tool.name).is_some_and(|found| found.to_lowercase() == wanted))
+            .collect();
+    }
+    let wanted = comparable(namespace);
     tools
         .iter()
         .filter(|tool| {
@@ -1214,6 +1224,9 @@ mod tests {
         let results = search_tools(&tools, "lookup", 6, Some("mcp__docs"));
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["name"], "mcp__docs__lookup");
+        let found = namespace_tools(&tools, "MCP__DOCS");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs__lookup");
     }
 
     #[test]
