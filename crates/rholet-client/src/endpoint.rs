@@ -40,9 +40,11 @@ impl Endpoint {
                 }
                 _ => (rest, None),
             };
+            // ssh looks up a host in brackets by name instead of reading it as an address.
+            let destination = destination.replace(['[', ']'], "");
             ensure!(!destination.is_empty(), "{url} names no host");
             return Ok(Self::Ssh {
-                destination: destination.into(),
+                destination,
                 port,
                 rh,
             });
@@ -253,5 +255,17 @@ mod tests {
                 .contains(&format!("protocol {}", PROTOCOL_VERSION - 1))
         );
         assert!(error.message.contains("rh stop s"));
+    }
+
+    #[test]
+    fn an_ipv6_address_is_given_to_ssh_without_the_brackets_of_the_url() {
+        let ssh = |url: &str| match Endpoint::remote(url, None, "rh".into()).unwrap() {
+            Endpoint::Ssh {
+                destination, port, ..
+            } => (destination, port),
+            _ => panic!("not ssh"),
+        };
+        assert_eq!(ssh("ssh://[::1]"), ("::1".into(), None));
+        assert_eq!(ssh("ssh://me@[fe80::1]:2222/"), ("me@fe80::1".into(), Some(2222)));
     }
 }
