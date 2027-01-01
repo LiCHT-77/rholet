@@ -554,6 +554,12 @@ fn installs_updates_and_removes_plugins_from_git_and_from_disk() {
     install(&paths, &format!("{url}#v1")).unwrap();
     assert!(update(&paths, Some("hello")).unwrap().is_empty());
     assert_eq!(version(), "1.0.0");
+    let broken = paths.plugins_dir().join("broken");
+    std::os::unix::fs::symlink(dir.path().join("gone"), &broken).unwrap();
+    assert!(update(&paths, Some("hello")).unwrap().is_empty());
+    let error = update(&paths, Some("broken")).unwrap_err();
+    assert!(error.to_string().starts_with("cannot open plugin"), "{error}");
+    remove(&paths, "broken").unwrap();
     remove(&paths, "hello").unwrap();
 
     install(&paths, repo.to_str().unwrap()).unwrap();

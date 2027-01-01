@@ -71,8 +71,10 @@ pub fn update(paths: &Paths, only: Option<&str>) -> Result<Vec<(String, String, 
     let mut changes = Vec::new();
     let mut found = false;
     for path in installed(paths) {
-        let spec = PluginSpec::read(&path, PluginSource::Installed)?;
-        let name = spec.manifest.name;
+        let name = match PluginSpec::read(&path, PluginSource::Installed) {
+            Err(_) if only.is_some_and(|only| path.file_stem() != Some(OsStr::new(only))) => continue,
+            spec => spec?.manifest.name,
+        };
         if only.is_some_and(|only| only != name) {
             continue;
         }
