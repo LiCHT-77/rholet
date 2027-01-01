@@ -125,8 +125,23 @@ fn contains_pattern(value: &Value) -> bool {
     }
 }
 
+/// Puts a space before every word of identifiers such as `accessToken` and `APIToken`.
+fn split_camel_case(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        let after_capital = i > 0 && chars[i - 1].is_ascii_uppercase();
+        let before_small = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+        if c.is_ascii_uppercase() && (!after_capital || before_small) {
+            out.push(' ');
+        }
+        out.push(*c);
+    }
+    out
+}
+
 fn secretish(text: &str) -> bool {
-    let normalized: String = text
+    let normalized: String = format!("{text} {}", split_camel_case(text))
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -140,7 +155,7 @@ fn secretish(text: &str) -> bool {
     if words.iter().any(|word| {
         matches!(
             *word,
-            "password" | "passphrase" | "secret" | "credential" | "credentials"
+            "password" | "passphrase" | "secret" | "credential" | "credentials" | "apikey"
         )
     }) || (words.contains(&"api") && words.contains(&"key"))
         || (words.contains(&"private") && words.contains(&"key"))
@@ -718,5 +733,36 @@ mod tests {
                 .unwrap_err()
                 .contains("choice or choice_custom")
         );
+    }
+
+    #[test]
+    fn credentials_are_recognized_however_the_name_is_written() {
+        for name in [
+            "apiKey",
+            "APIKey",
+            "apikey",
+            "api-key",
+            "privateKey",
+            "clientSecret",
+            "userPassword",
+            "passPhrase",
+            "accessToken",
+            "APIToken",
+            "oauth2Token",
+        ] {
+            let schema = json!({"type": "object", "properties": {name: {"type": "string"}}});
+            assert!(
+                validate_schema(&schema).is_err_and(|error| error.contains("credentials")),
+                "{name}"
+            );
+        }
+        for question in [
+            "Which API should the plugin call?",
+            "Which key should the list be sorted by?",
+            "Should the repository be private?",
+            "What should maxTokenCount be?",
+        ] {
+            assert_eq!(validate_message(question), Ok(()), "{question}");
+        }
     }
 }
