@@ -395,8 +395,8 @@ impl Connection {
                 Ok(reason) => format!("{reason:?}"),
                 Err(e) => e.to_string(),
             };
-            let _ = events.send(Event::Closed { reason }).await;
             let _ = finished.send(true);
+            let _ = events.send(Event::Closed { reason }).await;
         });
         Ok(Self {
             peer,
@@ -739,5 +739,16 @@ done"#
         };
         let (outcome, ()) = tokio::join!(connection.request(call(2000)), answer);
         assert!(matches!(outcome, Ok(Outcome::Result(_))), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_closes_although_nobody_reads_its_events() {
+        let flood = r#"i=0; while [ $i -lt 1100 ]; do say '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'; i=$((i+1)); done"#;
+        let connection = connect(flood, "").await;
+        while connection.events.lock().await.len() < EVENT_BUFFER {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(10), connection.close()).await;
+        assert!(closed.is_ok());
     }
 }
