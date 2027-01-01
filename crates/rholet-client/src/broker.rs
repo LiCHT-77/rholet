@@ -205,18 +205,18 @@ impl LocalBroker {
 
     pub async fn stop(&self, id: &SessionId) -> Result<()> {
         let Some(live) = self.probe(id) else { return Ok(()) };
-        if let Ok(stream) = UnixStream::connect(&live.socket).await {
-            let (client, _notifications) = RpcClient::new(Wire::from_unix(stream));
-            let _ = client.call::<Value>(session::SHUTDOWN, Empty {}).await;
-        }
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while self.probe(id).is_some() {
-            if Instant::now() > deadline {
-                let pid = Pid::from_raw(live.pid as i32).context("invalid pid")?;
-                kill_process(pid, Signal::KILL)?;
-                return Ok(());
+        let stopped = async {
+            if let Ok(stream) = UnixStream::connect(&live.socket).await {
+                let (client, _notifications) = RpcClient::new(Wire::from_unix(stream));
+                let _ = client.call::<Value>(session::SHUTDOWN, Empty {}).await;
             }
-            sleep(POLL).await;
+            while self.probe(id).is_some() {
+                sleep(POLL).await;
+            }
+        };
+        if timeout(STOP_TIMEOUT, stopped).await.is_err() {
+            let pid = Pid::from_raw(live.pid as i32).context("invalid pid")?;
+            kill_process(pid, Signal::KILL)?;
         }
         Ok(())
     }
@@ -328,5 +328,121 @@ impl LocalBroker {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rholet_store::SessionLock;
+    use serde_json::json;
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+    use tokio::net::UnixListener;
+
+    struct Machine {
+        dir: tempfile::TempDir,
+        broker: LocalBroker,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |name: &str| dir.path().join(name);
+            let paths = Paths {
+                config_dir: at("c"),
+                data_dir: at("d"),
+                state_dir: at("s"),
+                runtime_dir: at("r"),
+            };
+            let broker = LocalBroker::new(paths, at("rh"));
+            Self { dir, broker }
+        }
+
+        fn summary(id: &str, parent: Option<&str>, status: SessionStatus) -> SessionSummary {
+            let meta = json!({"id": id, "cwd": "/", "created_at": 1, "depth": 0, "parent": parent});
+            SessionSummary {
+                meta: serde_json::from_value(meta).unwrap(),
+                status,
+                updated_at: 1,
+                message_count: 0,
+                persistence_error: None,
+            }
+        }
+
+        async fn index(&self, id: &str, parent: Option<&str>, status: SessionStatus) {
+            let summary = Self::summary(id, parent, status);
+            self.broker
+                .index(move |index| index.upsert(&summary))
+                .await
+                .unwrap();
+        }
+
+        fn lock(&self, id: &str) -> SessionLock {
+            let file = self.broker.paths.lock_file(&id.into());
+            create_private_dir(file.parent().unwrap()).unwrap();
+            SessionLock::acquire(&file).unwrap().unwrap()
+        }
+
+        fn socket(&self, id: &str) -> PathBuf {
+            self.dir.path().join(format!("{id}.sock"))
+        }
+
+        /// A session process that reports itself as idle and ends when it is asked to.
+        fn run(&self, id: &str) {
+            let mut lock = self.lock(id);
+            let listener = UnixListener::bind(self.socket(id)).unwrap();
+            lock.publish(&self.socket(id)).unwrap();
+            let summary = Self::summary(id, None, SessionStatus::Idle);
+            tokio::spawn(async move {
+                loop {
+                    let mut wire = Wire::from_unix(listener.accept().await.unwrap().0);
+                    while let Some(line) = wire.rx.recv().await {
+                        let Ok(Message::Request { id, method, .. }) = Message::parse(&line) else {
+                            panic!("{line}");
+                        };
+                        if method == session::SHUTDOWN {
+                            drop(lock);
+                            return;
+                        }
+                        let result = Ok(json!(summary));
+                        let reply = Message::Response { id, result };
+                        wire.tx.send(reply.to_line()).await.unwrap();
+                    }
+                }
+            });
+        }
+
+        fn is_running(&self, id: &str) -> bool {
+            self.broker.probe(&id.into()).is_some()
+        }
+    }
+
+    async fn ask(broker: &LocalBroker, line: Value) -> Value {
+        let (mut near, far) = Wire::pair();
+        let broker = broker.clone();
+        tokio::spawn(async move { broker.serve(far).await });
+        near.tx.send(line.to_string()).await.unwrap();
+        serde_json::from_str(&near.rx.recv().await.unwrap()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_does_not_react_is_killed() {
+        let machine = Machine::new();
+        let mut process = Command::new("sleep")
+            .arg("1000")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let _lock = machine.lock("s");
+        let _never_accepts = UnixListener::bind(machine.socket("s")).unwrap();
+        let live = json!({"pid": process.id(), "socket": machine.socket("s")});
+        fs::write(machine.broker.paths.lock_file(&"s".into()), live.to_string()).unwrap();
+
+        timeout(Duration::from_secs(60), machine.broker.stop(&"s".into()))
+            .await
+            .expect("stopping ends")
+            .unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(process.wait().await.unwrap().signal(), Some(9));
     }
 }
