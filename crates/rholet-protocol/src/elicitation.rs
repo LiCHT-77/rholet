@@ -892,6 +892,7 @@ mod tests {
         for name in [
             "apiKey",
             "APIKey",
+            "myAPIKey",
             "apikey",
             "api-key",
             "privateKey",

@@ -530,6 +530,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_whose_files_cannot_be_deleted_stays_in_the_list() {
+        let machine = Machine::new();
+        machine.index("s", None, SessionStatus::Stopped).await;
+        create_private_dir(&machine.broker.paths.sessions_dir()).unwrap();
+        fs::write(machine.broker.paths.session_dir(&"s".into()), "not a directory").unwrap();
+        assert!(machine.broker.delete(&"s".into()).await.is_err());
+        assert_eq!(machine.broker.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn sessions_are_started_by_prefix_and_cannot_be_attached_to_in_a_batch() {
         let machine = Machine::new();
         machine.index("abc1", None, SessionStatus::Idle).await;
