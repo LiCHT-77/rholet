@@ -202,11 +202,13 @@ fn comparable(name: &str) -> String {
 }
 
 fn first_sentence(text: &str) -> &str {
-    let end = text
-        .find(['.', '!', '?', '\n'])
-        .map(|index| index + 1)
-        .unwrap_or(text.len());
-    text[..end].trim()
+    let line = text.trim_start().lines().next().unwrap_or_default();
+    let end = line
+        .match_indices(['.', '!', '?'])
+        .map(|(index, _)| index + 1)
+        .find(|&end| line[end..].starts_with(char::is_whitespace))
+        .unwrap_or(line.len());
+    line[..end].trim()
 }
 
 fn resolve_ref<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Value {
@@ -1339,5 +1341,14 @@ mod tests {
         let signature = ts(json!({"type": "object", "properties": properties, "required": ["target"]}));
         assert!(signature.contains("; target: string"), "{signature}");
         assert!(signature.contains("/* also optional: l, m */"), "{signature}");
+    }
+
+    #[test]
+    fn summaries_end_at_a_sentence_and_not_inside_a_word() {
+        assert_eq!(
+            first_sentence("\nReads config.json in v1.2 format. Then more."),
+            "Reads config.json in v1.2 format."
+        );
+        assert_eq!(first_sentence("First line\nsecond"), "First line");
     }
 }
