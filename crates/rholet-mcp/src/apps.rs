@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     convert::Infallible,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::{net::TcpListener, sync::mpsc, task::AbortHandle};
 
@@ -119,6 +122,7 @@ struct Shared {
     sandbox: String,
     policies: Mutex<HashMap<String, String>>,
     page: Mutex<Option<Page>>,
+    next_page: AtomicU64,
     events: mpsc::Sender<AppEvent>,
 }
 
@@ -215,14 +219,10 @@ impl Shared {
 
     async fn open_page(self: Arc<Self>) -> Reply {
         let (sender, messages) = mpsc::unbounded_channel();
-        let id = {
-            let mut page = self.page.lock().unwrap();
-            let id = page.as_ref().map_or(1, |page| page.id + 1);
-            if let Some(old) = page.replace(Page { id, sender }) {
-                let _ = old.sender.send(json!({"type": "replaced"}));
-            }
-            id
-        };
+        let id = self.next_page.fetch_add(1, Ordering::Relaxed);
+        if let Some(old) = self.page.lock().unwrap().replace(Page { id, sender }) {
+            let _ = old.sender.send(json!({"type": "replaced"}));
+        }
         let leaving = Leaving(self.clone(), id);
         let _ = self.events.send(AppEvent::Opened).await;
         let body = stream::once(async { ":\n\n".to_owned() }).chain(lines(messages, leaving));
@@ -315,6 +315,7 @@ impl AppHost {
             sandbox: sandbox.clone(),
             policies: Mutex::default(),
             page: Mutex::default(),
+            next_page: AtomicU64::new(1),
             events,
         });
         let (for_host, for_sandbox) = (shared.clone(), shared.clone());
@@ -366,6 +367,7 @@ impl AppHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{io::AsyncWriteExt, net::TcpStream};
 
     #[test]
     fn only_origins_reach_the_policy() {
@@ -395,6 +397,37 @@ mod tests {
         };
         assert_eq!(csp.sanitize(), bad);
         assert_eq!(csp.connect_domains, good);
+    }
+
+    /// A browser tab that connects and then reads nothing.
+    async fn open_tab(host: &AppHost) -> TcpStream {
+        let address = host.shared.host.strip_prefix("http://").unwrap();
+        let mut tab = TcpStream::connect(address).await.unwrap();
+        let token = &host.shared.token;
+        let request = format!("GET /{token}/events HTTP/1.1\r\nhost: {address}\r\n\r\n");
+        tab.write_all(request.as_bytes()).await.unwrap();
+        assert!(matches!(host.next_event().await, Some(AppEvent::Opened)));
+        tab
+    }
+
+    #[tokio::test]
+    async fn an_old_tab_that_hangs_up_late_leaves_the_current_one_open() {
+        let host = AppHost::start().await.unwrap();
+        let without_tabs = Arc::strong_count(&host.shared);
+        let stuck = open_tab(&host).await;
+        let with_one_tab = Arc::strong_count(&host.shared);
+        assert!(host.send(json!("x".repeat(32 * 1024 * 1024))));
+        drop(open_tab(&host).await);
+        assert!(matches!(host.next_event().await, Some(AppEvent::Closed)));
+        let _current = open_tab(&host).await;
+        assert!(Arc::strong_count(&host.shared) > with_one_tab);
+
+        drop(stuck);
+        while Arc::strong_count(&host.shared) > with_one_tab {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(with_one_tab > without_tabs);
+        assert!(host.send(json!("still there")));
     }
 
     #[test]
