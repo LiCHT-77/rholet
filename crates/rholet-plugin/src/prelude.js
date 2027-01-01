@@ -276,7 +276,9 @@
           onOutput?.(chunk);
           const joined = result[chunk.stream] + chunk.text;
           if (joined.length > maxOutput) result.truncated = true;
-          result[chunk.stream] = maxOutput > 0 ? joined.slice(-maxOutput) : "";
+          const kept = maxOutput > 0 ? joined.slice(-maxOutput) : "";
+          const startsInsideCharacter = kept.length < joined.length && /^[\udc00-\udfff]/.test(kept);
+          result[chunk.stream] = startsInsideCharacter ? kept.slice(1) : kept;
         }
       } finally {
         clearTimeout(timer);

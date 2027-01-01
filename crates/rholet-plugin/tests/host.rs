@@ -421,6 +421,22 @@ async fn all_output_arrives_however_much_and_however_late_it_is_read() {
 }
 
 #[tokio::test]
+async fn output_cut_inside_a_character_is_still_text() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        "export default (r) => r.rpc.expose('run', (options) => r.process.run(options))",
+    );
+    f.load("p.ts").await.unwrap();
+    let options = json!({"shell": "printf 'a😀bc'", "maxOutput": 3});
+    let result = f.call("p", "run", options).await.unwrap();
+    assert_eq!(
+        (&result["stdout"], &result["truncated"]),
+        (&json!("bc"), &json!(true))
+    );
+}
+
+#[tokio::test]
 async fn http_streams_server_sent_events() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
