@@ -1466,4 +1466,12 @@ mod tests {
         assert!(answer.contains("Error: broken\n    at <anonymous>"), "{answer}");
         assert!(!answer.contains("at run"), "{answer}");
     }
+
+    #[test]
+    fn large_images_fit_into_the_memory_of_a_script() {
+        let code = "image('data:image/png;base64,iVBORw0KGg' + 'A'.repeat(4 * 1024 * 1024 - 2))";
+        let result = format_result(run_script(code, Duration::from_secs(60)), 40_000);
+        assert_eq!(result["is_error"], false, "{}", result["content"][0]);
+        assert_eq!(result["content"][1]["media_type"], "image/png");
+    }
 }

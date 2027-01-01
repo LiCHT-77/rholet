@@ -512,7 +512,9 @@
 		// resent on every later turn. Line breaks from wrapped base64 are dropped. The declared type
 		// is ignored in favor of the detected one, as providers also reject mismatches.
 		const data = url.slice(comma + 1).replace(/\s+/g, "");
-		if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+		const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+		// A repeated class would keep a backtracking state for every character of the image.
+		if (data.length % 4 !== 0 || /[^A-Za-z0-9+/]/.test(data.slice(0, data.length - padding))) {
 			throw new TypeErrorCtor("invalid image output. The image data is not valid base64 (truncated or corrupted?)");
 		}
 		const head = data.slice(0, 16);
