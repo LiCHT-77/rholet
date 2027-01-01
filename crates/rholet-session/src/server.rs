@@ -509,3 +509,69 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
         _ => Err(ErrorObject::method_not_found(&method)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rholet_protocol::{Block, EventEnvelope, PromptId, QueuedPrompt};
+
+    #[tokio::test]
+    async fn a_turn_can_be_cancelled_from_the_moment_it_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let paths = Paths {
+            config_dir: at("config"),
+            data_dir: at("data"),
+            state_dir: at("state"),
+            runtime_dir: at("run"),
+        };
+        let id = SessionId::from("s");
+        fs::create_dir_all(paths.session_dir(&id)).unwrap();
+        let meta = json!({"id": "s", "cwd": dir.path(), "created_at": 1});
+        let created = EventEnvelope {
+            seq: 1,
+            at: 1,
+            event: Event::SessionCreated {
+                meta: serde_json::from_value(meta).unwrap(),
+            },
+        };
+        Journal::open(&paths.journal_file(&id))
+            .unwrap()
+            .0
+            .append(&created)
+            .unwrap();
+        let (session, _listener, _, _lock) = open(paths, &id, at("rh")).unwrap();
+        let turns = tokio::spawn(session.clone().run_turns(None));
+
+        for round in 0..50 {
+            session
+                .hub
+                .wait_for(|state| state.turn.is_none().then_some(()))
+                .await;
+            while session.turn.lock().unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+            let prompt = QueuedPrompt {
+                id: PromptId::generate(),
+                blocks: vec![Block::Text { text: "hi".into() }],
+            };
+            session.hub.commit(Event::PromptQueued { prompt }).unwrap();
+            let waiting = session.clone();
+            let cancelled = std::thread::spawn(move || {
+                while waiting
+                    .hub
+                    .read(|state| state.turn.is_none() && state.turn_outcomes.len() == round)
+                {
+                    std::hint::spin_loop();
+                }
+                waiting.cancel(false).unwrap() || waiting.hub.read(|state| state.turn.is_none())
+            });
+            session.work.notify_one();
+            let cancelled = tokio::task::spawn_blocking(|| cancelled.join().unwrap())
+                .await
+                .unwrap();
+            assert!(cancelled, "round {round}");
+        }
+        turns.abort();
+    }
+}
