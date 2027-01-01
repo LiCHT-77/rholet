@@ -126,8 +126,9 @@ pub async fn discover_provider(
     let mut specs: Vec<_> = specs
         .into_iter()
         .filter(|spec| {
-            (spec.manifest.activate != Activate::Demand || !spec.manifest.providers.is_empty())
-                && (include_unavailable || available(spec, &config))
+            let may_sign_in = !spec.manifest.providers.is_empty()
+                || (spec.manifest.activate != Activate::Demand && spec.source != PluginSource::Builtin);
+            may_sign_in && (include_unavailable || available(spec, &config))
         })
         .collect();
     if let Some(provider) = requested {

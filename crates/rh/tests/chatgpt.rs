@@ -620,7 +620,12 @@ async fn signing_out_revokes_the_session() {
     assert_eq!(openai.forms("/auth/revoke")[0]["token"], "refresh-1");
     let saved = fs::read_to_string(home.paths().account_file("chatgpt")).unwrap();
     assert!(!saved.contains("refresh-1") && !saved.contains("access-1") && saved.contains("client-1"));
-    assert_eq!(home.ok(&["logout"]).await, "No ChatGPT account was signed in");
+    let output = home.rh(&["logout"]).await;
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "No ChatGPT account was signed in\n"
+    );
+    assert_eq!(stderr(&output), "");
     let mut client = chat(&home).await;
     client.ask("hi").await;
     assert_eq!(error(&client), "not signed in to ChatGPT; run `rh login chatgpt`");
@@ -1062,6 +1067,41 @@ fn provider_plugin(home: &Home, name: &str, manifest: &str, body: &str) -> Value
     );
     fs::write(plugin.join("index.ts"), code).unwrap();
     json!({"path": plugin})
+}
+
+#[tokio::test]
+async fn a_provider_that_is_off_or_needs_configuration_does_not_sign_in() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let manifest = "activate = \"demand\"\nproviders = [\"lazy\"]\nneeds_config = true";
+    let plugin = provider_plugin(&home, "lazy", manifest, r#"provider("lazy", {});"#);
+    let configure = |change: Value| {
+        let mut plugins = json!({"chatgpt": {"enabled": false}, "lazy": plugin});
+        merge_json(&mut plugins, json!({"lazy": change}));
+        home.configure(&json!({"plugins": plugins}).to_string());
+    };
+    for change in [
+        json!({}),
+        json!({"config": {}}),
+        json!({"config": {"team": "a"}, "enabled": false}),
+    ] {
+        configure(change);
+        let output = home.rh(&["login", "--no-browser", "lazy"]).await;
+        assert!(
+            stderr(&output).contains("no plugin provides the account of lazy"),
+            "{}",
+            stderr(&output)
+        );
+        let output = home.rh(&["login", "--no-browser"]).await;
+        assert!(
+            stderr(&output).contains("no provider with an account sign-in is installed"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    configure(json!({"config": {"team": "a"}}));
+    let (output, _) = openai.login(&home, &[], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
 }
 
 #[tokio::test]
