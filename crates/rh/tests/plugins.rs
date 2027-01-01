@@ -1560,6 +1560,38 @@ async fn a_listener_that_is_gone_is_not_said_to_miss_events() {
 }
 
 #[tokio::test]
+async fn what_a_plugin_registers_while_it_is_unloaded_goes_with_it() {
+    let home =
+        Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"late":{"path":"late.ts"}}}"#)
+            .await;
+    fs::write(
+        home.path("config/rholet/late.ts"),
+        r#"export default (rholet) => {
+          rholet.commands.register({
+            name: "late",
+            run() {
+              setTimeout(() => {
+                rholet.events.emit("busy");
+                const end = Date.now() + 1000;
+                while (Date.now() < end);
+                rholet.hooks.on("tool.before", () => {});
+              }, 0);
+            },
+          });
+        }"#,
+    )
+    .unwrap();
+    home.write("here.txt", "");
+    let mut client = home.session().await;
+    client.prompt("/late").await;
+    client
+        .until(|event| matches!(event, Event::Custom { name, .. } if name == "busy"))
+        .await;
+    client.call("plugin.disable", json!({"name": "late"})).await;
+    assert_eq!(client.ask("call ls {}").await, "done: here.txt");
+}
+
+#[tokio::test]
 async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() {
     let home = Home::new(r#"{"plugins":{"subagent":{"enabled":false},"broken":{"path":"broken.ts"}}}"#).await;
     fs::write(

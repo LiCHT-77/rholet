@@ -279,6 +279,8 @@ impl Session {
         let host = self.host.lock().unwrap().as_ref().cloned();
         if let Some(host) = host {
             let _ = host.unload(name).await;
+            // Until then the plugin thread could still run its code, which may have registered more.
+            self.forget(name);
         }
     }
 
