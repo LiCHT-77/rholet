@@ -425,9 +425,10 @@ impl Session {
     }
 
     pub async fn unload_all(&self) {
-        let names: Vec<_> = self.specs.lock().unwrap().keys().cloned().collect();
-        for name in names {
-            self.unload(&name).await;
+        // `specs` lacks the plugins that left the configuration while they ran.
+        let plugins = self.hub.read(|s| s.plugins.clone());
+        for plugin in plugins {
+            self.unload(&plugin.name).await;
         }
     }
 

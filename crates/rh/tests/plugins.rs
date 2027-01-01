@@ -1618,6 +1618,25 @@ async fn a_closed_session_connection_does_not_reach_the_one_opened_after_it() {
 }
 
 #[tokio::test]
+async fn processes_of_a_plugin_that_left_the_configuration_end_with_the_session() {
+    let command = long_sleep(7341);
+    let home = Home::new(r#"{"plugins":{"daemon":{"path":"daemon.ts"}}}"#).await;
+    let code = r#"export default async (rholet) => { await rholet.process.spawn({ shell: "COMMAND" }); }"#;
+    fs::write(
+        home.path("config/rholet/daemon.ts"),
+        code.replace("COMMAND", &command),
+    )
+    .unwrap();
+    let client = home.session().await;
+    eventually("the process runs", async || is_running(&command)).await;
+    home.configure("");
+    client.call("plugin.disable", json!({"name": "subagent"})).await;
+    let id = client.state().meta.id.clone();
+    home.ok(&["stop", id.as_str()]).await;
+    eventually("the process ends", async || !is_running(&command)).await;
+}
+
+#[tokio::test]
 async fn a_disabled_plugin_takes_its_tools_along_and_a_broken_one_only_itself() {
     let home = Home::new(r#"{"plugins":{"subagent":{"enabled":false},"broken":{"path":"broken.ts"}}}"#).await;
     fs::write(
