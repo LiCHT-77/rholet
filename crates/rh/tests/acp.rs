@@ -260,6 +260,28 @@ async fn acp_cancel_stops_the_prompt() {
 }
 
 #[tokio::test]
+async fn acp_cancel_sent_right_after_the_prompt_stops_it() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let id = acp
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "hello"}],
+            }),
+        )
+        .await;
+    acp.notify("session/cancel", json!({"sessionId": session})).await;
+
+    let response = acp.wait_response(id).await.unwrap();
+
+    assert_eq!(response["stopReason"], "cancelled");
+    assert_eq!(acp.prompt(&session, "again").await["stopReason"], "end_turn");
+}
+
+#[tokio::test]
 async fn acp_lists_loads_resumes_closes_and_deletes_sessions() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;

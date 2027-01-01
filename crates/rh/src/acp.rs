@@ -22,6 +22,7 @@ pub struct Bridge {
     endpoint: Endpoint,
     sessions: Arc<AsyncMutex<HashMap<String, Arc<SessionHandle>>>>,
     client_capabilities: Arc<Mutex<acp::ClientCapabilities>>,
+    cancels: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 struct SessionHandle {
@@ -46,6 +47,7 @@ pub async fn run(endpoint: Endpoint) -> Result<()> {
         endpoint,
         sessions: Arc::new(AsyncMutex::new(HashMap::new())),
         client_capabilities: Arc::new(Mutex::new(acp::ClientCapabilities::default())),
+        cancels: Arc::new(Mutex::new(HashMap::new())),
     };
 
     Agent
@@ -141,8 +143,12 @@ pub async fn run(endpoint: Endpoint) -> Result<()> {
                 async move |request: acp::PromptRequest, responder, connection| {
                     let bridge = bridge.clone();
                     let prompt_connection = connection.clone();
+                    let cancels = bridge.cancel_count(&request.session_id.0);
                     connection.spawn(async move {
-                        respond(responder, bridge.prompt(request, prompt_connection).await)
+                        respond(
+                            responder,
+                            bridge.prompt(request, prompt_connection, cancels).await,
+                        )
                     })?;
                     Ok(())
                 }
@@ -459,10 +465,15 @@ impl Bridge {
         &self,
         request: acp::PromptRequest,
         connection: v1::ConnectionTo<Client>,
+        cancels: u64,
     ) -> BridgeResult<acp::PromptResponse> {
         let id = request.session_id.0.as_ref();
         let (handle, _snapshot) = self.attach(id, connection.clone(), false).await?;
         let (text, images) = prompt_input(request.prompt)?;
+        // The session ignores a cancel that reaches it before the prompt.
+        if self.cancel_count(id) != cancels {
+            return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
+        }
         let result: method::PromptResult = match rpc_call(
             &handle.rpc,
             session::PROMPT,
@@ -506,8 +517,19 @@ impl Bridge {
         }
     }
 
+    fn cancel_count(&self, id: &str) -> u64 {
+        let cancels = self.cancels.lock().expect("cancels mutex poisoned");
+        cancels.get(id).copied().unwrap_or_default()
+    }
+
     async fn cancel(&self, notification: acp::CancelNotification) -> agent_client_protocol::Result<()> {
         let id = notification.session_id.0.to_string();
+        *self
+            .cancels
+            .lock()
+            .expect("cancels mutex poisoned")
+            .entry(id.clone())
+            .or_default() += 1;
         let handle = { self.sessions.lock().await.get(&id).cloned() };
         if let Some(handle) = handle {
             let _: Value = rpc_call(&handle.rpc, session::CANCEL, json!({"clear_queue": true}), &id).await?;
