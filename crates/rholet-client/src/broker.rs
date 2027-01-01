@@ -248,7 +248,10 @@ impl LocalBroker {
         for child in self.children(id).await? {
             Box::pin(self.delete(&child.meta.id)).await?;
         }
-        fs::remove_dir_all(self.paths.session_dir(id))?;
+        match fs::remove_dir_all(self.paths.session_dir(id)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         let _ = fs::remove_file(self.paths.log_file(id));
         let id = id.clone();
         self.index(move |index| index.delete(&id)).await
@@ -490,5 +493,13 @@ mod tests {
         }
         lock.publish(Path::new("/x.sock")).unwrap();
         assert_eq!(starting.await.unwrap().unwrap(), Path::new("/x.sock"));
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_files_are_gone_can_still_be_deleted() {
+        let machine = Machine::new();
+        machine.index("s", None, SessionStatus::Stopped).await;
+        machine.broker.delete(&"s".into()).await.unwrap();
+        assert_eq!(machine.broker.list().await.unwrap(), []);
     }
 }
