@@ -201,11 +201,14 @@ mod tests {
     fn lists_by_recency_and_resolves_unambiguous_prefixes() {
         let dir = tempfile::tempdir().unwrap();
         let index = Index::open(&paths(dir.path())).unwrap();
+        let error = |prefix: &str| index.resolve(prefix).unwrap_err().to_string();
+        assert_eq!(error("abc"), "no session matches \"abc\"");
         index.upsert(&row("abc1", 1)).unwrap();
+        assert!(index.resolve("").is_err());
         index.upsert(&row("abd2", 2)).unwrap();
         assert_eq!(index.list().unwrap(), [row("abd2", 2), row("abc1", 1)]);
         assert_eq!(index.resolve("ABC").unwrap().as_str(), "abc1");
-        assert!(index.resolve("ab").is_err());
+        assert_eq!(error("ab"), "\"ab\" matches more than one session");
         assert!(index.resolve("").is_err());
         assert!(index.resolve("%").is_err());
     }
@@ -256,5 +259,17 @@ mod tests {
             .append(&event)
             .unwrap();
         assert_eq!(Index::open(&paths).unwrap().list().unwrap(), [row("abc1", 7)]);
+    }
+
+    #[test]
+    fn an_index_opens_while_another_process_writes_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        Index::open(&paths).unwrap().upsert(&row("abc1", 1)).unwrap();
+        let mut writer = Connection::open(paths.index_file()).unwrap();
+        let _writing = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        assert_eq!(Index::open(&paths).unwrap().list().unwrap(), [row("abc1", 1)]);
     }
 }

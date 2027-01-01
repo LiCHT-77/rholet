@@ -69,3 +69,36 @@ pub async fn serve(listener: TcpListener, token: String, broker: LocalBroker) ->
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Endpoint;
+
+    #[tokio::test]
+    async fn only_the_whole_token_opens_the_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("c"),
+            data_dir: dir.path().join("d"),
+            state_dir: dir.path().join("s"),
+            runtime_dir: dir.path().join("r"),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve(
+            listener,
+            "aabb".into(),
+            LocalBroker::new(paths, "rh".into()),
+        ));
+        let connect = async |token: &str| {
+            let endpoint = Endpoint::remote(&url, Some(token.into()), "rh".into()).unwrap();
+            endpoint.connect().await.map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(connect("aabb").await, Ok(()));
+        for wrong in ["", "aab", "aabbb", "bbbb", "aabc"] {
+            let refused = connect(wrong).await.unwrap_err();
+            assert!(refused.contains("401"), "{wrong:?}: {refused}");
+        }
+    }
+}

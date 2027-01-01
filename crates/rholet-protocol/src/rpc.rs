@@ -199,5 +199,7 @@ mod tests {
             -32600
         );
         assert_eq!(code(r#"{"jsonrpc":"2.0","id":1}"#), -32600);
+        assert_eq!(ErrorObject::internal("x").code, -32603);
+        assert_eq!(ErrorObject::DISCONNECTED, -32003);
     }
 }

@@ -705,15 +705,186 @@ mod tests {
         validate_schema(&schema).unwrap();
         validate_content(&schema, &json!({"choice_custom": "custom"})).unwrap();
         validate_content(&schema, &json!({"choice": "a"})).unwrap();
-        assert!(
-            validate_content(&schema, &json!({}))
-                .unwrap_err()
-                .contains("choice or choice_custom")
-        );
+        for unanswered in [
+            json!({}),
+            json!({"choice": null}),
+            json!({"choice_custom": " \n"}),
+            json!({"choice": []}),
+        ] {
+            assert_eq!(
+                validate_content(&schema, &unanswered),
+                Err("content: choice or choice_custom is required".into()),
+                "{unanswered}"
+            );
+        }
     }
 
     fn property(property: Value) -> Result<(), String> {
         validate_schema(&json!({"type": "object", "properties": {"x": property}}))
+    }
+
+    fn answer(property: Value, value: Value) -> Result<(), String> {
+        validate_content(
+            &json!({"type": "object", "properties": {"x": property}}),
+            &json!({"x": value}),
+        )
+    }
+
+    #[test]
+    fn a_form_outside_the_common_subset_names_the_offending_part() {
+        let pattern = "properties.x: pattern is outside the v1/v2 common subset";
+        for (rejected, reason) in [
+            (json!({"type": "string", "pattern": "^x$"}), pattern),
+            (
+                json!({"type": "array", "items": {"anyOf": [{"const": "a", "title": "A", "pattern": "^x$"}]}}),
+                pattern,
+            ),
+            (
+                json!({"type": "string", "minItems": 1}),
+                "properties.x: unsupported key minItems",
+            ),
+            (
+                json!({"type": "string", "description": 1}),
+                "properties.x: description must be a string",
+            ),
+            (
+                json!({"type": "string", "title": "Your password"}),
+                "properties.x: form mode must not request passwords, tokens, keys, or other credentials",
+            ),
+            (
+                json!({"type": "string", "format": "ipv4"}),
+                "properties.x: format is outside the v1/v2 common subset",
+            ),
+            (
+                json!({"type": "string", "enum": []}),
+                "properties.x: enum must not be empty",
+            ),
+            (
+                json!({"type": "string", "enum": ["a"], "oneOf": [{"const": "a", "title": "A"}]}),
+                "properties.x: enum and oneOf cannot both be present",
+            ),
+            (
+                json!({"type": "boolean", "default": "yes"}),
+                "properties.x: default must be a boolean",
+            ),
+            (
+                json!({"type": "number", "default": "1"}),
+                "properties.x: default has the wrong type",
+            ),
+            (
+                json!({"type": "integer", "default": 1.5}),
+                "properties.x: default has the wrong type",
+            ),
+            (
+                json!({"type": "integer", "minimum": 0.5}),
+                "properties.x: minimum must be an integer",
+            ),
+            (
+                json!({"type": "array"}),
+                "properties.x.items: array properties need items",
+            ),
+            (
+                json!({"type": "array", "items": {"type": "string", "enum": []}}),
+                "properties.x.items: items.enum must not be empty",
+            ),
+            (
+                json!({"type": "array", "items": {"type": "string", "enum": ["a"]}, "default": ["a", "b"]}),
+                "properties.x: default contains a value outside items",
+            ),
+        ] {
+            assert_eq!(property(rejected.clone()), Err(reason.into()), "{rejected}");
+        }
+        for accepted in [
+            json!({"type": "string", "_meta": {"pattern": "^x$"}}),
+            json!({"type": "string", "format": "date-time"}),
+            json!({"type": "boolean", "default": true}),
+            json!({"type": "boolean", "default": null}),
+            json!({"type": "number", "default": 1.5, "minimum": 0.5}),
+            json!({"type": "integer", "default": 2, "minimum": 1}),
+            json!({"type": "array", "items": {"type": "string", "enum": ["a", "b"]}, "default": ["a", "b"]}),
+            json!({"type": "array", "items": {"anyOf": [{"const": "a", "title": "A"}]}, "default": ["a"]}),
+        ] {
+            assert_eq!(property(accepted.clone()), Ok(()), "{accepted}");
+        }
+    }
+
+    #[test]
+    fn items_of_a_type_other_than_string_are_rejected() {
+        assert_eq!(
+            property(json!({"type": "array", "items": {"type": 5, "enum": ["a"]}})),
+            Err("properties.x.items: items.type must be string".into())
+        );
+    }
+
+    #[test]
+    fn a_range_may_be_a_single_value_but_not_empty() {
+        let items = json!({"type": "string", "enum": ["a"]});
+        let range = |type_: &str, low: &str, high: &str, min: u64, max: u64| {
+            let mut schema = json!({"type": type_, low: min, high: max});
+            if type_ == "array" {
+                schema["items"] = items.clone();
+            }
+            property(schema)
+        };
+        for (type_, low, high) in [
+            ("string", "minLength", "maxLength"),
+            ("number", "minimum", "maximum"),
+            ("integer", "minimum", "maximum"),
+            ("array", "minItems", "maxItems"),
+        ] {
+            assert_eq!(range(type_, low, high, 1, 2), Ok(()), "{type_}");
+            assert_eq!(range(type_, low, high, 2, 2), Ok(()), "{type_}");
+            assert_eq!(
+                range(type_, low, high, 3, 2),
+                Err(format!("properties.x: {low} cannot exceed {high}"))
+            );
+        }
+    }
+
+    #[test]
+    fn answers_may_reach_their_limits_but_not_pass_them() {
+        let text = json!({"type": "string", "minLength": 2, "maxLength": 3});
+        let number = json!({"type": "number", "minimum": 0.5, "maximum": 1.5});
+        let integer = json!({"type": "integer", "minimum": -1, "maximum": 3});
+        let list = json!({"type": "array", "minItems": 2, "maxItems": 3,
+            "items": {"type": "string", "enum": ["a", "b", "c", "d"]}});
+        for (schema, accepted) in [
+            (&text, json!("日本")),
+            (&text, json!("日本語")),
+            (&number, json!(0.5)),
+            (&number, json!(1)),
+            (&number, json!(1.5)),
+            (&integer, json!(-1)),
+            (&integer, json!(3)),
+            (&list, json!(["a", "b"])),
+            (&list, json!(["a", "b", "c"])),
+        ] {
+            assert_eq!(answer(schema.clone(), accepted.clone()), Ok(()), "{accepted}");
+        }
+        for (schema, rejected, reason) in [
+            (&text, json!("日"), "must have at least 2 characters"),
+            (&text, json!("日本語で"), "must have at most 3 characters"),
+            (&number, json!(0.4), "is below its minimum"),
+            (&number, json!(1.6), "is above its maximum"),
+            (&number, json!("1"), "must be a number"),
+            (&integer, json!(-2), "is below its minimum"),
+            (&integer, json!(4), "is above its maximum"),
+            (&integer, json!(1.5), "must be an integer"),
+            (&list, json!(["a"]), "has too few items"),
+            (&list, json!(["a", "b", "c", "d"]), "has too many items"),
+            (
+                &list,
+                json!(["a", "z"]),
+                "contains a value outside the offered choices",
+            ),
+            (&list, json!(["a", 1]), "must be an array of strings"),
+        ] {
+            assert_eq!(
+                answer(schema.clone(), rejected.clone()),
+                Err(format!("content.x: {reason}")),
+                "{rejected}"
+            );
+        }
     }
 
     #[test]
@@ -745,13 +916,5 @@ mod tests {
         ] {
             assert_eq!(validate_message(question), Ok(()), "{question}");
         }
-    }
-
-    #[test]
-    fn items_of_a_type_other_than_string_are_rejected() {
-        assert_eq!(
-            property(json!({"type": "array", "items": {"type": 5, "enum": ["a"]}})),
-            Err("properties.x.items: items.type must be string".into())
-        );
     }
 }

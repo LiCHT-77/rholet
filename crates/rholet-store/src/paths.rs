@@ -150,4 +150,12 @@ mod tests {
         assert!(create_runtime_dir(dir.path()).is_err());
         assert!(create_runtime_dir(&dir.path().join("fresh")).is_ok());
     }
+
+    #[test]
+    fn an_account_file_is_named_after_the_provider_and_stays_in_its_directory() {
+        let paths = resolve(&[("HOME", "/h"), ("XDG_STATE_HOME", "/s")]);
+        let file = |provider| paths.account_file(provider);
+        assert_eq!(file("Open-AI_2.x"), Path::new("/s/rholet/Open-AI_2.x.json"));
+        assert_eq!(file("../a%é"), Path::new("/s/rholet/..%2fa%25%c3%a9.json"));
+    }
 }

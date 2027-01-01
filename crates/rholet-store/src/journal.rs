@@ -443,4 +443,59 @@ mod tests {
         assert_eq!(fold(&reopened), Some(state));
         assert!(journal.len() < before);
     }
+
+    fn notice(seq: u64) -> EventEnvelope {
+        serde_json::from_value(serde_json::json!({"seq": seq, "at": seq, "type": "notice",
+            "notice": {"id": "n", "level": "info", "source": "t", "text": "x", "created_at": 1}}))
+        .unwrap()
+    }
+
+    #[test]
+    fn events_are_paged_by_count_and_size_and_skip_a_torn_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j");
+        let mut journal = Journal::open(&path).unwrap().0;
+        assert!(journal.is_empty());
+        let mut ends = Vec::new();
+        for event in [created(), notice(2), notice(4)] {
+            journal.append(&event).unwrap();
+            ends.push(std::fs::metadata(&path).unwrap().len() as usize);
+        }
+        assert!(!journal.is_empty());
+        let mut raw = OpenOptions::new().append(true).open(&path).unwrap();
+        raw.write_all(b"{\"seq\":5,\"at").unwrap();
+
+        let page = |after: Option<EventCursor>, limit, budget| {
+            let (events, has_more, generation, reset) =
+                Journal::events_after(&path, after, limit, budget).unwrap();
+            assert_eq!((generation, reset), (0, false));
+            (events.iter().map(|e| e.seq).collect::<Vec<_>>(), has_more)
+        };
+        let all = usize::MAX;
+        assert_eq!(page(None, 3, all), (vec![1, 2, 4], false));
+        assert_eq!(page(None, 2, all), (vec![1, 2], true));
+        assert_eq!(page(Some(EventCursor::new(0, 2)), 3, all), (vec![4], false));
+        assert_eq!(page(Some(EventCursor::new(0, 4)), 3, all), (vec![], false));
+        assert_eq!(page(None, 3, 1024 + ends[2]), (vec![1, 2, 4], false));
+        assert_eq!(page(None, 3, 1024 + ends[2] - 1), (vec![1, 2], true));
+        assert_eq!(page(None, 3, 1024 + ends[1]), (vec![1, 2], true));
+        assert_eq!(page(None, 3, 0), (vec![1], true));
+
+        assert_eq!(summarize(&path).unwrap().unwrap().updated_at, 4);
+    }
+
+    #[test]
+    fn a_cursor_from_before_a_compaction_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j");
+        let mut journal = Journal::open(&path).unwrap().0;
+        journal.rewrite(&[created(), notice(2)], 3).unwrap();
+        journal.append(&notice(3)).unwrap();
+        let replay = |generation| {
+            let after = Some(EventCursor::new(generation, 2));
+            Journal::events_after(&path, after, 10, usize::MAX).unwrap()
+        };
+        assert_eq!(replay(2), (vec![created(), notice(2), notice(3)], false, 3, true));
+        assert_eq!(replay(3), (vec![notice(3)], false, 3, false));
+    }
 }

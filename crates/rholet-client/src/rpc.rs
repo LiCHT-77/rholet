@@ -200,7 +200,7 @@ mod tests {
             tokio::task::yield_now().await;
             drop(far);
         });
-        assert_eq!(result.unwrap_err().code, ErrorObject::DISCONNECTED);
+        assert_eq!(result.unwrap_err().code, -32003);
         assert_eq!(
             client.call::<Value>("x", ()).await.unwrap_err().code,
             ErrorObject::DISCONNECTED

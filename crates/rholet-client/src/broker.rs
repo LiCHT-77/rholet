@@ -449,6 +449,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_the_children_leaves_other_sessions_alone() {
+        let machine = Machine::new();
+        machine.index("child", Some("parent"), SessionStatus::Idle).await;
+        machine.index("ended", Some("parent"), SessionStatus::Idle).await;
+        machine.index("other", None, SessionStatus::Idle).await;
+        machine.run("child");
+        machine.run("other");
+        machine.broker.stop_children(&"parent".into()).await.unwrap();
+        assert!(!machine.is_running("child"));
+        assert!(machine.is_running("other"));
+    }
+
+    #[tokio::test]
     async fn a_running_session_is_not_stopped_because_a_rebuilt_index_says_so() {
         let machine = Machine::new();
         machine
@@ -490,11 +503,43 @@ mod tests {
         assert_eq!(starting.await.unwrap().unwrap(), Path::new("/x.sock"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn only_a_session_that_may_be_closing_is_tried_again() {
+        let machine = Machine::new();
+        let mut lock = machine.lock("s");
+        let id = SessionId::from("s");
+        let error = async || machine.broker.connect(&id).await.err().unwrap().to_string();
+
+        lock.publish(&machine.socket("s")).unwrap();
+        let before = Instant::now();
+        assert_eq!(error().await, "the session keeps refusing connections");
+        assert!(before.elapsed() >= Duration::from_millis(200));
+
+        lock.publish(&machine.dir.path().join("x".repeat(200))).unwrap();
+        let before = Instant::now();
+        assert!(error().await.contains("SUN_LEN"));
+        assert_eq!(before.elapsed(), Duration::ZERO);
+    }
+
     #[tokio::test]
     async fn a_session_whose_files_are_gone_can_still_be_deleted() {
         let machine = Machine::new();
         machine.index("s", None, SessionStatus::Stopped).await;
         machine.broker.delete(&"s".into()).await.unwrap();
         assert_eq!(machine.broker.list().await.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn sessions_are_started_by_prefix_and_cannot_be_attached_to_in_a_batch() {
+        let machine = Machine::new();
+        machine.index("abc1", None, SessionStatus::Idle).await;
+        machine.run("abc1");
+        let request = |method: &str| json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {"session_id": "abc"}});
+        assert_eq!(
+            ask(&machine.broker, request("sessions.start")).await,
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"session_id": "abc1"}})
+        );
+        let refused = ask(&machine.broker, json!([request("sessions.attach")])).await;
+        assert_eq!(refused[0]["error"]["code"], -32600);
     }
 }
