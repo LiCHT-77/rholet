@@ -25,6 +25,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 const CHARS_PER_TOKEN: usize = 4;
 const WAIT_SLICE: Duration = Duration::from_millis(20);
 const MAX_TIMEOUT_MS: u64 = i32::MAX as u64;
+const ANY_OBJECT: &str = "Record<string, unknown>";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,11 +218,10 @@ fn resolve_ref<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Valu
     let Some(path) = reference.strip_prefix('#') else {
         return schema;
     };
-    let mut current = root;
-    for part in path.split('/').filter(|part| !part.is_empty()) {
-        current = &current[part.replace("~1", "/").replace("~0", "~")];
+    match root.pointer(path) {
+        Some(found) => resolve_ref(found, root, depth + 1),
+        None => schema,
     }
-    resolve_ref(current, root, depth + 1)
 }
 
 fn ts_type(schema: &Value, root: &Value, depth: usize) -> String {
@@ -229,57 +229,107 @@ fn ts_type(schema: &Value, root: &Value, depth: usize) -> String {
         return "unknown".into();
     }
     let schema = resolve_ref(schema, root, 0);
+    if let Some(value) = schema.get("const") {
+        return value.to_string();
+    }
     if let Some(values) = schema["enum"].as_array() {
         return values
             .iter()
-            .map(|value| match value {
-                Value::String(text) => json!(text).to_string(),
-                other => other.to_string(),
-            })
+            .map(Value::to_string)
             .collect::<Vec<_>>()
             .join(" | ");
     }
+    let known = |ts: &String| ts != "unknown";
+    let variants = |key: &str| -> Vec<String> {
+        let variants = schema[key].as_array().into_iter().flatten();
+        variants
+            .map(|variant| ts_type(variant, root, depth + 1))
+            .collect()
+    };
+    let mut parts = variants("allOf");
     for union in ["anyOf", "oneOf"] {
-        if let Some(variants) = schema[union].as_array() {
-            return variants
-                .iter()
-                .map(|variant| ts_type(variant, root, depth + 1))
+        let variants = variants(union);
+        if variants.iter().all(known) {
+            parts.push(variants.join(" | "));
+        }
+    }
+    parts.retain(|part| !part.is_empty() && known(part));
+    let plain = ts_plain_type(schema, root, depth);
+    if known(&plain) && (parts.is_empty() || plain != ANY_OBJECT) {
+        parts.insert(0, plain);
+    }
+    match parts.len() {
+        0 => "unknown".into(),
+        1 => parts.remove(0),
+        _ => parts
+            .iter()
+            .map(|part| ts_group(part))
+            .collect::<Vec<_>>()
+            .join(" & "),
+    }
+}
+
+fn ts_group(ts: &str) -> String {
+    if ts.contains(" | ") || ts.contains(" & ") {
+        format!("({ts})")
+    } else {
+        ts.into()
+    }
+}
+
+fn ts_plain_type(schema: &Value, root: &Value, depth: usize) -> String {
+    let kind = match &schema["type"] {
+        Value::Array(kinds) => {
+            let kinds = kinds.iter().filter_map(Value::as_str);
+            return kinds
+                .map(|kind| ts_type_of_kind(kind, schema, root, depth))
                 .collect::<Vec<_>>()
                 .join(" | ");
         }
-    }
-    match schema["type"].as_str() {
-        Some("string") => "string".into(),
-        Some("number") | Some("integer") => "number".into(),
-        Some("boolean") => "boolean".into(),
-        Some("null") => "null".into(),
-        Some("array") => format!("{}[]", ts_type(&schema["items"], root, depth + 1)),
-        Some("object") => {
+        Value::String(kind) => kind.as_str(),
+        _ if schema["properties"].is_object() => "object",
+        _ if schema["items"].is_object() => "array",
+        _ => "",
+    };
+    ts_type_of_kind(kind, schema, root, depth)
+}
+
+fn ts_type_of_kind(kind: &str, schema: &Value, root: &Value, depth: usize) -> String {
+    match kind {
+        "string" | "boolean" | "null" => kind.into(),
+        "number" | "integer" => "number".into(),
+        "array" => format!("{}[]", ts_group(&ts_type(&schema["items"], root, depth + 1))),
+        "object" => {
+            let Some(properties) = schema["properties"]
+                .as_object()
+                .filter(|properties| !properties.is_empty())
+            else {
+                return ANY_OBJECT.into();
+            };
+            let required: HashSet<&str> = schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             let mut fields = Vec::new();
-            if let Some(properties) = schema["properties"].as_object() {
-                let required: HashSet<&str> = schema["required"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                for (name, property) in properties.iter().take(12) {
-                    let optional = if required.contains(name.as_str()) { "" } else { "?" };
-                    let comment = property["description"]
-                        .as_str()
-                        .map(|text| format!(" /* {} */", first_sentence(text).replace("*/", "* /")))
-                        .unwrap_or_default();
-                    fields.push(format!(
-                        "{name}{optional}: {}{comment}",
-                        ts_type(property, root, depth + 1)
-                    ));
-                }
+            for (name, property) in properties.iter().take(12) {
+                let optional = if required.contains(name.as_str()) { "" } else { "?" };
+                let key = if identifier(name) == *name {
+                    name.clone()
+                } else {
+                    json!(name).to_string()
+                };
+                let comment = property["description"]
+                    .as_str()
+                    .map(|text| format!(" /* {} */", first_sentence(text).replace("*/", "* /")))
+                    .unwrap_or_default();
+                fields.push(format!(
+                    "{key}{optional}: {}{comment}",
+                    ts_type(property, root, depth + 1)
+                ));
             }
-            if fields.is_empty() {
-                "Record<string, unknown>".into()
-            } else {
-                format!("{{ {} }}", fields.join("; "))
-            }
+            format!("{{ {} }}", fields.join("; "))
         }
         _ => "unknown".into(),
     }
@@ -1203,4 +1253,60 @@ pub async fn run(session: Arc<Session>, plugin: String, args: Value) -> OpResult
         .ok_or_else(|| PluginError::new("script must be a string"))?
         .to_owned();
     execute(session, plugin, script).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(schema: Value) -> String {
+        ts_type(&schema, &schema, 0)
+    }
+
+    #[test]
+    fn signatures_are_valid_typescript() {
+        let choice = json!({"anyOf": [{"type": "string"}, {"type": "number"}]});
+        assert_eq!(
+            ts(json!({"type": "array", "items": choice})),
+            "(string | number)[]"
+        );
+        assert_eq!(
+            ts(
+                json!({"type": "object", "properties": {"Content-Type": {"type": "string"}, "ok": {"type": "boolean"}}})
+            ),
+            r#"{ "Content-Type"?: string; ok?: boolean }"#
+        );
+    }
+
+    #[test]
+    fn signatures_understand_the_schemas_that_servers_send() {
+        assert_eq!(ts(json!({"type": ["string", "null"]})), "string | null");
+        assert_eq!(ts(json!({"const": "fast"})), r#""fast""#);
+        assert_eq!(
+            ts(json!({"properties": {"id": {"type": "string"}}, "required": ["id"]})),
+            "{ id: string }"
+        );
+        assert_eq!(
+            ts(json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
+                "anyOf": [{"required": ["id"]}, {"required": ["name"]}],
+            })),
+            "{ id?: string; name?: string }"
+        );
+        assert_eq!(
+            ts(json!({
+                "$defs": {"Port": {"type": "integer"}},
+                "allOf": [{"$ref": "#/$defs/Port"}],
+            })),
+            "number"
+        );
+        assert_eq!(
+            ts(json!({"type": "object", "properties": {
+                "from": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "to": {"$ref": "#/properties/from/anyOf/0"},
+            }})),
+            "{ from?: string | null; to?: string }"
+        );
+    }
 }
