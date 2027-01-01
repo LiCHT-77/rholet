@@ -153,9 +153,7 @@ const MAX_NOTICES: usize = 200;
 pub const MAX_LIVE_OUTPUT: usize = 64 * 1024;
 
 pub fn keep_tail(text: &mut String, max: usize) {
-    if text.len() > max {
-        text.drain(..text.ceil_char_boundary(text.len() - max));
-    }
+    text.drain(..text.ceil_char_boundary(text.len().saturating_sub(max)));
 }
 
 impl ChatMessage {
