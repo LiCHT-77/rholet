@@ -140,11 +140,19 @@ mod tests {
 
     #[test]
     fn a_character_split_across_chunks_survives() {
-        let bytes = "aあ😀b".as_bytes();
+        let bytes = "aéあ😀b".as_bytes();
         let mut stream = Utf8Stream::default();
         let mut out: String = bytes.iter().map(|b| stream.push(&[*b])).collect();
         out.push_str(&stream.finish());
-        assert_eq!(out, "aあ😀b");
+        assert_eq!(out, "aéあ😀b");
+    }
+
+    #[test]
+    fn a_complete_character_at_the_end_of_a_chunk_is_not_held_back() {
+        let mut stream = Utf8Stream::default();
+        for text in ["é", "あ", "😀"] {
+            assert_eq!(stream.push(text.as_bytes()), text);
+        }
     }
 
     #[test]

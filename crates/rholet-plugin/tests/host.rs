@@ -89,6 +89,21 @@ impl Fixture {
     }
 }
 
+async fn until_gone(pid: &str) {
+    for _ in 0..500 {
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap()
+            .stdout;
+        if state.is_empty() || state.starts_with(b"Z") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("process {pid} still runs");
+}
+
 #[tokio::test]
 async fn runs_typescript_across_modules_and_passes_config() {
     let f = Fixture::new();
@@ -97,18 +112,19 @@ async fn runs_typescript_across_modules_and_passes_config() {
         "lib.ts",
         "export enum Mood { Good = 'good' }\nexport const twice = (n: number): number => n * 2;",
     );
+    fs::create_dir(f.dir.path().join("plugin")).unwrap();
     f.write(
-        "main.ts",
+        "plugin/main.ts",
         r#"
         import { definePlugin, type Rholet } from "@rholet/sdk";
-        import { Mood, twice } from "./lib.js";
-        import data from "./data.json";
+        import { Mood, twice } from "../lib.js";
+        import data from "../data.json";
         export default definePlugin(async (rholet: Rholet) => {
           await rholet.sleep(1);
           rholet.rpc.expose("go", (n: number) => `${rholet.config.greeting} ${twice(n)} ${Mood.Good}${data.mark}`);
         });"#,
     );
-    f.load("main.ts").await.unwrap();
+    f.load("plugin/main.ts").await.unwrap();
     assert_eq!(
         f.call("main", "go", json!(21)).await.unwrap(),
         json!("hi 42 good!")
@@ -137,6 +153,89 @@ async fn load_failures_explain_themselves() {
         message("d.ts", "export default () => { throw new Error('boom') }").await,
         "boom"
     );
+}
+
+#[tokio::test]
+async fn errors_reach_plugins_with_a_name_and_the_host_as_they_were_thrown() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        r#"export default (r) => {
+          const caught = async (run) => {
+            try { await run(); } catch (e) { return [e.name, e.retryable]; }
+          };
+          r.rpc.expose("host", () => caught(() => r.fs.readText("missing")));
+          r.rpc.expose("address", () => caught(() => r.http.fetch("not an address")));
+          r.rpc.expose("offline", (url) => caught(() => r.http.fetch(url)));
+          r.rpc.expose("text", () => { throw "plain"; });
+          r.rpc.expose("recurse", () => { const down = () => down() + 1; return down(); });
+        }"#,
+    );
+    f.load("p.ts").await.unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let caught = async |method: &str, args: Value| f.call("p", method, args).await.unwrap();
+    assert_eq!(caught("host", Value::Null).await, json!(["Error", false]));
+    assert_eq!(
+        caught("address", Value::Null).await,
+        json!(["NetworkError", false])
+    );
+    assert_eq!(
+        caught("offline", json!(closed)).await,
+        json!(["NetworkError", true])
+    );
+
+    let error = f.call("p", "text", Value::Null).await.unwrap_err();
+    assert_eq!((&*error.name, &*error.message), ("Error", "plain"));
+    assert!(!error.is_abort());
+    let error = f.call("p", "recurse", Value::Null).await.unwrap_err();
+    assert!(error.message.contains("stack"), "{error}");
+}
+
+#[tokio::test]
+async fn plugins_create_read_and_remove_files() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        r#"export default (r) => r.rpc.expose("go", async () => {
+          await r.fs.mkdir("a/b");
+          await r.fs.writeText("a/b/c.txt", "hi");
+          const encoded = await r.fs.readBase64("a/b/c.txt");
+          await r.fs.remove("link");
+          await r.fs.remove("old.txt");
+          await r.fs.mkdir("a/empty");
+          return [encoded, await r.fs.list("a")];
+        })"#,
+    );
+    f.write("old.txt", "");
+    let kept = tempfile::tempdir().unwrap();
+    fs::write(kept.path().join("kept.txt"), "").unwrap();
+    std::os::unix::fs::symlink(kept.path(), f.dir.path().join("link")).unwrap();
+    f.load("p.ts").await.unwrap();
+    assert_eq!(
+        f.call("p", "go", Value::Null).await.unwrap(),
+        json!(["aGk=", [{"name": "b", "type": "directory"}, {"name": "empty", "type": "directory"}]])
+    );
+    assert!(!f.dir.path().join("old.txt").exists());
+    assert!(!f.dir.path().join("link").is_symlink());
+    assert!(kept.path().join("kept.txt").exists());
+}
+
+#[tokio::test]
+async fn a_plugin_that_fails_to_load_leaves_no_process_behind() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        r#"export default async (r) => {
+          r.process.run({ shell: "echo $$ > pid; sleep 300" }).catch(() => {});
+          while (!(await r.fs.stat("pid"))?.size) await r.sleep(5);
+          throw new Error("boom");
+        }"#,
+    );
+    assert_eq!(f.load("p.ts").await.unwrap_err().message, "boom");
+    let pid = fs::read_to_string(f.dir.path().join("pid")).unwrap();
+    until_gone(pid.trim()).await;
 }
 
 #[tokio::test]
@@ -254,26 +353,70 @@ async fn processes_report_output_exit_timeouts_and_leave_no_children() {
     assert_eq!(r["timedOut"], json!(true));
     assert!(started.elapsed() < Duration::from_secs(2));
 
-    let pid = run(json!({"shell": "sleep 61 & echo $!"})).await["stdout"]
+    let started = Instant::now();
+    let pid = run(json!({"shell": "sleep 300 & echo $!"})).await["stdout"]
         .as_str()
         .unwrap()
         .trim()
         .to_owned();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let state = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid])
-        .output()
-        .unwrap()
-        .stdout;
-    assert!(
-        state.is_empty() || state.starts_with(b"Z"),
-        "{}",
-        String::from_utf8_lossy(&state)
-    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+    until_gone(&pid).await;
 
     assert_eq!(
         f.call("p", "talk", Value::Null).await.unwrap(),
         json!(["ping", 0])
+    );
+}
+
+#[tokio::test]
+async fn a_process_that_ignores_the_request_to_stop_is_killed() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        "export default (r) => r.rpc.expose('run', (options) => r.process.run(options))",
+    );
+    f.load("p.ts").await.unwrap();
+    let options = json!({"shell": "trap '' TERM; echo on; while :; do sleep 0.1; done", "timeoutMs": 500});
+    let result = tokio::time::timeout(Duration::from_secs(20), f.call("p", "run", options))
+        .await
+        .expect("the process is killed")
+        .unwrap();
+    assert_eq!(
+        (&result["signal"], &result["timedOut"]),
+        (&json!(9), &json!(true))
+    );
+}
+
+#[tokio::test]
+async fn all_output_arrives_however_much_and_however_late_it_is_read() {
+    let f = Fixture::new();
+    f.write(
+        "p.ts",
+        r#"export default (r) => {
+          r.rpc.expose("run", (options) => r.process.run(options));
+          r.rpc.expose("late", async () => {
+            const child = await r.process.spawn({
+              shell: "i=0; while [ $i -lt 200 ]; do echo $i; i=$((i+1)); sleep 0.005; done; touch done",
+            });
+            while (!(await r.fs.stat("done"))) await r.sleep(10);
+            await r.sleep(700);
+            let text = "";
+            for (;;) {
+              const chunk = await child.read();
+              if (chunk.exit) return [text, chunk.exit.code];
+              text += chunk.text;
+            }
+          });
+        }"#,
+    );
+    f.load("p.ts").await.unwrap();
+    let numbers = |count: usize| (0..count).map(|i| format!("{i}\n")).collect::<String>();
+    let result = f.call("p", "run", json!({"shell": "seq 0 19999"})).await.unwrap();
+    assert!(result["stdout"] == numbers(20000), "{}", result["stdout"]);
+    assert_eq!(result["truncated"], json!(false));
+    assert_eq!(
+        f.call("p", "late", Value::Null).await.unwrap(),
+        json!([numbers(200), 0])
     );
 }
 
@@ -312,15 +455,60 @@ async fn http_streams_server_sent_events() {
     );
 }
 
+fn paths_in(dir: &Path) -> rholet_store::Paths {
+    rholet_store::Paths {
+        config_dir: dir.join("c"),
+        data_dir: dir.join("d"),
+        state_dir: dir.join("s"),
+        runtime_dir: dir.join("r"),
+    }
+}
+
+#[test]
+fn a_plugin_cannot_take_the_place_of_another_or_leave_the_plugin_directory() {
+    use rholet_plugin::install::{install, remove};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths_in(dir.path());
+    let source = |file: &str| {
+        let path = dir.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "export default () => {}").unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let plugin = |dir_name: &str, name: &str| {
+        source(&format!("{dir_name}/index.ts"));
+        let root = dir.path().join(dir_name);
+        fs::write(root.join("rholet.toml"), format!("name = \"{name}\"")).unwrap();
+        root.to_str().unwrap().to_owned()
+    };
+    let installed = || {
+        let entries = fs::read_dir(paths.plugins_dir()).unwrap();
+        let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+
+    install(&paths, &plugin("first", "hello")).unwrap();
+    let error = install(&paths, &source("hello.ts")).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "plugin hello is already installed; remove it first"
+    );
+    for name in ["../escaped", "", "Hello", "a b", "-a"] {
+        let error = install(&paths, &plugin("second", name)).unwrap_err();
+        assert!(error.to_string().contains("must consist of"), "{error}");
+    }
+    assert_eq!(installed(), ["hello"]);
+
+    fs::write(paths.plugins_dir().join("copied.ts"), "export default () => {}").unwrap();
+    remove(&paths, "copied").unwrap();
+    assert_eq!(installed(), ["hello"]);
+}
+
 #[test]
 fn installs_updates_and_removes_plugins_from_git_and_from_disk() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = rholet_store::Paths {
-        config_dir: dir.path().join("c"),
-        data_dir: dir.path().join("d"),
-        state_dir: dir.path().join("s"),
-        runtime_dir: dir.path().join("r"),
-    };
+    let paths = paths_in(dir.path());
     let repo = dir.path().join("repo");
     let git = |args: &[&str]| {
         let status = std::process::Command::new("git")
@@ -375,6 +563,7 @@ fn installs_updates_and_removes_plugins_from_git_and_from_disk() {
     )
     .unwrap();
     assert_eq!(version(), "3.0.0");
+    assert!(update(&paths, None).unwrap().is_empty());
     remove(&paths, "hello").unwrap();
     assert!(repo.join("index.ts").is_file());
     assert!(remove(&paths, "hello").is_err());

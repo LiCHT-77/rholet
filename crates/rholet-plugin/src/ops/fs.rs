@@ -294,6 +294,56 @@ mod tests {
     }
 
     #[test]
+    fn grep_skips_files_over_ten_mebibytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = 10 * 1024 * 1024;
+        for (name, size) in [("at.txt", limit), ("over.txt", limit + 1)] {
+            let mut text = b"needle\n".to_vec();
+            text.resize(size, b'x');
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let args = json!({"pattern": "needle", "path": ".", "ignore_case": false, "limit": 10});
+        assert_eq!(
+            call(dir.path(), "fs.grep", args).unwrap()["matches"],
+            json!([{"path": "at.txt", "line": 1, "text": "needle"}])
+        );
+    }
+
+    #[test]
+    fn a_search_nobody_waits_for_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0");
+        fs::write(&file, "x\n".repeat(5 * 1024 * 1024)).unwrap();
+        for i in 1..2000 {
+            fs::hard_link(&file, dir.path().join(i.to_string())).unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let args = json!({"pattern": "needle", "path": ".", "ignore_case": false, "limit": 1});
+        let search = super::call(dir.path(), "fs.grep", args);
+        let gave_up = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(200), search)
+                .await
+                .is_err()
+        });
+        assert!(gave_up);
+        let stopping = std::time::Instant::now();
+        drop(runtime);
+        assert!(stopping.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stat_tells_a_missing_file_from_one_it_cannot_look_at() {
+        let dir = fixture();
+        std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+        let stat = |path: &str| call(dir.path(), "fs.stat", json!({"path": path}));
+        assert_eq!(stat("missing").unwrap(), Value::Null);
+        assert!(stat("loop").unwrap_err().message.contains("loop: "));
+    }
+
+    #[test]
     fn resolve_follows_symlinks_for_files_that_do_not_exist_yet() {
         let dir = fixture();
         let outside = tempfile::tempdir().unwrap();
