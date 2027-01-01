@@ -364,7 +364,7 @@ fn declaration(tool: &CodemodeTool, full: bool) -> String {
     };
     let input = ts_type(&tool.parameters, &tool.parameters, 0);
     format!(
-        "{}{}declare function {}(input: {}): Promise<unknown>;",
+        "{}{}{}(input: {}): Promise<unknown>;",
         if description.is_empty() {
             String::new()
         } else {
@@ -375,7 +375,11 @@ fn declaration(tool: &CodemodeTool, full: bool) -> String {
         } else {
             format!("// tool name: {}\n", tool.name)
         },
-        tool.js_name,
+        if identifier(&tool.js_name) == tool.js_name {
+            format!("declare function {}", tool.js_name)
+        } else {
+            format!("tools[{}]", json!(tool.js_name))
+        },
         input
     )
 }
@@ -431,10 +435,8 @@ fn search_tools(tools: &[CodemodeTool], query: &str, limit: usize, namespace: Op
 }
 
 fn find_tool<'a>(tools: &'a [CodemodeTool], name: &str) -> Option<&'a CodemodeTool> {
-    if let Some(tool) = tools
-        .iter()
-        .find(|tool| tool.js_name == name || tool.name == name)
-    {
+    let exact = tools.iter().find(|tool| tool.name == name);
+    if let Some(tool) = exact.or_else(|| tools.iter().find(|tool| tool.js_name == name)) {
         return Some(tool);
     }
     let wanted = comparable(name);
@@ -841,7 +843,7 @@ fn apply_store_writes(session: &Session, plugin: &str, done: Option<&Done>) -> O
 }
 
 fn parse_tools(value: Value) -> Vec<CodemodeTool> {
-    value
+    let mut tools: Vec<_> = value
         .as_array()
         .into_iter()
         .flatten()
@@ -856,7 +858,14 @@ fn parse_tools(value: Value) -> Vec<CodemodeTool> {
                 parallel: tool["parallel"].as_bool().unwrap_or(false),
             }
         })
-        .collect()
+        .collect();
+    let mut taken: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+    for tool in &mut tools {
+        if tool.js_name != tool.name && !taken.insert(tool.js_name.clone()) {
+            tool.js_name.clone_from(&tool.name);
+        }
+    }
+    tools
 }
 
 async fn acquire_tool_gate(
@@ -1361,5 +1370,18 @@ mod tests {
                 "{answer}"
             );
         }
+    }
+
+    #[test]
+    fn colliding_tools_are_described_by_the_names_that_call_them() {
+        let tools = parse_tools(json!([tool("a-b", "The hyphen"), tool("a_b", "The exact")]));
+        assert_eq!(
+            api_answer(&tools, &[json!("a_b")]).unwrap(),
+            json!("The exact\n\ndeclare function a_b(input: Record<string, unknown>): Promise<unknown>;")
+        );
+        assert_eq!(
+            api_answer(&tools, &[json!("a-b")]).unwrap(),
+            json!("The hyphen\n\ntools[\"a-b\"](input: Record<string, unknown>): Promise<unknown>;")
+        );
     }
 }
