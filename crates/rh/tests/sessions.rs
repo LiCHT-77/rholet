@@ -365,14 +365,17 @@ async fn cancelling_compaction_records_an_aborted_model_request() {
 
 #[tokio::test]
 async fn stopping_kills_running_commands_and_keeps_the_history() {
+    let sleep = long_sleep(4711);
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     let id = client.session.id.clone();
     assert_eq!(client.ask("one").await, "echo: one");
-    client.prompt(r#"call bash {"command": "sleep 4711"}"#).await;
-    eventually("the command started", async || is_running("sleep 4711")).await;
+    client
+        .prompt(&r#"call bash {"command": "LONG_SLEEP"}"#.replace("LONG_SLEEP", &sleep))
+        .await;
+    eventually("the command started", async || is_running(&sleep)).await;
     home.ok(&["stop", id.as_str()]).await;
-    assert!(!is_running("sleep 4711"));
+    assert!(!is_running(&sleep));
     assert_eq!(home.json(&["list", "--json"]).await[0]["status"], "stopped");
     assert!(home.ok(&["show", id.as_str()]).await.contains("echo: one"));
     home.ok(&["rm", id.as_str()]).await;
@@ -503,11 +506,12 @@ async fn a_timed_out_command_keeps_running_and_can_be_waited_for_later() {
 
 #[tokio::test]
 async fn background_children_stay_in_the_execution_and_stop_with_it() {
+    let sleep = long_sleep(4716);
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     let answer = client
         .ask(
-            r#"call bash {"command": "(sleep 0.3; echo bg-out; sleep 4714) & echo $! > bg.pid; echo main-done", "timeout_seconds": 1}"#,
+            &r#"call bash {"command": "(sleep 0.3; echo bg-out; LONG_SLEEP) & echo $! > bg.pid; echo main-done", "timeout_seconds": 1}"#.replace("LONG_SLEEP", &sleep),
         )
         .await;
     assert!(answer.contains("main-done"));
@@ -532,10 +536,14 @@ async fn background_children_stay_in_the_execution_and_stop_with_it() {
 
 #[tokio::test]
 async fn cancelling_preserves_the_output_captured_before_the_stop() {
+    let sleep = long_sleep(4715);
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     client
-        .prompt(r#"call bash {"command": "echo partial-before-cancel; sleep 4713"}"#)
+        .prompt(
+            &r#"call bash {"command": "echo partial-before-cancel; LONG_SLEEP"}"#
+                .replace("LONG_SLEEP", &sleep),
+        )
         .await;
     client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
     eventually("the first output reached the log", async || {
@@ -557,7 +565,7 @@ async fn cancelling_preserves_the_output_captured_before_the_stop() {
         })
         .collect::<String>();
     assert!(text.contains("partial-before-cancel"), "{text}");
-    eventually("the command died", async || !is_running("sleep 4713")).await;
+    eventually("the command died", async || !is_running(&sleep)).await;
 }
 
 #[tokio::test]
@@ -593,16 +601,20 @@ async fn output_written_before_a_session_crash_is_readable_after_recovery() {
 
 #[tokio::test]
 async fn cancelling_stops_the_command_and_leaves_a_usable_conversation() {
+    let sleep = long_sleep(4712);
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     client
-        .prompt(r#"calls bash {"command": "sleep 4712"} | bash {"command": "echo never > never.txt"}"#)
+        .prompt(
+            &r#"calls bash {"command": "LONG_SLEEP"} | bash {"command": "echo never > never.txt"}"#
+                .replace("LONG_SLEEP", &sleep),
+        )
         .await;
-    eventually("the command started", async || is_running("sleep 4712")).await;
+    eventually("the command started", async || is_running(&sleep)).await;
     client.call("session.cancel", json!({})).await;
     client.until_idle().await;
     assert_eq!(client.state().last_outcome, Some(TurnOutcome::Cancelled));
-    eventually("the command died", async || !is_running("sleep 4712")).await;
+    eventually("the command died", async || !is_running(&sleep)).await;
     assert!(
         client
             .state()
