@@ -425,6 +425,9 @@ impl Connection {
         let result = serde_json::from_value(result).map_err(|e| e.to_string())?;
         if let Some(waiting) = self.waiting.lock().unwrap().remove(&id) {
             let _ = waiting.send(result);
+            for watcher in self.progress.lock().unwrap().values() {
+                watcher.alive.notify_one();
+            }
         }
         Ok(())
     }
@@ -511,8 +514,10 @@ impl Connection {
             answered: false,
         };
         let answer = handle.await_response();
-        let limit = tokio::time::sleep(timeout.saturating_mul(MAX_PROGRESS_EXTENSIONS));
+        let longest = timeout.saturating_mul(MAX_PROGRESS_EXTENSIONS);
+        let limit = tokio::time::sleep(longest);
         tokio::pin!(answer, limit);
+        let asks_user = || !self.waiting.lock().unwrap().is_empty();
         loop {
             tokio::select! {
                 answer = &mut answer => {
@@ -521,11 +526,16 @@ impl Connection {
                 }
                 () = alive.notified() => {}
                 () = tokio::time::sleep(timeout) => {
-                    if self.waiting.lock().unwrap().is_empty() {
+                    if !asks_user() {
                         return Err(ServiceError::Timeout { timeout });
                     }
                 }
-                () = &mut limit => return Err(ServiceError::Timeout { timeout }),
+                () = &mut limit => {
+                    if !asks_user() {
+                        return Err(ServiceError::Timeout { timeout });
+                    }
+                    limit.set(tokio::time::sleep(longest));
+                }
             }
         }
     }
@@ -657,4 +667,77 @@ async fn http_transport(
     let client = http::client().map_err(|e| ConnectError::Failed(e.to_string()))?;
     let client = AuthClient::new(RoutedClient(client), credentials.manager);
     Ok(StreamableHttpClientTransport::with_client(client, config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Starts a server that runs `when_ready` after the greeting and `on_line` for what follows.
+    async fn connect(when_ready: &str, on_line: &str) -> Connection {
+        let script = format!(
+            r#"
+say() {{ printf '%s\n' "$1"; }}
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) say '{{"jsonrpc":"2.0","id":'$id',"result":{{"protocolVersion":"2025-06-18","capabilities":{{}},"serverInfo":{{"name":"a","version":"1"}}}}}}' ;;
+    *'notifications/initialized'*) {when_ready} ;;
+    {on_line}
+  esac
+done"#
+        );
+        let config = json!({"command": "sh", "args": ["-c", script], "protocol_version": "2025-06-18"});
+        let features = ClientFeatures {
+            name: "test".into(),
+            version: "1".into(),
+            capabilities: json!({"elicitation": {}}),
+        };
+        let nowhere = Paths {
+            config_dir: "/nowhere".into(),
+            data_dir: "/nowhere".into(),
+            state_dir: "/nowhere".into(),
+            runtime_dir: "/nowhere".into(),
+        };
+        let config = serde_json::from_value(config).unwrap();
+        let opened = Connection::open("a", &config, features, Path::new("/"), &nowhere).await;
+        opened.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    const ASK_USER: &str = r#"say '{"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{"message":"Name?","requestedSchema":{"type":"object","properties":{}}}}'"#;
+
+    async fn asked_user(connection: &Connection) -> u64 {
+        match connection.next_event().await {
+            Some(Event::Elicitation { id, .. }) => id,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn call(timeout_ms: u64) -> Request {
+        let request = json!({"method": "tools/call", "params": {"name": "a"}, "timeout_ms": timeout_ms});
+        serde_json::from_value(request).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_has_no_limit_while_the_user_is_asked() {
+        let connection = connect(ASK_USER, "").await;
+        asked_user(&connection).await;
+        let waiting = tokio::time::timeout(Duration::from_millis(500), connection.request(call(2))).await;
+        assert!(waiting.is_err(), "{waiting:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_gets_its_whole_timeout_again_after_the_user_answered() {
+        let on_line = r#"
+    *'"tools/call"'*) call=$id ;;
+    *'"action"'*) sleep 1; say '{"jsonrpc":"2.0","id":'$call',"result":{"content":[]}}' ;;"#;
+        let connection = connect(ASK_USER, on_line).await;
+        let id = asked_user(&connection).await;
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            connection.respond(id, json!({"action": "decline"})).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(connection.request(call(2000)), answer);
+        assert!(matches!(outcome, Ok(Outcome::Result(_))), "{outcome:?}");
+    }
 }
