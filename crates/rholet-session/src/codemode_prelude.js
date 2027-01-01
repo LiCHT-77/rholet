@@ -113,7 +113,13 @@
 			Object.freeze(object);
 		}
 	})();
-	const stringify = JSON.stringify;
+	const toJson = JSON.stringify;
+	// The host reads UTF-8, which has no lone surrogates. JSON.stringify writes them as escapes.
+	const stringify = (value) => {
+		const json = toJson(value);
+		if (json === undefined || !/\\ud[89a-f]/.test(json)) return json;
+		return json.replace(/\\(?:ud[89a-f][0-9a-f]{2}|.)/g, (escape) => (escape.length === 6 ? "\\ufffd" : escape));
+	};
 	const parse = JSON.parse;
 	const promiseThen = Promise.prototype.then;
 	const ErrorCtor = Error;
@@ -427,8 +433,9 @@
 
 	// Past the output limits the script fails: done() reports the error, so catching it does not
 	// resume output, and the host ends the script.
-	function output(kind, data, mimeType) {
+	function output(kind, value, mimeType) {
 		if (finished) return;
+		const data = value.toWellFormed();
 		outputChars += data.length;
 		outputItems++;
 		if (outputChars > 16777216 || outputItems > 100000) {

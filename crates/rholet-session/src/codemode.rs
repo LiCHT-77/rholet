@@ -1290,6 +1290,25 @@ mod tests {
         ts_type(&schema, &schema, 0)
     }
 
+    fn run_script(code: &str, timeout: Duration) -> WorkerOutcome {
+        let (calls, _requests) = mpsc::unbounded_channel();
+        run_worker(WorkerConfig {
+            code: code.into(),
+            tools: Vec::new(),
+            tools_json: "[]".into(),
+            globals_json: "[]".into(),
+            store_json: "{}".into(),
+            calls,
+            cancel: CancellationToken::new(),
+            timeout,
+        })
+    }
+
+    fn shown(outcome: WorkerOutcome) -> String {
+        let result = format_result(outcome, 40_000);
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
     #[test]
     fn signatures_are_valid_typescript() {
         let choice = json!({"anyOf": [{"type": "string"}, {"type": "number"}]});
@@ -1393,6 +1412,19 @@ mod tests {
         assert_eq!(
             text,
             "ああああああああああ\n(... 980 characters omitted ...)\nああああああああああ"
+        );
+    }
+
+    #[test]
+    fn half_an_emoji_does_not_lose_the_result() {
+        let minute = Duration::from_secs(60);
+        assert!(shown(run_script("return '😀'.slice(0, 1) + 'ok'", minute)).ends_with("\n\u{fffd}ok"));
+        assert!(shown(run_script("text('😀'.slice(0, 1) + 'ok')", minute)).ends_with("\n\u{fffd}ok"));
+        assert!(shown(run_script(r"return ['\\ud83d']", minute)).ends_with(r#"["\\ud83d"]"#));
+        let outcome = run_script("store('key', '😀'.slice(0, 1))", minute);
+        assert_eq!(
+            outcome.done.unwrap().writes.unwrap(),
+            r#"[["key","\"\\ufffd\""]]"#
         );
     }
 }
