@@ -113,6 +113,15 @@ async fn run_answers_an_approval_that_was_requested_while_events_were_dropped() 
 }
 
 #[tokio::test]
+async fn new_without_a_usable_prompt_starts_no_session() {
+    let home = Home::new("").await;
+    let output = home.rh(&["new", "-"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("the prompt is empty"));
+    assert_eq!(home.json(&["list", "--json"]).await, json!([]));
+}
+
+#[tokio::test]
 async fn run_leaves_a_session_with_running_executions_alive() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let continued = home.path("continued.txt");

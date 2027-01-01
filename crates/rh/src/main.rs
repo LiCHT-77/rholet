@@ -101,6 +101,14 @@ pub fn read_text(words: &[String]) -> Result<String> {
     Ok(text.trim_end().to_owned())
 }
 
+pub fn read_prompt(words: &[String]) -> Result<String> {
+    let prompt = read_text(words)?;
+    if prompt.trim().is_empty() {
+        bail!("the prompt is empty");
+    }
+    Ok(prompt)
+}
+
 fn session_cwd(cwd: Option<PathBuf>, remote: bool) -> Result<Option<String>> {
     let cwd = match cwd {
         None if remote => return Ok(None),
@@ -180,10 +188,14 @@ async fn dispatch(args: Args, resume_token: Option<String>) -> Result<ExitCode> 
         }
         Some(Command::New { new, prompt }) => {
             let params = create(new)?;
+            let text = match prompt.as_slice() {
+                [] => None,
+                words => Some(read_prompt(words)?),
+            };
             let id = endpoint.connect().await?.create(params).await?;
-            if !prompt.is_empty() {
+            if let Some(text) = text {
                 let session = endpoint.connect().await?.attach(id.as_str()).await?;
-                sessions::send(&session, read_text(&prompt)?).await?;
+                sessions::send(&session, text).await?;
             }
             print(id)?;
         }

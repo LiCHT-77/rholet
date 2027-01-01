@@ -1,9 +1,9 @@
 use crate::{
     args::{OnApproval, Run, SessionOptions},
-    print, print_answer, read_text,
+    print, print_answer, read_prompt,
     sessions::{exit_code, send},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
     Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, Event, ExecStatus, NoticeLevel,
@@ -38,10 +38,7 @@ pub async fn run(
     args: Run,
     create: impl FnOnce(SessionOptions) -> Result<CreateParams>,
 ) -> Result<ExitCode> {
-    let prompt = read_text(&args.prompt)?;
-    if prompt.trim().is_empty() {
-        bail!("the prompt is empty");
-    }
+    let prompt = read_prompt(&args.prompt)?;
     let broker = endpoint.connect().await?;
     let model_update = args.new.model.clone();
     let effort_update = args.new.effort.clone();
