@@ -17,8 +17,6 @@
     "crates/rholet-session/src/ops.rs Session::call_sync": 29,
     "crates/rholet-session/src/server.rs handle": 33,
     "crates/rholet-session/src/turn.rs Session::generate": 22,
-    "crates/rholet-tui/src/view.rs full_form_rows": 23,
-    "crates/rholet-tui/src/view.rs transcript_window": 19,
     "plugins/anthropic/index.ts readStream": 18,
     "plugins/chatgpt/index.ts readStream": 23,
     "plugins/mcp/server.ts Server::request": 20,

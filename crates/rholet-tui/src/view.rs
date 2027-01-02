@@ -1,6 +1,6 @@
 use crate::{
     app::{APPROVAL_OPTIONS, App, Link, Overlay, filtered_models},
-    form::{Control, Form},
+    form::{Control, Field, Form},
     hyperlink::{begin_hyperlink_frame, hyperlink_marker, register_hyperlink},
     markdown::markdown_mapped,
     row::{Cache, Row},
@@ -231,6 +231,26 @@ fn notice_lines(notice: &Notice, width: usize) -> Vec<Row> {
     lines
 }
 
+fn outcome_lines(state: &SessionState, width: usize) -> Option<Vec<Row>> {
+    match &state.last_outcome {
+        _ if state.turn.is_some() => None,
+        Some(TurnOutcome::Failed { error }) => {
+            Some(styled(error, Style::new().fg(Color::Red), width, "✗ ", "  "))
+        }
+        Some(TurnOutcome::Interrupted) => Some(styled(
+            "the session process stopped during this turn",
+            Style::new().fg(Color::Red),
+            width,
+            "✗ ",
+            "  ",
+        )),
+        Some(TurnOutcome::Cancelled) if !state.messages.last().is_some_and(is_cancelled) => {
+            Some(vec![Line::styled("(cancelled)", DIM).into()])
+        }
+        _ => None,
+    }
+}
+
 enum Piece {
     Message(usize),
     Owned(Vec<Row>),
@@ -265,31 +285,7 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     for notice in notices {
         pieces.push(Piece::Owned(notice_lines(notice, width)));
     }
-    match &state.last_outcome {
-        _ if state.turn.is_some() => {}
-        Some(TurnOutcome::Failed { error }) => {
-            pieces.push(Piece::Owned(styled(
-                error,
-                Style::new().fg(Color::Red),
-                width,
-                "✗ ",
-                "  ",
-            )));
-        }
-        Some(TurnOutcome::Interrupted) => {
-            pieces.push(Piece::Owned(styled(
-                "the session process stopped during this turn",
-                Style::new().fg(Color::Red),
-                width,
-                "✗ ",
-                "  ",
-            )));
-        }
-        Some(TurnOutcome::Cancelled) if !state.messages.last().is_some_and(is_cancelled) => {
-            pieces.push(Piece::Owned(vec![Line::styled("(cancelled)", DIM).into()]));
-        }
-        _ => {}
-    }
+    pieces.extend(outcome_lines(state, width).map(Piece::Owned));
     for prompt in &state.queue {
         let text = prompt.blocks.iter().find_map(|b| match b {
             Block::Text { text } => Some(text.as_str()),
@@ -693,6 +689,111 @@ fn address_rows(address: &str, width: usize) -> Vec<Row> {
     rows
 }
 
+struct FieldRows {
+    rows: Vec<Row>,
+    /// What must stay visible while the field has the focus.
+    focus: (usize, usize),
+    cursor_row: Option<usize>,
+}
+
+fn field_rows(field: &Field, focused: bool, width: usize) -> FieldRows {
+    let marker = if focused { "❯ " } else { "  " };
+    let mut title = vec![Span::styled(
+        format!("{}{}", marker, plain(&field.title)),
+        if focused {
+            Style::new().bold()
+        } else {
+            Style::new()
+        },
+    )];
+    if field.required {
+        title.push(Span::styled(" *", Style::new().fg(Color::Yellow)));
+    }
+    let mut rows: Vec<Row> = wrap_mapped(title, width, "", "  ")
+        .into_iter()
+        .map(Row::from)
+        .collect();
+    if !field.description.is_empty() {
+        rows.extend(styled(&field.description, DIM, width, "  ", "  "));
+    }
+    let mut control_focus = None;
+    let mut cursor_row = None;
+    match &field.control {
+        Control::Text { editor, .. } => {
+            let (input, cursor) = text_input_rows(editor, width, focused);
+            cursor_row = cursor.map(|cursor| rows.len() + cursor);
+            rows.extend(input);
+        }
+        Control::Boolean { value } => rows.extend(boolean_rows(*value, focused, width)),
+        Control::Select {
+            options,
+            cursor,
+            selected,
+        } => {
+            for (option_index, option) in options.iter().enumerate() {
+                let option_start = rows.len();
+                rows.extend(
+                    wrap_mapped(
+                        choice_option_spans(
+                            option_index,
+                            &option.title,
+                            &option.description,
+                            *selected == Some(option_index),
+                            *cursor == option_index,
+                            focused,
+                            false,
+                        ),
+                        width,
+                        "  ",
+                        "    ",
+                    )
+                    .into_iter()
+                    .map(Row::from),
+                );
+                if focused && *cursor == option_index {
+                    control_focus = Some((option_start, rows.len()));
+                }
+            }
+        }
+        Control::MultiSelect {
+            options,
+            cursor,
+            selected,
+        } => {
+            for (option_index, option) in options.iter().enumerate() {
+                let option_start = rows.len();
+                rows.extend(
+                    wrap_mapped(
+                        choice_option_spans(
+                            option_index,
+                            &option.title,
+                            &option.description,
+                            selected.contains(&option_index),
+                            *cursor == option_index,
+                            focused,
+                            true,
+                        ),
+                        width,
+                        "  ",
+                        "    ",
+                    )
+                    .into_iter()
+                    .map(Row::from),
+                );
+                if focused && *cursor == option_index {
+                    control_focus = Some((option_start, rows.len()));
+                }
+            }
+        }
+    }
+    rows.push(Line::default().into());
+    FieldRows {
+        focus: control_focus.unwrap_or((0, rows.len())),
+        cursor_row,
+        rows,
+    }
+}
+
 fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: usize) -> FullFormRows {
     let mut rows = styled(&elicitation.message, Style::new().bold(), width, "", "  ");
     rows.push(Line::default().into());
@@ -708,96 +809,11 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
     for (index, field) in form.fields.iter().enumerate() {
         let focused = form.focus == index;
         let start = rows.len();
-        let marker = if focused { "❯ " } else { "  " };
-        let mut title = vec![Span::styled(
-            format!("{}{}", marker, plain(&field.title)),
-            if focused {
-                Style::new().bold()
-            } else {
-                Style::new()
-            },
-        )];
-        if field.required {
-            title.push(Span::styled(" *", Style::new().fg(Color::Yellow)));
-        }
-        rows.extend(wrap_mapped(title, width, "", "  ").into_iter().map(Row::from));
-        if !field.description.is_empty() {
-            rows.extend(styled(&field.description, DIM, width, "  ", "  "));
-        }
-        let mut control_focus = None;
-        match &field.control {
-            Control::Text { editor, .. } => {
-                let (input, cursor) = text_input_rows(editor, width, focused);
-                if let Some(cursor) = cursor {
-                    cursor_row = Some(rows.len() + cursor);
-                }
-                rows.extend(input);
-            }
-            Control::Boolean { value } => rows.extend(boolean_rows(*value, focused, width)),
-            Control::Select {
-                options,
-                cursor,
-                selected,
-            } => {
-                for (option_index, option) in options.iter().enumerate() {
-                    let option_start = rows.len();
-                    rows.extend(
-                        wrap_mapped(
-                            choice_option_spans(
-                                option_index,
-                                &option.title,
-                                &option.description,
-                                *selected == Some(option_index),
-                                *cursor == option_index,
-                                focused,
-                                false,
-                            ),
-                            width,
-                            "  ",
-                            "    ",
-                        )
-                        .into_iter()
-                        .map(Row::from),
-                    );
-                    if focused && *cursor == option_index {
-                        control_focus = Some((option_start, rows.len()));
-                    }
-                }
-            }
-            Control::MultiSelect {
-                options,
-                cursor,
-                selected,
-            } => {
-                for (option_index, option) in options.iter().enumerate() {
-                    let option_start = rows.len();
-                    rows.extend(
-                        wrap_mapped(
-                            choice_option_spans(
-                                option_index,
-                                &option.title,
-                                &option.description,
-                                selected.contains(&option_index),
-                                *cursor == option_index,
-                                focused,
-                                true,
-                            ),
-                            width,
-                            "  ",
-                            "    ",
-                        )
-                        .into_iter()
-                        .map(Row::from),
-                    );
-                    if focused && *cursor == option_index {
-                        control_focus = Some((option_start, rows.len()));
-                    }
-                }
-            }
-        }
-        rows.push(Line::default().into());
+        let shown = field_rows(field, focused, width);
+        rows.extend(shown.rows);
         if focused {
-            (focus_start, focus_end) = control_focus.unwrap_or((start, rows.len()));
+            (focus_start, focus_end) = (start + shown.focus.0, start + shown.focus.1);
+            cursor_row = shown.cursor_row.map(|row| start + row);
         }
     }
     let action_focused = form.focus == form.fields.len();
