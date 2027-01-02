@@ -300,6 +300,67 @@ fn validate_items(object: &Map<String, Value>, path: &str) -> Result<Vec<String>
     titled.ok_or_else(|| error(path, "items need enum or anyOf"))
 }
 
+fn validate_string_property(property: &Map<String, Value>, path: &str) -> Result<(), String> {
+    keys(property, STRING_KEYS, path)?;
+    let min = non_negative_u64(property, "minLength", path)?;
+    let max = non_negative_u64(property, "maxLength", path)?;
+    if min.is_some() && max.is_some() && min > max {
+        return Err(error(path, "minLength cannot exceed maxLength"));
+    }
+    if let Some(format) = string(property, "format", path)?
+        && !FORMATS.contains(&format)
+    {
+        return Err(error(path, "format is outside the v1/v2 common subset"));
+    }
+    string(property, "default", path)?;
+    validate_enum(property, path)
+}
+
+fn validate_number_property(type_: &str, property: &Map<String, Value>, path: &str) -> Result<(), String> {
+    keys(property, NUMBER_KEYS, path)?;
+    let minimum = number_value(property, "minimum", path)?;
+    let maximum = number_value(property, "maximum", path)?;
+    if minimum.is_some() && maximum.is_some() && minimum > maximum {
+        return Err(error(path, "minimum cannot exceed maximum"));
+    }
+    match (type_, property.get("default")) {
+        (_, None | Some(Value::Null)) => {}
+        ("number", Some(value)) if value.is_number() => {}
+        ("integer", Some(value)) if value.as_i64().is_some() => {}
+        _ => return Err(error(path, "default has the wrong type")),
+    }
+    Ok(())
+}
+
+fn validate_integer_bounds(property: &Map<String, Value>, path: &str) -> Result<(), String> {
+    for key in ["minimum", "maximum"] {
+        if let Some(value) = property.get(key).and_then(Value::as_f64)
+            && value.fract() != 0.0
+        {
+            return Err(error(path, format!("{key} must be an integer")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_array_property(property: &Map<String, Value>, path: &str) -> Result<(), String> {
+    keys(property, ARRAY_KEYS, path)?;
+    let min = non_negative_u64(property, "minItems", path)?;
+    let max = non_negative_u64(property, "maxItems", path)?;
+    if min.is_some() && max.is_some() && min > max {
+        return Err(error(path, "minItems cannot exceed maxItems"));
+    }
+    let default = strings(property, "default", path)?.unwrap_or_default();
+    let allowed = validate_items(property, path)?;
+    if default
+        .iter()
+        .any(|value| !allowed.iter().any(|option| option == value))
+    {
+        return Err(error(path, "default contains a value outside items"));
+    }
+    Ok(())
+}
+
 fn validate_property(name: &str, property: &Value) -> Result<(), String> {
     let path = &format!("properties.{name}");
     if secretish(name) {
@@ -318,66 +379,17 @@ fn validate_property(name: &str, property: &Value) -> Result<(), String> {
         .and_then(Value::as_str)
         .ok_or_else(|| error(path, "type is required"))?;
     match type_ {
-        "string" => {
-            keys(property, STRING_KEYS, path)?;
-            let min = non_negative_u64(property, "minLength", path)?;
-            let max = non_negative_u64(property, "maxLength", path)?;
-            if min.is_some() && max.is_some() && min > max {
-                return Err(error(path, "minLength cannot exceed maxLength"));
-            }
-            if let Some(format) = string(property, "format", path)?
-                && !FORMATS.contains(&format)
-            {
-                return Err(error(path, "format is outside the v1/v2 common subset"));
-            }
-            string(property, "default", path)?;
-            validate_enum(property, path)
-        }
-        "number" | "integer" => {
-            keys(property, NUMBER_KEYS, path)?;
-            let minimum = number_value(property, "minimum", path)?;
-            let maximum = number_value(property, "maximum", path)?;
-            if minimum.is_some() && maximum.is_some() && minimum > maximum {
-                return Err(error(path, "minimum cannot exceed maximum"));
-            }
-            match (type_, property.get("default")) {
-                (_, None | Some(Value::Null)) => {}
-                ("number", Some(value)) if value.is_number() => {}
-                ("integer", Some(value)) if value.as_i64().is_some() => {}
-                _ => return Err(error(path, "default has the wrong type")),
-            }
-            if type_ == "integer" {
-                for key in ["minimum", "maximum"] {
-                    if let Some(value) = property.get(key).and_then(Value::as_f64)
-                        && value.fract() != 0.0
-                    {
-                        return Err(error(path, format!("{key} must be an integer")));
-                    }
-                }
-            }
-            Ok(())
+        "string" => validate_string_property(property, path),
+        "number" => validate_number_property(type_, property, path),
+        "integer" => {
+            validate_number_property(type_, property, path)?;
+            validate_integer_bounds(property, path)
         }
         "boolean" => {
             keys(property, BOOLEAN_KEYS, path)?;
             boolean(property, "default", path)
         }
-        "array" => {
-            keys(property, ARRAY_KEYS, path)?;
-            let min = non_negative_u64(property, "minItems", path)?;
-            let max = non_negative_u64(property, "maxItems", path)?;
-            if min.is_some() && max.is_some() && min > max {
-                return Err(error(path, "minItems cannot exceed maxItems"));
-            }
-            let default = strings(property, "default", path)?.unwrap_or_default();
-            let allowed = validate_items(property, path)?;
-            if default
-                .iter()
-                .any(|value| !allowed.iter().any(|option| option == value))
-            {
-                return Err(error(path, "default contains a value outside items"));
-            }
-            Ok(())
-        }
+        "array" => validate_array_property(property, path),
         _ => Err(error(path, format!("unsupported type {type_}"))),
     }
 }
@@ -484,80 +496,88 @@ fn array_values(property: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
+fn validate_string_value(property: &Map<String, Value>, value: &Value, path: &str) -> Result<(), String> {
+    let text = value.as_str().ok_or_else(|| error(path, "must be a string"))?;
+    let len = text.chars().count() as u64;
+    if non_negative_u64(property, "minLength", path)?.is_some_and(|min| len < min) {
+        return Err(error(
+            path,
+            format!("must have at least {} characters", property["minLength"]),
+        ));
+    }
+    if non_negative_u64(property, "maxLength", path)?.is_some_and(|max| len > max) {
+        return Err(error(
+            path,
+            format!("must have at most {} characters", property["maxLength"]),
+        ));
+    }
+    let allowed = enum_values(property);
+    if !allowed.is_empty() && !allowed.iter().any(|option| option == text) {
+        return Err(error(path, "is not one of the offered choices"));
+    }
+    Ok(())
+}
+
+fn validate_number_value(property: &Map<String, Value>, value: &Value, path: &str) -> Result<(), String> {
+    let number = value.as_f64().ok_or_else(|| error(path, "must be a number"))?;
+    if number_value(property, "minimum", path)?.is_some_and(|min| number < min) {
+        return Err(error(path, "is below its minimum"));
+    }
+    if number_value(property, "maximum", path)?.is_some_and(|max| number > max) {
+        return Err(error(path, "is above its maximum"));
+    }
+    Ok(())
+}
+
+fn validate_integer_value(property: &Map<String, Value>, value: &Value, path: &str) -> Result<(), String> {
+    let integer = value.as_i64().ok_or_else(|| error(path, "must be an integer"))?;
+    if number_value(property, "minimum", path)?.is_some_and(|min| (integer as f64) < min) {
+        return Err(error(path, "is below its minimum"));
+    }
+    if number_value(property, "maximum", path)?.is_some_and(|max| (integer as f64) > max) {
+        return Err(error(path, "is above its maximum"));
+    }
+    Ok(())
+}
+
+fn validate_array_value(property: &Map<String, Value>, value: &Value, path: &str) -> Result<(), String> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| error(path, "must be an array of strings"))?;
+    if values.iter().any(|value| !value.is_string()) {
+        return Err(error(path, "must be an array of strings"));
+    }
+    let len = values.len() as u64;
+    if non_negative_u64(property, "minItems", path)?.is_some_and(|min| len < min) {
+        return Err(error(path, "has too few items"));
+    }
+    if non_negative_u64(property, "maxItems", path)?.is_some_and(|max| len > max) {
+        return Err(error(path, "has too many items"));
+    }
+    let allowed = array_values(property);
+    if !allowed.is_empty()
+        && values
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|value| !allowed.iter().any(|option| option == value))
+    {
+        return Err(error(path, "contains a value outside the offered choices"));
+    }
+    Ok(())
+}
+
 fn validate_value(name: &str, property: &Value, value: &Value) -> Result<(), String> {
     let path = &format!("content.{name}");
     let property = as_object(property, path)?;
     match property.get("type").and_then(Value::as_str) {
-        Some("string") => {
-            let text = value.as_str().ok_or_else(|| error(path, "must be a string"))?;
-            let len = text.chars().count() as u64;
-            if non_negative_u64(property, "minLength", path)?.is_some_and(|min| len < min) {
-                return Err(error(
-                    path,
-                    format!("must have at least {} characters", property["minLength"]),
-                ));
-            }
-            if non_negative_u64(property, "maxLength", path)?.is_some_and(|max| len > max) {
-                return Err(error(
-                    path,
-                    format!("must have at most {} characters", property["maxLength"]),
-                ));
-            }
-            let allowed = enum_values(property);
-            if !allowed.is_empty() && !allowed.iter().any(|option| option == text) {
-                return Err(error(path, "is not one of the offered choices"));
-            }
-        }
-        Some("number") => {
-            let number = value.as_f64().ok_or_else(|| error(path, "must be a number"))?;
-            if number_value(property, "minimum", path)?.is_some_and(|min| number < min) {
-                return Err(error(path, "is below its minimum"));
-            }
-            if number_value(property, "maximum", path)?.is_some_and(|max| number > max) {
-                return Err(error(path, "is above its maximum"));
-            }
-        }
-        Some("integer") => {
-            let integer = value.as_i64().ok_or_else(|| error(path, "must be an integer"))?;
-            if number_value(property, "minimum", path)?.is_some_and(|min| (integer as f64) < min) {
-                return Err(error(path, "is below its minimum"));
-            }
-            if number_value(property, "maximum", path)?.is_some_and(|max| (integer as f64) > max) {
-                return Err(error(path, "is above its maximum"));
-            }
-        }
-        Some("boolean") => {
-            if !value.is_boolean() {
-                return Err(error(path, "must be a boolean"));
-            }
-        }
-        Some("array") => {
-            let values = value
-                .as_array()
-                .ok_or_else(|| error(path, "must be an array of strings"))?;
-            if values.iter().any(|value| !value.is_string()) {
-                return Err(error(path, "must be an array of strings"));
-            }
-            let len = values.len() as u64;
-            if non_negative_u64(property, "minItems", path)?.is_some_and(|min| len < min) {
-                return Err(error(path, "has too few items"));
-            }
-            if non_negative_u64(property, "maxItems", path)?.is_some_and(|max| len > max) {
-                return Err(error(path, "has too many items"));
-            }
-            let allowed = array_values(property);
-            if !allowed.is_empty()
-                && values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|value| !allowed.iter().any(|option| option == value))
-            {
-                return Err(error(path, "contains a value outside the offered choices"));
-            }
-        }
-        _ => return Err(error(path, "has no supported schema")),
+        Some("string") => validate_string_value(property, value, path),
+        Some("number") => validate_number_value(property, value, path),
+        Some("integer") => validate_integer_value(property, value, path),
+        Some("boolean") if value.is_boolean() => Ok(()),
+        Some("boolean") => Err(error(path, "must be a boolean")),
+        Some("array") => validate_array_value(property, value, path),
+        _ => Err(error(path, "has no supported schema")),
     }
-    Ok(())
 }
 
 /// Validates accepted form content against a schema already accepted by [`validate_schema`].
