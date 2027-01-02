@@ -12,7 +12,6 @@
     "crates/rh/src/run.rs run": 40,
     "crates/rholet-session/src/codemode.rs api_answer": 17,
     "crates/rholet-session/src/codemode.rs run_worker::{closure}": 28,
-    "crates/rholet-session/src/turn.rs Session::generate": 22,
     "plugins/anthropic/index.ts readStream": 18,
     "plugins/chatgpt/index.ts readStream": 23,
     "plugins/mcp/server.ts Server::request": 20,

@@ -328,69 +328,12 @@ impl Session {
         if request.effort.is_none() {
             request.effort = self.hub.read(|s| s.meta.effort.clone());
         }
-        let mut reused_messages_json = None;
-        if live {
-            let prepared = self
-                .run_hooks_lazy(
-                    "model.prepare",
-                    || json!({"tools": request.tools.clone()}),
-                    cancel,
-                )
-                .await
-                .map_err(PluginError::new)?;
-            if let Some(mut prepared) = prepared
-                && let Some(tools) = prepared.get_mut("tools").map(Value::take)
-            {
-                request.tools = serde_json::from_value(tools)?;
-            }
-            if request.messages.is_null() {
-                let context = self
-                    .build_context_inner(cancel, turn_id.as_ref(), false, Some(&request.tools))
-                    .await?;
-                reused_messages_json = context.reused_messages_json;
-                if reused_messages_json.is_none() {
-                    if !context.value["messages"].is_array() {
-                        return Err(PluginError::new("the context plugin returned no messages"));
-                    }
-                    request.messages = context.value["messages"].clone();
-                }
-                if request.system.is_empty() {
-                    request.system = context.value["system"].as_str().unwrap_or_default().into();
-                }
-            }
-            let patched = self
-                .run_hooks_lazy(
-                    "model.before",
-                    || {
-                        let messages = if request.messages.is_null() {
-                            reused_messages_json
-                                .as_deref()
-                                .map(|json| serde_json::from_str(json).expect("the host serialized the messages"))
-                                .unwrap_or(Value::Null)
-                        } else {
-                            request.messages.clone()
-                        };
-                        json!({
-                            "model": model, "system": request.system, "messages": messages, "tools": request.tools,
-                            "max_tokens": request.max_tokens, "effort": request.effort,
-                        })
-                    },
-                    cancel,
-                )
-                .await
-                .map_err(PluginError::new)?;
-            if let Some(mut patched) = patched {
-                let messages_changed = match reused_messages_json.as_deref() {
-                    Some(json) => !serialized_json_eq(&patched["messages"], json),
-                    None => patched["messages"] != request.messages,
-                };
-                if messages_changed {
-                    reused_messages_json = None;
-                }
-                model = patched["model"].as_str().unwrap_or(&model).to_owned();
-                request = serde_json::from_value(patched.take())?;
-            }
-        }
+        let reused_messages_json = if live {
+            self.prepare_request(&mut model, &mut request, turn_id.as_ref(), cancel)
+                .await?
+        } else {
+            None
+        };
         let (provider_name, name) = model
             .split_once('/')
             .ok_or_else(|| PluginError::new(format!("{model} is not written as provider/model")))?;
@@ -423,7 +366,6 @@ impl Session {
             usage: None,
             stop_reason: None,
         };
-        let message_id = message.id.clone();
         if live {
             self.hub
                 .commit(Event::MessageStarted {
@@ -459,7 +401,7 @@ impl Session {
             self.invoke(&provider, "stream", args, cancel).await
         };
         let stream = stream.take().ok_or_else(PluginError::aborted)?;
-        let mut message = stream.message;
+        let message = stream.message;
         let telemetry = stream.telemetry;
         let error = match result {
             Ok(_) if !message.blocks.is_empty() => None,
@@ -470,6 +412,88 @@ impl Session {
             Err(e) => Some(e),
         };
         finish_model(telemetry, &message, error.as_ref());
+        self.finish_message(message, live, error)
+    }
+
+    /// Runs the hooks and builds the context. When the context reuses the messages of the session, returns
+    /// them serialized, to be sent in place of `request.messages`.
+    async fn prepare_request(
+        self: &Arc<Self>,
+        model: &mut String,
+        request: &mut GenerateRequest,
+        turn_id: Option<&TurnId>,
+        cancel: &CancellationToken,
+    ) -> OpResult<Option<String>> {
+        let mut reused_messages_json = None;
+        let prepared = self
+            .run_hooks_lazy(
+                "model.prepare",
+                || json!({"tools": request.tools.clone()}),
+                cancel,
+            )
+            .await
+            .map_err(PluginError::new)?;
+        if let Some(mut prepared) = prepared
+            && let Some(tools) = prepared.get_mut("tools").map(Value::take)
+        {
+            request.tools = serde_json::from_value(tools)?;
+        }
+        if request.messages.is_null() {
+            let context = self
+                .build_context_inner(cancel, turn_id, false, Some(&request.tools))
+                .await?;
+            reused_messages_json = context.reused_messages_json;
+            if reused_messages_json.is_none() {
+                if !context.value["messages"].is_array() {
+                    return Err(PluginError::new("the context plugin returned no messages"));
+                }
+                request.messages = context.value["messages"].clone();
+            }
+            if request.system.is_empty() {
+                request.system = context.value["system"].as_str().unwrap_or_default().into();
+            }
+        }
+        let patched = self
+            .run_hooks_lazy(
+                "model.before",
+                || {
+                    let messages = if request.messages.is_null() {
+                        reused_messages_json
+                            .as_deref()
+                            .map(|json| serde_json::from_str(json).expect("the host serialized the messages"))
+                            .unwrap_or(Value::Null)
+                    } else {
+                        request.messages.clone()
+                    };
+                    json!({
+                        "model": model, "system": request.system, "messages": messages, "tools": request.tools,
+                        "max_tokens": request.max_tokens, "effort": request.effort,
+                    })
+                },
+                cancel,
+            )
+            .await
+            .map_err(PluginError::new)?;
+        if let Some(mut patched) = patched {
+            let messages_changed = match reused_messages_json.as_deref() {
+                Some(json) => !serialized_json_eq(&patched["messages"], json),
+                None => patched["messages"] != request.messages,
+            };
+            if messages_changed {
+                reused_messages_json = None;
+            }
+            *model = patched["model"].as_str().unwrap_or(model).to_owned();
+            *request = serde_json::from_value(patched.take())?;
+        }
+        Ok(reused_messages_json)
+    }
+
+    fn finish_message(
+        &self,
+        mut message: ChatMessage,
+        live: bool,
+        error: Option<PluginError>,
+    ) -> OpResult<ChatMessage> {
         let Some(error) = error else {
             if live {
                 self.hub
@@ -488,7 +512,9 @@ impl Session {
                 message.stop_reason = Some("cancelled".into());
                 Event::MessageFinished { message }
             } else {
-                Event::MessageDiscarded { message_id }
+                Event::MessageDiscarded {
+                    message_id: message.id,
+                }
             };
             self.hub.commit(event).map_err(PluginError::new)?;
         }
