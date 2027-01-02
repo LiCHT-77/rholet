@@ -589,6 +589,11 @@ pub fn pid_is_live(pid: &str) -> bool {
     !status.is_empty() && !status.starts_with('Z')
 }
 
+/// Differs between test processes, so that `is_running` never finds the command of another run.
+pub fn long_sleep(seconds: u32) -> String {
+    format!("sleep {seconds}.{}", std::process::id())
+}
+
 pub fn is_running(pattern: &str) -> bool {
     let output = Command::new("ps")
         .args(["-eo", "stat=,args="])

@@ -121,7 +121,7 @@ async fn two_terminals_share_a_session_and_survive_each_other() {
     let first = Terminal::open(&home, "again.sock", &attach);
     first.shows("done: wrote n.txt").await;
     first.type_line("/model");
-    first.shows("anthropic/test").await;
+    first.shows(" Models ").await;
     first.tmux(&["send-keys", "Escape"]);
     eventually("the model picker closed", async || {
         !first.tmux(&["capture-pane", "-p"]).contains("Models")

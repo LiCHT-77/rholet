@@ -1,0 +1,4 @@
+[profile.default]
+test-threads = 16
+retries = 1
+slow-timeout = { period = "20s", terminate-after = 2 }

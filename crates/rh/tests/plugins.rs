@@ -121,6 +121,27 @@ async fn codemode_times_out_computing_scripts() {
 }
 
 #[tokio::test]
+async fn codemode_reports_a_timeout_during_its_own_setup_as_a_timeout() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let input = json!({"script": "// @options: {\"timeout_ms\": 1}\nreturn 1"});
+    let answer = client.ask(&format!("call codemode {input}")).await;
+    assert!(answer.contains("the script timed out after 1 ms"), "{answer}");
+}
+
+#[tokio::test]
+async fn codemode_keeps_errors_that_only_mention_an_interruption() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let input = json!({"script": "throw new Error('the transfer was interrupted')"});
+    let answer = client.ask(&format!("call codemode {input}")).await;
+    assert!(answer.contains("the transfer was interrupted"), "{answer}");
+    assert!(!answer.contains("timed out"), "{answer}");
+}
+
+#[tokio::test]
 async fn codemode_only_hides_direct_tools_but_keeps_them_scriptable() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"codemode":{"config":{"mode":"only"}}}}"#,
@@ -1107,11 +1128,15 @@ async fn config_reload_waits_for_turn_after_hooks() {
 
     let error = client.error("config.reload", json!({})).await;
     assert_eq!(error.code, -32002);
-    eventually("the turn.after hook finishes", async || {
-        home.read("after-done").is_some()
+    eventually("the reload is accepted after the turn.after hook", async || {
+        let reload = client
+            .session
+            .rpc
+            .call::<serde_json::Value>("config.reload", json!({}));
+        reload.await.is_ok()
     })
     .await;
-    client.call("config.reload", json!({})).await;
+    assert!(home.read("after-done").is_some());
 }
 
 #[tokio::test]
@@ -1664,15 +1689,19 @@ async fn a_subagent_elicitation_falls_back_to_an_opaque_label() {
 
 #[tokio::test]
 async fn cancelling_a_turn_stops_its_subagents() {
+    let sleep = long_sleep(4713);
     let home = Home::new(AUTO).await;
     let mut client = home.session().await;
     client
-        .prompt(r#"call task {"description": "wait", "prompt": "call bash {\"command\": \"sleep 4713\"}"}"#)
+        .prompt(
+            &r#"call task {"description": "wait", "prompt": "call bash {\"command\": \"LONG_SLEEP\"}"}"#
+                .replace("LONG_SLEEP", &sleep),
+        )
         .await;
-    eventually("the subagent works", async || is_running("sleep 4713")).await;
+    eventually("the subagent works", async || is_running(&sleep)).await;
     client.call("session.cancel", json!({})).await;
     client.until_idle().await;
-    eventually("the subagent stopped", async || !is_running("sleep 4713")).await;
+    eventually("the subagent stopped", async || !is_running(&sleep)).await;
 }
 
 #[tokio::test]
@@ -1715,7 +1744,7 @@ done"#;
             .any(|n| n.text.starts_with("MCP server gone is unavailable"))
     );
     home.ok(&["stop", client.session.id.as_str()]).await;
-    assert!(!is_running("server.sh"));
+    assert!(!is_running(script.to_str().unwrap()));
 }
 
 #[tokio::test]
@@ -1780,14 +1809,18 @@ async fn a_call_cut_off_by_the_token_limit_is_incomplete_and_not_run() {
 
 #[tokio::test]
 async fn subagents_end_with_their_parent() {
+    let sleep = long_sleep(4714);
     let home = Home::new(AUTO).await;
     let client = home.session().await;
     client
-        .prompt(r#"call task {"description": "wait", "prompt": "call bash {\"command\": \"sleep 4714\"}"}"#)
+        .prompt(
+            &r#"call task {"description": "wait", "prompt": "call bash {\"command\": \"LONG_SLEEP\"}"}"#
+                .replace("LONG_SLEEP", &sleep),
+        )
         .await;
-    eventually("the subagent works", async || is_running("sleep 4714")).await;
+    eventually("the subagent works", async || is_running(&sleep)).await;
     home.ok(&["stop", client.session.id.as_str()]).await;
-    eventually("the subagent stopped", async || !is_running("sleep 4714")).await;
+    eventually("the subagent stopped", async || !is_running(&sleep)).await;
     let sessions = home.json(&["list", "--json"]).await;
     assert!(
         sessions

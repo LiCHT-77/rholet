@@ -82,3 +82,10 @@ all = "warn"
 codegen-units = 1
 lto = "thin"
 strip = true
+
+[profile.mutants]
+inherits = "dev"
+debug = false
+
+[profile.mutants.package."*"]
+opt-level = 1

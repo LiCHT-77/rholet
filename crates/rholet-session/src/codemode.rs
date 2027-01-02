@@ -814,14 +814,29 @@ async fn acquire_tool_gate(
     }
 }
 
-fn host_interrupt_error(error: String, cancel: &CancellationToken, timeout: Duration) -> String {
-    if !error.contains("interrupted") {
-        return error;
+struct Limit {
+    cancel: CancellationToken,
+    deadline: Instant,
+    timeout: Duration,
+}
+
+impl Limit {
+    fn reached(&self) -> Option<String> {
+        if self.cancel.is_cancelled() {
+            Some("cancelled by the user".into())
+        } else if Instant::now() >= self.deadline {
+            Some(format!(
+                "the script timed out after {} ms",
+                self.timeout.as_millis()
+            ))
+        } else {
+            None
+        }
     }
-    if cancel.is_cancelled() {
-        "cancelled by the user".into()
-    } else {
-        format!("the script timed out after {} ms", timeout.as_millis())
+
+    fn explain(&self, error: String) -> String {
+        let interrupted = error.contains("interrupted");
+        interrupted.then(|| self.reached()).flatten().unwrap_or(error)
     }
 }
 
@@ -861,11 +876,13 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
     };
     runtime.set_memory_limit(MEMORY_LIMIT);
     runtime.set_max_stack_size(STACK_SIZE);
-    let deadline = started + timeout;
-    let interrupt_cancel = cancel.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        interrupt_cancel.is_cancelled() || Instant::now() >= deadline
-    })));
+    let limit = Rc::new(Limit {
+        cancel,
+        deadline: started + timeout,
+        timeout,
+    });
+    let interrupt = limit.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || interrupt.reached().is_some())));
     let context = match Context::full(&runtime) {
         Ok(context) => context,
         Err(error) => return fail(error_text(error)),
@@ -890,7 +907,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
             Err(error) => {
                 return WorkerOutcome {
                     done: None,
-                    error: Some(error),
+                    error: Some(limit.explain(error)),
                     output,
                     wall_time: started.elapsed(),
                 };
@@ -902,7 +919,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
             Err(error) => {
                 return WorkerOutcome {
                     done: None,
-                    error: Some(error_text(error)),
+                    error: Some(limit.explain(error_text(error))),
                     output,
                     wall_time: started.elapsed(),
                 };
@@ -911,7 +928,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
         if let Err(error) = run.call::<_, ()>((user,)).catch(&ctx) {
             return WorkerOutcome {
                 done: None,
-                error: Some(host_interrupt_error(error_text(error), &cancel, timeout)),
+                error: Some(limit.explain(error_text(error))),
                 output,
                 wall_time: started.elapsed(),
             };
@@ -928,24 +945,31 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
                     Ok(value) => js_error_text(&value),
                     Err(_) => "a queued job threw an exception".into(),
                 };
-                engine_error = Some(host_interrupt_error(text, &cancel, timeout));
+                engine_error = Some(limit.explain(text));
                 break;
             }
             for event in std::mem::take(&mut *events.borrow_mut()) {
                 match event {
                     VmEvent::Output(item) => output.push(item),
                     VmEvent::Done { ok, payload, writes } => {
-                        let interrupted = payload.as_deref().is_some_and(|payload| payload.contains("interrupted"));
-                        let payload = if !ok && interrupted && cancel.is_cancelled() {
-                            Some(json!({"name": "Error", "message": "cancelled by the user"}).to_string())
-                        } else if !ok && interrupted {
-                            Some(json!({"name": "Error", "message": format!("the script timed out after {} ms", timeout.as_millis())}).to_string())
-                        } else {
-                            payload
+                        let interrupted = !ok
+                            && payload
+                                .as_deref()
+                                .is_some_and(|payload| payload.contains("interrupted"));
+                        let payload = match limit.reached() {
+                            Some(message) if interrupted => {
+                                Some(json!({"name": "Error", "message": message}).to_string())
+                            }
+                            _ => payload,
                         };
                         done = Some(Done { ok, payload, writes });
                     }
-                    VmEvent::Call { target, id, name, args } => {
+                    VmEvent::Call {
+                        target,
+                        id,
+                        name,
+                        args,
+                    } => {
                         if target == "global" {
                             let result = execute_global(&name, args.as_deref(), &tools);
                             let (ok, payload) = match result {
@@ -954,7 +978,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
                             };
                             let none: Option<String> = None;
                             if let Err(error) = settle.call::<_, ()>((id, ok, payload, none)).catch(&ctx) {
-                                engine_error = Some(error_text(error));
+                                engine_error = Some(limit.explain(error_text(error)));
                                 break;
                             }
                             settled_global = true;
@@ -968,7 +992,8 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
                             };
                             if calls.send(request).is_err() {
                                 pending.remove(&id);
-                                engine_error = Some("the session stopped while the script was starting a tool".into());
+                                engine_error =
+                                    Some("the session stopped while the script was starting a tool".into());
                                 break;
                             }
                         }
@@ -989,18 +1014,14 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
                         break;
                     }
                     Err(error) => {
-                        engine_error = Some(error_text(error));
+                        engine_error = Some(limit.explain(error_text(error)));
                         break;
                     }
                 }
             }
-            if cancel.is_cancelled() {
-                engine_error = Some("cancelled by the user".into());
-                break;
-            }
-            if Instant::now() >= deadline {
-                cancel.cancel();
-                engine_error = Some(format!("the script timed out after {} ms", timeout.as_millis()));
+            if let Some(reason) = limit.reached() {
+                limit.cancel.cancel();
+                engine_error = Some(reason);
                 break;
             }
             match responses.recv_timeout(WAIT_SLICE) {
@@ -1012,7 +1033,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
                     };
                     let none: Option<String> = None;
                     if let Err(error) = settle.call::<_, ()>((response.id, ok, payload, none)).catch(&ctx) {
-                        engine_error = Some(error_text(error));
+                        engine_error = Some(limit.explain(error_text(error)));
                         break;
                     }
                 }
