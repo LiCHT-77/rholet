@@ -260,6 +260,7 @@ pub struct Connection {
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<ElicitResult>>>>,
     progress: Arc<Mutex<HashMap<ProgressToken, Watcher>>>,
     streams: Arc<Mutex<HashMap<RequestId, String>>>,
+    sign_in: Option<auth::SignInFollower>,
     stop: CancellationToken,
     stopped: watch::Receiver<bool>,
 }
@@ -376,14 +377,16 @@ impl Connection {
         let streams = client.streams.clone();
         let mode = lifecycle(version);
         let stop = CancellationToken::new();
-        let service = match &config.endpoint {
+        let (service, sign_in) = match &config.endpoint {
             config::Endpoint::Stdio { .. } => {
                 let transport = spawn(name, &config.endpoint, cwd)?;
-                serve_client_with_lifecycle_and_ct(client, transport, mode, stop.clone()).await?
+                let service = serve_client_with_lifecycle_and_ct(client, transport, mode, stop.clone());
+                (service.await?, None)
             }
             config::Endpoint::Http(server) => {
-                let transport = http_transport(paths, server).await?;
-                serve_client_with_lifecycle_and_ct(client, transport, mode, stop.clone()).await?
+                let (transport, sign_in) = http_transport(paths, server).await?;
+                let service = serve_client_with_lifecycle_and_ct(client, transport, mode, stop.clone());
+                (service.await?, Some(sign_in))
             }
         };
         let peer = service.peer().clone();
@@ -406,6 +409,7 @@ impl Connection {
             waiting,
             progress,
             streams,
+            sign_in,
             stop,
             stopped,
         })
@@ -440,6 +444,9 @@ impl Connection {
     }
 
     pub async fn request(&self, request: Request) -> Result<Outcome, String> {
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.follow().await.map_err(|e| format!("{e:#}"))?;
+        }
         let result = match self.list(&request).await {
             Some(result) => result,
             None => self.send(request).await.map(|r| to_json(&r)),
@@ -659,10 +666,12 @@ fn spawn(name: &str, endpoint: &config::Endpoint, cwd: &Path) -> Result<TokioChi
     Ok(transport)
 }
 
+type HttpTransport = StreamableHttpClientTransport<AuthClient<http::RoutedClient>>;
+
 async fn http_transport(
     paths: &Paths,
     server: &config::HttpEndpoint,
-) -> Result<StreamableHttpClientTransport<AuthClient<http::RoutedClient>>, ConnectError> {
+) -> Result<(HttpTransport, auth::SignInFollower), ConnectError> {
     let mut headers = HashMap::new();
     for (name, value) in &server.headers {
         if http::is_sent_anyway(name, value).map_err(ConnectError::Failed)? {
@@ -682,7 +691,12 @@ async fn http_transport(
     }
     let client = http::client().map_err(|e| ConnectError::Failed(e.to_string()))?;
     let client = AuthClient::new(http::RoutedClient(client), credentials.manager);
-    Ok(StreamableHttpClientTransport::with_client(client, config))
+    let sign_in =
+        auth::SignInFollower::new(paths, server, client.auth_manager.clone(), credentials.client_id);
+    Ok((
+        StreamableHttpClientTransport::with_client(client, config),
+        sign_in,
+    ))
 }
 
 #[cfg(test)]

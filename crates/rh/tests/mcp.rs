@@ -19,7 +19,9 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
+use tokio::time;
 
 async fn home(servers: Value) -> Home {
     let home = Home::new("").await;
@@ -155,13 +157,25 @@ async fn browse(url: &str, issuer: &str) -> reqwest::Response {
 }
 
 #[tokio::test]
-async fn a_sign_in_without_a_known_client_registers_none() {
+async fn a_sign_in_needs_a_client_that_the_authorization_server_can_know() {
     let metadata_url = "https://rholet.example.com/client.json";
-    for (auth, reads_documents, outcome) in [
-        (json!({}), false, "register one at the authorization server"),
-        (json!({}), true, "auth.client_id or auth.client_metadata_url"),
+    for (auth, reads_documents, registers, outcome) in [
+        (
+            json!({}),
+            false,
+            false,
+            "register one at the authorization server",
+        ),
+        (
+            json!({}),
+            true,
+            false,
+            "auth.client_id or auth.client_metadata_url",
+        ),
+        (json!({}), false, true, "did not register a client"),
         (
             json!({"client_metadata_url": metadata_url}),
+            false,
             false,
             "does not support auth.client_metadata_url",
         ),
@@ -175,6 +189,9 @@ async fn a_sign_in_without_a_known_client_registers_none() {
             {
                 let mut metadata: Value = serde_json::from_str(body).unwrap();
                 metadata["client_id_metadata_document_supported"] = reads_documents.into();
+                if !registers {
+                    metadata.as_object_mut().unwrap().remove("registration_endpoint");
+                }
                 *body = metadata.to_string();
             }
             answer
@@ -190,8 +207,110 @@ async fn a_sign_in_without_a_known_client_registers_none() {
             .await;
         let shown = format!("{login:?}");
         assert!(shown.contains(outcome), "{shown}");
-        assert!(stub.fetched("/register").is_empty());
+        assert_eq!(stub.fetched("/register").len(), usize::from(registers));
     }
+}
+
+/// Registers every client that asks, with a secret, and hands out tokens that expire at once.
+async fn registering_stub() -> Stub {
+    let base = Arc::new(OnceLock::<String>::new());
+    let own = base.clone();
+    let registered = AtomicUsize::new(0);
+    let stub = Stub::start(move |ask| match &*ask.path {
+        "/register" => {
+            let number = registered.fetch_add(1, Ordering::Relaxed) + 1;
+            let client = json!({
+                "client_id": format!("client-{number}"),
+                "client_secret": format!("secret-{number}"),
+                "redirect_uris": ask.body["redirect_uris"],
+            });
+            Answer::Http {
+                status: "201 Created",
+                headers: vec![("content-type", "application/json".into())],
+                body: client.to_string(),
+            }
+        }
+        "/token" => page(json!({
+            "access_token": "secret", "token_type": "Bearer", "expires_in": 1, "refresh_token": "renew",
+        })),
+        _ => guarded(ask, own.get().unwrap(), |ask| match ask.rpc() {
+            "initialize" => json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "guarded", "version": "2"},
+            })
+            .into(),
+            "tools/list" => json!({"tools": [tool("open")]}).into(),
+            "tools/call" => text("opened"),
+            _ => not_found(),
+        }),
+    })
+    .await;
+    base.set(stub.url.clone()).unwrap();
+    stub
+}
+
+/// Signs in to `stub` and returns what the page of the authorization server was asked for.
+async fn sign_in(client: &mut Client, stub: &Stub) -> HashMap<String, String> {
+    let rpc = client.session.rpc.clone();
+    let login = tokio::spawn(async move {
+        rpc.call::<Value>("session.prompt", json!({"text": "/mcp login stub"}))
+            .await
+    });
+    let elicitation = asked_user(client).await;
+    let ElicitationMode::Url { url } = &elicitation.mode else {
+        panic!("not a page: {elicitation:?}")
+    };
+    answer_user(client, &elicitation, json!({"action": "accept"})).await;
+    assert_eq!(browse(url, &stub.url).await.status(), 200);
+    login.await.unwrap().unwrap();
+    let page = reqwest::Url::parse(url).unwrap();
+    page.query_pairs().into_owned().collect()
+}
+
+#[tokio::test]
+async fn a_sign_in_registers_a_client_and_is_renewed_with_its_secret() {
+    for auth in [
+        json!({}),
+        json!({"client_metadata_url": "https://rholet.example.com/client.json"}),
+    ] {
+        let stub = registering_stub().await;
+        let home = home(json!({"stub": {"url": format!("{}/mcp", stub.url), "auth": auth}})).await;
+        let mut client = home.session().await;
+        let asked = sign_in(&mut client, &stub).await;
+        assert_eq!(asked["client_id"], "client-1");
+        let registrations = stub.fetched("/register");
+        assert_eq!(registrations.len(), 1);
+        let registration = &registrations[0].body;
+        assert_eq!(registration["client_name"], "Rholet");
+        assert_eq!(registration["redirect_uris"], json!([asked["redirect_uri"]]));
+        assert_eq!(registration["scope"], "read");
+
+        time::sleep(Duration::from_millis(1100)).await;
+        let mut second = home.session().await;
+        assert_eq!(second.ask("call mcp__stub__open {}").await, "done: opened");
+        let grants = stub.fetched("/token");
+        assert!(grants.last().unwrap().text.contains("grant_type=refresh_token"));
+        let known = format!("Basic {}", BASE64_STANDARD.encode("client-1:secret-1"));
+        for grant in &grants {
+            assert_eq!(grant.headers["authorization"], known, "{}", grant.text);
+        }
+        assert_eq!(stub.fetched("/register").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_session_goes_on_with_the_client_that_another_session_registered() {
+    let stub = registering_stub().await;
+    let home = home_with(&stub).await;
+    let mut first = home.session().await;
+    sign_in(&mut first, &stub).await;
+    let mut second = home.session().await;
+    assert_eq!(sign_in(&mut second, &stub).await["client_id"], "client-2");
+
+    time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(first.ask("call mcp__stub__open {}").await, "done: opened");
+    assert_eq!(stub.fetched("/register").len(), 2);
 }
 
 #[tokio::test]
