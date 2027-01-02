@@ -107,6 +107,13 @@ pub struct ChatMessage {
     pub stop_reason: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaKind {
+    Text,
+    Thinking,
+}
+
 impl ChatMessage {
     pub fn text(&self) -> String {
         self.blocks
@@ -117,6 +124,25 @@ impl ChatMessage {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Extends the open block, or opens a new one when the kind changes.
+    pub fn push_delta(&mut self, kind: DeltaKind, text: &str) {
+        match (kind, self.blocks.last_mut()) {
+            (DeltaKind::Text, Some(Block::Text { text: tail }))
+            | (
+                DeltaKind::Thinking,
+                Some(Block::Thinking {
+                    text: tail,
+                    provider_data: None,
+                }),
+            ) => tail.push_str(text),
+            (DeltaKind::Text, _) => self.blocks.push(Block::Text { text: text.into() }),
+            (DeltaKind::Thinking, _) => self.blocks.push(Block::Thinking {
+                text: text.into(),
+                provider_data: None,
+            }),
+        }
     }
 }
 
@@ -322,45 +348,11 @@ pub struct Notice {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SessionState {
-    #[serde(flatten)]
-    pub meta: SessionMeta,
-    pub turn: Option<TurnId>,
-    #[serde(default)]
-    pub last_turn: Option<TurnId>,
-    pub last_outcome: Option<TurnOutcome>,
-    /// Outcomes by turn, so a client can correlate a prompt with its own turn even when a
-    /// later turn has already finished.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub turn_outcomes: BTreeMap<TurnId, TurnOutcome>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persistence_error: Option<String>,
-    pub messages: Vec<ChatMessage>,
-    pub tools: Vec<ToolRun>,
-    #[serde(default)]
-    pub execs: Vec<Exec>,
-    pub approvals: Vec<Approval>,
-    #[serde(default)]
-    pub elicitations: Vec<Elicitation>,
-    pub queue: Vec<QueuedPrompt>,
-    pub notices: Vec<Notice>,
-    pub plugins: Vec<PluginInfo>,
-    pub plugin_state: BTreeMap<String, BTreeMap<String, Value>>,
-    pub usage: Usage,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Snapshot {
-    /// Sequence number of the last event folded into `state`.
-    pub seq: u64,
-    pub status: SessionStatus,
-    pub state: SessionState,
-    /// Whether older messages were omitted to keep this snapshot within the wire size limit.
-    #[serde(default)]
-    pub has_history: bool,
-    /// Pass this message id as `before` to `session.history` for the omitted older messages.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history_before: Option<MessageId>,
+pub struct ToolResult {
+    pub call_id: CallId,
+    pub name: String,
+    pub content: Vec<Block>,
+    pub is_error: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -381,12 +373,4 @@ pub enum ModelMessage {
     User { id: MessageId, blocks: Vec<Block> },
     Assistant { id: MessageId, blocks: Vec<Block> },
     Tool { results: Vec<ToolResult> },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolResult {
-    pub call_id: CallId,
-    pub name: String,
-    pub content: Vec<Block>,
-    pub is_error: bool,
 }
