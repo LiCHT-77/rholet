@@ -4,9 +4,7 @@
     "fan_out": 15,
     "propagation_cost": 0.18
   },
-  "exempt": {
-    "crates/rholet-protocol/src/event.rs Event::kind": "Names each variant of Event, one arm each."
-  },
+  "exempt": {},
   "complexity": {
     "crates/rh/src/acp.rs forward_event": 24,
     "crates/rh/src/acp.rs missed_events": 20,
@@ -16,7 +14,6 @@
     "crates/rholet-plugin/src/ops/fs.rs run": 17,
     "crates/rholet-protocol/src/elicitation.rs validate_property": 28,
     "crates/rholet-protocol/src/elicitation.rs validate_value": 20,
-    "crates/rholet-protocol/src/event.rs SessionState::apply": 48,
     "crates/rholet-session/src/codemode.rs api_answer": 17,
     "crates/rholet-session/src/codemode.rs run_worker::{closure}": 28,
     "crates/rholet-session/src/mcp.rs Session::call_mcp": 19,

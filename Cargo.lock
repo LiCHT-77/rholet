@@ -3355,6 +3355,7 @@ version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
+ "strum",
  "thiserror 2.0.24",
  "ulid",
  "url",
