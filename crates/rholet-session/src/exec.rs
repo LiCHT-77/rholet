@@ -1,6 +1,9 @@
 pub mod process;
 
-use crate::session::Session;
+use crate::{
+    args::{parse, text},
+    session::Session,
+};
 use process::ExecProcess;
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
@@ -10,7 +13,7 @@ use rholet_protocol::{
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -293,6 +296,17 @@ fn read_exact_at(file: &mut File, offset: u64, len: usize) -> std::io::Result<Ve
 }
 
 impl Session {
+    pub async fn call_exec(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
+        match op {
+            "start" => Ok(json!(self.start_exec(parse(args)?)?)),
+            "wait" => Ok(json!(self.wait_exec(parse(args)?).await?)),
+            "read" => Ok(json!(self.read_exec(parse(args)?)?)),
+            "stop" => Ok(json!(self.stop_exec(&ExecId(text(&args, "exec_id")?))?)),
+            "list" => Ok(self.list_execs()),
+            _ => Err(PluginError::new(format!("unknown operation: exec.{op}"))),
+        }
+    }
+
     pub fn recover_execs(self: &Arc<Self>) {
         let execs = self.hub.read(|state| state.execs.clone());
         for exec in execs {
@@ -604,7 +618,7 @@ impl Session {
         tracing::warn!("some execs did not stop before the session ended");
     }
 
-    pub fn list_execs(&self) -> serde_json::Value {
+    pub fn list_execs(&self) -> Value {
         let mut execs: Vec<_> = self
             .execs
             .lock()

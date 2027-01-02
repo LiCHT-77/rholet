@@ -1,13 +1,46 @@
-use crate::session::{ElicitationSlot, Session};
-use rholet_protocol::{
-    Elicitation, ElicitationAction, ElicitationId, ElicitationMode, ErrorObject, Event, RpcResult,
-    method::ElicitationParams, validate_content,
+use crate::{
+    args::text,
+    session::{ElicitationSlot, Session},
 };
-use serde_json::json;
+use rholet_plugin::{OpResult, PluginError};
+use rholet_protocol::{
+    CallId, Elicitation, ElicitationAction, ElicitationId, ElicitationMode, ErrorObject, Event, RpcResult,
+    method::ElicitationParams, normalize_url, now_ms, validate_content, validate_message, validate_schema,
+};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 impl Session {
+    pub async fn ask_elicitation(&self, args: Value) -> OpResult {
+        let message = text(&args, "message")?;
+        let mode = match (args.get("requested_schema"), args["url"].as_str()) {
+            (Some(schema), None) => {
+                validate_schema(schema).map_err(PluginError::new)?;
+                validate_message(&message).map_err(PluginError::new)?;
+                ElicitationMode::Form {
+                    requested_schema: schema.clone(),
+                }
+            }
+            (None, Some(url)) => ElicitationMode::Url {
+                url: normalize_url(url).map_err(PluginError::new)?,
+            },
+            _ => return Err(PluginError::new("either requested_schema or url is required")),
+        };
+        let elicitation = Elicitation {
+            id: ElicitationId::generate(),
+            call_id: args["call_id"].as_str().map(|id| CallId(id.into())),
+            message,
+            mode,
+            created_at: now_ms(),
+        };
+        let answer = self
+            .request_elicitation(elicitation, &self.shutdown)
+            .await
+            .map_err(PluginError::new)?;
+        Ok(json!(answer.ok_or_else(PluginError::aborted)?))
+    }
+
     pub async fn request_elicitation(
         &self,
         elicitation: Elicitation,

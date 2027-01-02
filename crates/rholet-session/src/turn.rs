@@ -1,4 +1,5 @@
 use crate::{
+    args::{parse, text},
     session::{ActiveTurn, ModelTelemetry, Session, Stream},
     telemetry::{ErrorStatus, SpanStatus, attrs, bounded_error, utf16_len},
 };
@@ -48,6 +49,72 @@ struct BuiltContext {
 }
 
 impl Session {
+    pub async fn call_turn(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
+        match op {
+            "context" => {
+                let turn = self.running_turn(&args)?;
+                self.build_context(&turn.cancel, Some(&turn.id)).await
+            }
+            "take_queued" => {
+                let turn = self.running_turn(&args)?;
+                Ok(self.take_queued(&turn.id).map_err(PluginError::new)?.into())
+            }
+            "generate" => {
+                let turn = self.running_turn(&args)?;
+                let request = parse(args["request"].clone())?;
+                Ok(json!(
+                    self.generate(request, true, Some(turn.id), &turn.cancel).await?
+                ))
+            }
+            "run_tool" => {
+                let turn = self.running_turn(&args)?;
+                Ok(json!(
+                    self.run_tool(parse(args["call"].clone())?, &turn.cancel).await?
+                ))
+            }
+            _ => Err(PluginError::new(format!("unknown operation: turn.{op}"))),
+        }
+    }
+
+    pub async fn call_model(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
+        match op {
+            "complete" => self.complete(args).await,
+            "list" => Ok(json!(self.models().await)),
+            _ => Err(PluginError::new(format!("unknown operation: model.{op}"))),
+        }
+    }
+
+    async fn complete(self: &Arc<Self>, mut args: Value) -> OpResult {
+        let turn_id = args
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(|id| TurnId(id.into()));
+        if let Some(object) = args.as_object_mut() {
+            object.remove("turn_id");
+        }
+        let (cancel, _cancel_on_drop) = if let Some(turn_id) = &turn_id {
+            (self.active_turn(turn_id)?.cancel, None)
+        } else {
+            let cancel = CancellationToken::new();
+            (cancel.clone(), Some(cancel.drop_guard()))
+        };
+        Ok(json!(self.generate(parse(args)?, false, turn_id, &cancel).await?))
+    }
+
+    pub fn active_turn(&self, id: &TurnId) -> OpResult<ActiveTurn> {
+        let turn = self.turn.lock().unwrap().clone();
+        turn.filter(|turn| &turn.id == id)
+            .ok_or_else(PluginError::aborted)
+    }
+
+    fn running_turn(&self, args: &Value) -> OpResult<ActiveTurn> {
+        let turn = self.active_turn(&TurnId(text(args, "turn_id")?))?;
+        if turn.cancel.is_cancelled() {
+            return Err(PluginError::aborted());
+        }
+        Ok(turn)
+    }
+
     pub async fn run_turns(self: Arc<Self>, resumed: Option<TurnId>) {
         if let Some(id) = resumed {
             let cancel = self.begin_turn(&id);
@@ -156,7 +223,7 @@ impl Session {
             .map(drop)
     }
 
-    pub fn take_queued(&self, turn_id: &TurnId) -> Result<usize, String> {
+    fn take_queued(&self, turn_id: &TurnId) -> Result<usize, String> {
         let queue = self.hub.read(|s| s.queue.clone());
         for prompt in &queue {
             // The message first: a crash between the two repeats a prompt instead of losing it.
@@ -180,7 +247,7 @@ impl Session {
         Ok(queue.len())
     }
 
-    pub async fn build_context(
+    async fn build_context(
         self: &Arc<Self>,
         cancel: &CancellationToken,
         turn_id: Option<&TurnId>,
@@ -243,7 +310,7 @@ impl Session {
         })
     }
 
-    pub async fn generate(
+    async fn generate(
         self: &Arc<Self>,
         mut request: GenerateRequest,
         live: bool,

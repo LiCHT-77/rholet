@@ -2,13 +2,16 @@
 
 pub mod handle;
 
-use crate::session::Session;
+use crate::{
+    args::{failed, parse},
+    session::Session,
+};
 use handle::{McpHandle, McpResource};
 use rholet_mcp::{
     AppCsp, AppHost, ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoint, ServerConfig, SignIn,
 };
 use rholet_plugin::{OpResult, PluginError};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -40,10 +43,6 @@ struct Respond {
     result: Value,
 }
 
-fn parse<T: DeserializeOwned>(args: Value) -> OpResult<T> {
-    Ok(serde_json::from_value(args)?)
-}
-
 fn http(server: &ServerConfig) -> OpResult<&HttpEndpoint> {
     match &server.endpoint {
         Endpoint::Http(server) => Ok(server),
@@ -51,10 +50,6 @@ fn http(server: &ServerConfig) -> OpResult<&HttpEndpoint> {
             "only servers with a url use sign-in; a command gets its credentials from env",
         )),
     }
-}
-
-fn failed(e: anyhow::Error) -> PluginError {
-    PluginError::new(format!("{e:#}"))
 }
 
 impl Session {

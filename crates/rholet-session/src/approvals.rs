@@ -1,11 +1,32 @@
-use crate::session::{ApprovalSlot, Session};
-use rholet_protocol::{
-    Approval, ApprovalId, Decision, ErrorObject, Event, RpcResult, method::ApprovalParams,
+use crate::{
+    args::text,
+    session::{ApprovalSlot, Session},
 };
+use rholet_plugin::{OpResult, PluginError};
+use rholet_protocol::{
+    Approval, ApprovalId, Decision, ErrorObject, Event, RpcResult, method::ApprovalParams, now_ms,
+};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 impl Session {
+    pub async fn ask_approval(&self, args: Value) -> OpResult {
+        let approval = Approval {
+            id: ApprovalId::generate(),
+            call_id: None,
+            title: text(&args, "title")?,
+            detail: args["detail"].as_str().unwrap_or_default().into(),
+            reason: args["reason"].as_str().unwrap_or_default().into(),
+            created_at: now_ms(),
+        };
+        let answer = self
+            .request_approval(approval, &self.shutdown)
+            .await
+            .map_err(PluginError::new)?;
+        Ok(json!(answer.ok_or_else(PluginError::aborted)?.decision))
+    }
+
     pub async fn request_approval(
         &self,
         approval: Approval,
