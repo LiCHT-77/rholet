@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const DEFAULT_REVOKE_RETRY_BASE_MS: u64 = 500;
+
+fn revoke_retry_base_ms() -> u64 {
+    DEFAULT_REVOKE_RETRY_BASE_MS
+}
+
 /// OpenID Connect authorization-code sign-in with PKCE and refresh tokens.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,4 +38,7 @@ pub struct OAuthSpec {
     pub authorization_params: BTreeMap<String, String>,
     #[serde(default)]
     pub usage_url: Option<String>,
+    /// Base delay before another attempt to revoke a refresh token. It is multiplied by the attempt number.
+    #[serde(default = "revoke_retry_base_ms")]
+    pub revoke_retry_base_ms: u64,
 }

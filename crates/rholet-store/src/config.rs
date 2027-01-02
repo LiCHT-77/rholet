@@ -51,6 +51,8 @@ pub struct Limits {
     pub js_memory_mb: usize,
     /// How long a plugin may run without yielding before it is interrupted.
     pub js_busy_seconds: u64,
+    /// How many bytes of events one client connection may queue before events are dropped.
+    pub event_queue_bytes: usize,
 }
 
 impl Default for Limits {
@@ -58,6 +60,7 @@ impl Default for Limits {
         Self {
             js_memory_mb: 256,
             js_busy_seconds: 10,
+            event_queue_bytes: 8 * 1024 * 1024,
         }
     }
 }

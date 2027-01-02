@@ -282,7 +282,7 @@ impl OpenAi {
 
     async fn home(&self, extra: &str) -> Home {
         let mut config = json!({
-            "plugins": {"chatgpt": {"config": {"base_url": format!("{}/v1", self.url)}}}
+            "plugins": {"chatgpt": {"config": {"base_url": format!("{}/v1", self.url), "revoke_retry_base_ms": 10}}}
         });
         if !extra.trim().is_empty() {
             merge_json(&mut config, serde_json::from_str(extra).unwrap());
@@ -912,7 +912,7 @@ async fn signing_out_insists_on_the_revocation_only_while_that_can_help() {
     let (output, visits) = logout("/auth/revoke", &[busy.clone(), busy.clone()]).await;
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(visits.len(), 3);
-    assert!(visits[2] - visits[0] >= Duration::from_millis(1500));
+    assert!(visits[2] - visits[0] >= Duration::from_millis(25));
 
     let refused = (400, json!({"error": "unsupported_token_type"}));
     for (path, faults, tries) in [

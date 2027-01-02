@@ -395,13 +395,27 @@ struct Queue {
     closed: bool,
 }
 
-#[derive(Default)]
 pub struct Outbox {
     queue: Mutex<Queue>,
     ready: Notify,
+    max_event_bytes: usize,
+}
+
+impl Default for Outbox {
+    fn default() -> Self {
+        Self::new(MAX_QUEUED_BYTES)
+    }
 }
 
 impl Outbox {
+    pub fn new(max_event_bytes: usize) -> Self {
+        Self {
+            queue: Default::default(),
+            ready: Default::default(),
+            max_event_bytes,
+        }
+    }
+
     pub fn reply(&self, line: String) {
         self.queue.lock().unwrap().lines.push_back(Line::Reply(line));
         self.ready.notify_one();
@@ -425,7 +439,7 @@ impl Outbox {
         if !queue.subscribed {
             return;
         }
-        if queue.events >= MAX_QUEUED_EVENTS || queue.event_bytes + line.len() > MAX_QUEUED_BYTES {
+        if queue.events >= MAX_QUEUED_EVENTS || queue.event_bytes + line.len() > self.max_event_bytes {
             queue.lines.retain(|l| matches!(l, Line::Reply(_)));
             (queue.events, queue.event_bytes, queue.subscribed) = (0, 0, false);
             let lagged = Message::Notification {

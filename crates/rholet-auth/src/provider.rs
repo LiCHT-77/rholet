@@ -214,7 +214,13 @@ impl OAuthProvider {
         let account = account.clone();
         let revoked = match &session {
             store::Session::SignedIn(tokens) => {
-                oauth::revoke(&account.issuer, &account.client_id, &tokens.refresh_token).await
+                oauth::revoke(
+                    &account.issuer,
+                    &account.client_id,
+                    &tokens.refresh_token,
+                    self.spec.revoke_retry_base_ms,
+                )
+                .await
             }
             store::Session::SignedOut | store::Session::ScopeDeclined => Ok(()),
         };
