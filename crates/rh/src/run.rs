@@ -1,7 +1,7 @@
 use crate::{
     args::{OnApproval, Run, SessionOptions},
-    print, print_answer, read_prompt,
     sessions::{exit_code, send},
+    stdio::{print, print_answer, read_prompt},
 };
 use anyhow::{Context, Result};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};

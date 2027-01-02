@@ -1,4 +1,4 @@
-use crate::{args::PluginCommand, print};
+use crate::{args::PluginCommand, stdio::print};
 use anyhow::{Context, Result, ensure};
 use rholet_plugin::{SDK_TYPES, catalog, install};
 use rholet_store::{Config, Paths, config::set_plugin_enabled};
