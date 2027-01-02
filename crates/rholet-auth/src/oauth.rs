@@ -7,6 +7,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{error::Error, sync::LazyLock, time::Duration};
 
+const REVOKE_ATTEMPTS: u32 = 3;
+
 static HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(concat!("rholet/", env!("CARGO_PKG_VERSION")))
@@ -148,6 +150,26 @@ pub struct Identity {
     pub subject: String,
     pub email: Option<String>,
     nonce: Option<String>,
+}
+
+/// Ends the access of a refresh token, again after failures that may pass.
+pub async fn revoke(issuer: &str, client_id: &str, refresh_token: &str) -> Result<(), Failure> {
+    let mut attempt = 1;
+    loop {
+        let revoked = async {
+            Issuer::discover(issuer)
+                .await?
+                .revoke(client_id, refresh_token)
+                .await
+        };
+        match revoked.await {
+            Err(failure) if failure.retryable && attempt < REVOKE_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(500) * attempt).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 impl Issuer {

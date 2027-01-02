@@ -1,16 +1,16 @@
 use crate::{
-    oauth::{Failure, Issuer},
+    login::Login,
+    oauth::{Failure, Issuer, revoke},
+    spec::OAuthSpec,
     store::{Account, Session, Store},
 };
 use anyhow::{Result, bail, ensure};
 use rholet_protocol::now_ms;
 use rholet_store::Paths;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
 
 /// Renewal starts early because issuers can answer the end of a token like an invalid one.
 const RENEW_BEFORE_MS: u64 = 60 * 1000;
-const REVOKE_ATTEMPTS: u32 = 3;
 
 /// How a provider signs a user in and keeps the sign-in fresh.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -18,39 +18,6 @@ const REVOKE_ATTEMPTS: u32 = 3;
 pub enum ProviderAuth {
     #[serde(rename = "oauth")]
     OAuth(OAuthSpec),
-}
-
-/// OpenID Connect authorization-code sign-in with PKCE and refresh tokens.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OAuthSpec {
-    /// Shown to the user, for example `ChatGPT`.
-    pub display_name: String,
-    pub issuer: String,
-    /// OAuth resource indicator, when the authorization server uses one.
-    #[serde(default)]
-    pub resource: Option<String>,
-    pub scope: String,
-    /// Scope without which the sign-in cannot serve provider requests.
-    #[serde(default)]
-    pub required_scope: Option<String>,
-    /// Client id registered with the authorization server ahead of time.
-    #[serde(default)]
-    pub client_id: Option<String>,
-    /// Client id asked for while the server completes a dynamic registration.
-    #[serde(default)]
-    pub registration_client_id: Option<String>,
-    /// Agent name sent while a new dynamic registration is made.
-    #[serde(default)]
-    pub agent_name_hint: Option<String>,
-    /// Authorization parameter that carries this machine's stable id.
-    #[serde(default)]
-    pub host_id_parameter: Option<String>,
-    /// Extra static authorization parameters.
-    #[serde(default)]
-    pub authorization_params: BTreeMap<String, String>,
-    #[serde(default)]
-    pub usage_url: Option<String>,
 }
 
 impl ProviderAuth {
@@ -74,9 +41,9 @@ impl ProviderAuth {
 /// One machine-wide account connection of a provider, shared by every process of the user.
 #[derive(Clone)]
 pub struct OAuthProvider {
-    pub(crate) provider: String,
-    pub(crate) spec: OAuthSpec,
-    pub(crate) store: Store,
+    provider: String,
+    spec: OAuthSpec,
+    store: Store,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,6 +75,26 @@ impl AccessError {
     }
 }
 
+/// Why the stored tokens give no access.
+enum NoAccess {
+    Renew,
+    SignedOut,
+    ScopeDeclined,
+}
+
+fn stored_access(account: &Account) -> Result<Access, NoAccess> {
+    match &account.session {
+        Session::SignedOut => Err(NoAccess::SignedOut),
+        Session::ScopeDeclined => Err(NoAccess::ScopeDeclined),
+        Session::SignedIn(tokens) if !tokens.expired_at(now_ms() + RENEW_BEFORE_MS) => Ok(Access {
+            id: account.subject.clone(),
+            client_id: account.client_id.clone(),
+            token: tokens.access_token.clone(),
+        }),
+        Session::SignedIn(_) => Err(NoAccess::Renew),
+    }
+}
+
 impl OAuthProvider {
     fn signed_out(&self) -> AccessError {
         AccessError::SignedOut {
@@ -133,59 +120,30 @@ impl OAuthProvider {
     pub fn spec(&self) -> &OAuthSpec {
         &self.spec
     }
-}
 
-enum AccountAccess {
-    Ready(Access),
-    Renew,
-    SignedOut,
-    ScopeDeclined,
-}
-
-impl Account {
-    fn access(&self) -> AccountAccess {
-        match &self.session {
-            Session::SignedOut => AccountAccess::SignedOut,
-            Session::ScopeDeclined => AccountAccess::ScopeDeclined,
-            Session::SignedIn(tokens) if !tokens.expired_at(now_ms() + RENEW_BEFORE_MS) => {
-                AccountAccess::Ready(Access {
-                    id: self.subject.clone(),
-                    client_id: self.client_id.clone(),
-                    token: tokens.access_token.clone(),
-                })
-            }
-            Session::SignedIn(_) => AccountAccess::Renew,
-        }
-    }
-}
-
-impl OAuthProvider {
-    fn account_access(&self, account: &Account) -> Result<Access, AccountAccess> {
-        match account.access() {
-            AccountAccess::Ready(access) => Ok(access),
-            other => Err(other),
-        }
+    /// Starts a sign-in. `another` connects a new account instead of a known one.
+    pub async fn login(&self, issuer: Option<&str>, another: bool) -> Result<Login> {
+        Login::start(&self.provider, &self.spec, &self.store, issuer, another).await
     }
 
-    fn access_error(&self, state: AccountAccess) -> AccessError {
+    fn access_error(&self, state: NoAccess) -> AccessError {
         match state {
-            AccountAccess::Ready(_) => unreachable!(),
-            AccountAccess::Renew => self.renewal(Failure {
+            NoAccess::Renew => self.renewal(Failure {
                 code: None,
                 message: "the token has already expired".into(),
                 retryable: false,
             }),
-            AccountAccess::SignedOut => self.signed_out(),
-            AccountAccess::ScopeDeclined => self.scope_declined(),
+            NoAccess::SignedOut => self.signed_out(),
+            NoAccess::ScopeDeclined => self.scope_declined(),
         }
     }
 
     pub async fn access(&self) -> Result<Access, AccessError> {
         let host = self.store.read().map_err(AccessError::Store)?;
         let account = host.and_then(|h| h.account).ok_or_else(|| self.signed_out())?;
-        match self.account_access(&account) {
+        match stored_access(&account) {
             Ok(access) => return Ok(access),
-            Err(AccountAccess::Renew) => {}
+            Err(NoAccess::Renew) => {}
             Err(state) => return Err(self.access_error(state)),
         }
         let this = self.clone();
@@ -200,9 +158,9 @@ impl OAuthProvider {
         let Some(account) = store.host.account.as_mut() else {
             return Err(self.signed_out());
         };
-        match self.account_access(account) {
+        match stored_access(account) {
             Ok(access) => return Ok(access),
-            Err(AccountAccess::Renew) => {}
+            Err(NoAccess::Renew) => {}
             Err(state) => return Err(self.access_error(state)),
         }
         let Session::SignedIn(tokens) = &account.session else {
@@ -222,20 +180,20 @@ impl OAuthProvider {
             Err(failure) if failure.ends_session() => Session::SignedOut,
             Err(failure) => return Err(self.renewal(failure)),
         };
-        let access = match self.account_access(account) {
-            Err(AccountAccess::Renew) => match &account.session {
+        let access = match stored_access(account) {
+            Err(NoAccess::Renew) => match &account.session {
                 Session::SignedIn(tokens) if !tokens.expired_at(now_ms()) => Ok(Access {
                     id: account.subject.clone(),
                     client_id: account.client_id.clone(),
                     token: tokens.access_token.clone(),
                 }),
-                _ => Err(AccountAccess::Renew),
+                _ => Err(NoAccess::Renew),
             },
             access => access,
         };
         store.save().map_err(AccessError::Store)?;
         access.map_err(|state| match state {
-            AccountAccess::Renew => self.renewal(Failure {
+            NoAccess::Renew => self.renewal(Failure {
                 code: None,
                 message: "the new token has already expired".into(),
                 retryable: false,
@@ -253,7 +211,9 @@ impl OAuthProvider {
         let session = std::mem::replace(&mut account.session, Session::SignedOut);
         let account = account.clone();
         let revoked = match &session {
-            Session::SignedIn(tokens) => self.revoke(&account, &tokens.refresh_token).await,
+            Session::SignedIn(tokens) => {
+                revoke(&account.issuer, &account.client_id, &tokens.refresh_token).await
+            }
             Session::SignedOut | Session::ScopeDeclined => Ok(()),
         };
         store.save()?;
@@ -266,24 +226,5 @@ impl OAuthProvider {
             );
         }
         Ok(matches!(session, Session::SignedIn(_)))
-    }
-
-    pub(crate) async fn revoke(&self, account: &Account, refresh_token: &str) -> Result<(), Failure> {
-        let mut attempt = 1;
-        loop {
-            let revoked = async {
-                Issuer::discover(&account.issuer)
-                    .await?
-                    .revoke(&account.client_id, refresh_token)
-                    .await
-            };
-            match revoked.await {
-                Err(failure) if failure.retryable && attempt < REVOKE_ATTEMPTS => {
-                    tokio::time::sleep(Duration::from_millis(500) * attempt).await;
-                    attempt += 1;
-                }
-                result => return result,
-            }
-        }
     }
 }

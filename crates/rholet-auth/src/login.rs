@@ -1,7 +1,7 @@
 use crate::{
-    oauth::Issuer,
-    provider::OAuthProvider,
-    store::{Account, Registration, Session},
+    oauth::{Issuer, revoke},
+    spec::OAuthSpec,
+    store::{Account, Registration, Session, Store},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
@@ -18,6 +18,17 @@ use uuid::Uuid;
 const PORT: u16 = 1455;
 const CALLBACK: &str = "/auth/callback";
 const MAX_REQUEST: usize = 64 * 1024;
+const RESERVED: &[&str] = &[
+    "response_type",
+    "redirect_uri",
+    "resource",
+    "scope",
+    "state",
+    "nonce",
+    "code_challenge",
+    "code_challenge_method",
+    "client_id",
+];
 
 enum Client {
     New,
@@ -37,7 +48,9 @@ impl Client {
 
 /// A sign-in that waits for the user to finish it in a browser.
 pub struct Login {
-    provider: OAuthProvider,
+    provider: String,
+    spec: OAuthSpec,
+    store: Store,
     issuer: Issuer,
     client: Client,
     listener: TcpListener,
@@ -78,16 +91,72 @@ async fn respond(mut stream: TcpStream, status: &str, text: &str) {
     let _ = stream.shutdown().await;
 }
 
-impl OAuthProvider {
-    /// Starts a sign-in. `another` connects a new account instead of a known one.
-    pub async fn login(&self, issuer: Option<&str>, another: bool) -> Result<Login> {
-        let issuer = issuer.unwrap_or(&self.spec.issuer);
+/// Completes `params` with what the provider and the known account ask for.
+fn authorization_params(
+    spec: &OAuthSpec,
+    client: &Client,
+    host_id: String,
+    mut params: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>> {
+    for key in spec.authorization_params.keys() {
+        ensure!(
+            !RESERVED.contains(&key.as_str()) && Some(key) != spec.host_id_parameter.as_ref(),
+            "authorization_params.{key} is reserved"
+        );
+    }
+    if let Some(resource) = &spec.resource {
+        params.push(("resource".into(), resource.clone()));
+    }
+    if let Some(parameter) = &spec.host_id_parameter {
+        params.push((parameter.clone(), host_id));
+    }
+    params.extend(spec.authorization_params.clone());
+    let registered = spec
+        .client_id
+        .as_deref()
+        .or(spec.registration_client_id.as_deref())
+        .expect("the client was validated");
+    params.push(("client_id".into(), client.id().unwrap_or(registered).to_owned()));
+    let mut suggest = |key: &str, value: &str| {
+        if !spec.authorization_params.contains_key(key) {
+            params.push((key.into(), value.into()));
+        }
+    };
+    match client {
+        Client::New => {
+            if let Some(hint) = &spec.agent_name_hint {
+                suggest("agent_name_hint", hint);
+            }
+        }
+        Client::Pending(_) => {}
+        Client::Known(account) => {
+            if let Some(email) = &account.email {
+                suggest("login_hint", email);
+            }
+            if matches!(account.session, Session::ScopeDeclined) {
+                suggest("prompt", "consent");
+            }
+        }
+    }
+    Ok(params)
+}
+
+impl Login {
+    /// `another` connects a new account instead of a known one.
+    pub async fn start(
+        provider: &str,
+        spec: &OAuthSpec,
+        store: &Store,
+        issuer: Option<&str>,
+        another: bool,
+    ) -> Result<Self> {
+        let issuer = issuer.unwrap_or(&spec.issuer);
         let host = {
-            let store = self.store.lock().await?;
+            let store = store.lock().await?;
             store.save()?;
             store.host.clone()
         };
-        let static_client = self.spec.client_id.as_deref();
+        let static_client = spec.client_id.as_deref();
         let same_client = |client_id: &str| static_client.is_none_or(|expected| expected == client_id);
         let pending = host
             .pending
@@ -104,12 +173,6 @@ impl OAuthProvider {
         let issuer = Issuer::discover(issuer)
             .await
             .context("cannot reach the sign-in service")?;
-        Login::start(self.clone(), issuer, host.id, client).await
-    }
-}
-
-impl Login {
-    async fn start(provider: OAuthProvider, issuer: Issuer, host_id: String, client: Client) -> Result<Self> {
         let listener = match TcpListener::bind(("127.0.0.1", PORT)).await {
             Ok(listener) => listener,
             Err(_) => TcpListener::bind("127.0.0.1:0")
@@ -120,71 +183,25 @@ impl Login {
         let (state, nonce, verifier) = (secret(), secret(), secret());
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes());
         let challenge = BASE64_URL_SAFE_NO_PAD.encode(digest);
-        let spec = &provider.spec;
-        const RESERVED: &[&str] = &[
-            "response_type",
-            "redirect_uri",
-            "resource",
-            "scope",
-            "state",
-            "nonce",
-            "code_challenge",
-            "code_challenge_method",
-            "client_id",
-        ];
-        for key in spec.authorization_params.keys() {
-            ensure!(
-                !RESERVED.contains(&key.as_str()) && Some(key) != spec.host_id_parameter.as_ref(),
-                "authorization_params.{key} is reserved"
-            );
-        }
-        let mut params = vec![
-            ("response_type".into(), "code".into()),
-            ("redirect_uri".into(), redirect_uri.clone()),
-            ("scope".into(), spec.scope.clone()),
-            ("state".into(), state.clone()),
-            ("nonce".into(), nonce.clone()),
-            ("code_challenge".into(), challenge),
-            ("code_challenge_method".into(), "S256".into()),
-        ];
-        if let Some(resource) = &spec.resource {
-            params.push(("resource".into(), resource.clone()));
-        }
-        if let Some(parameter) = &spec.host_id_parameter {
-            params.push((parameter.clone(), host_id));
-        }
-        params.extend(spec.authorization_params.clone());
-        let registered = spec
-            .client_id
-            .as_deref()
-            .or(spec.registration_client_id.as_deref())
-            .expect("the client was validated");
-        params.push(("client_id".into(), client.id().unwrap_or(registered).to_owned()));
-        match &client {
-            Client::New => {
-                if let Some(hint) = &spec.agent_name_hint
-                    && !spec.authorization_params.contains_key("agent_name_hint")
-                {
-                    params.push(("agent_name_hint".into(), hint.clone()));
-                }
-            }
-            Client::Pending(_) => {}
-            Client::Known(account) => {
-                if let Some(email) = &account.email
-                    && !spec.authorization_params.contains_key("login_hint")
-                {
-                    params.push(("login_hint".into(), email.clone()));
-                }
-                if matches!(account.session, Session::ScopeDeclined)
-                    && !spec.authorization_params.contains_key("prompt")
-                {
-                    params.push(("prompt".into(), "consent".into()));
-                }
-            }
-        }
+        let params = authorization_params(
+            spec,
+            &client,
+            host.id,
+            vec![
+                ("response_type".into(), "code".into()),
+                ("redirect_uri".into(), redirect_uri.clone()),
+                ("scope".into(), spec.scope.clone()),
+                ("state".into(), state.clone()),
+                ("nonce".into(), nonce.clone()),
+                ("code_challenge".into(), challenge),
+                ("code_challenge_method".into(), "S256".into()),
+            ],
+        )?;
         let url = Url::parse_with_params(&issuer.authorization_endpoint, params)?;
         Ok(Self {
-            provider,
+            provider: provider.to_owned(),
+            spec: spec.clone(),
+            store: store.clone(),
             issuer,
             client,
             listener,
@@ -226,11 +243,11 @@ impl Login {
             ("code_verifier", self.verifier.as_str()),
             ("redirect_uri", self.redirect_uri.as_str()),
         ];
-        if let Some(resource) = &self.provider.spec.resource {
+        if let Some(resource) = &self.spec.resource {
             form.push(("resource", resource));
         }
-        if self.provider.spec.registration_client_id.is_some() && !matches!(self.client, Client::Known(_)) {
-            let mut store = self.provider.store.lock().await?;
+        if self.spec.registration_client_id.is_some() && !matches!(self.client, Client::Known(_)) {
+            let mut store = self.store.lock().await?;
             store.host.pending = Some(Registration {
                 issuer: self.issuer.issuer.clone(),
                 client_id: client_id.clone(),
@@ -239,7 +256,7 @@ impl Login {
         }
         let grant = self.issuer.grant(&form).await.context(format!(
             "{} did not complete the sign-in; run `rh login {}` to try again",
-            self.provider.spec.display_name, self.provider.provider
+            self.spec.display_name, self.provider
         ))?;
         let id_token = grant.id_token.as_deref().context("the ID token is missing")?;
         let identity = self
@@ -251,7 +268,7 @@ impl Login {
             ensure!(
                 known.subject == identity.subject,
                 "that is not the account connected before; use `rh login {} --another` to replace it",
-                self.provider.provider
+                self.provider
             );
         }
         let account = Account {
@@ -259,11 +276,11 @@ impl Login {
             client_id,
             subject: identity.subject,
             email: identity.email.clone(),
-            session: grant.into_session(self.provider.spec.required_scope.as_deref(), None),
+            session: grant.into_session(self.spec.required_scope.as_deref(), None),
         };
         let declined = matches!(account.session, Session::ScopeDeclined);
         let replaced = {
-            let mut store = self.provider.store.lock().await?;
+            let mut store = self.store.lock().await?;
             let issuer = account.issuer.clone();
             let client_id = account.client_id.clone();
             let subject = account.subject.clone();
@@ -276,13 +293,13 @@ impl Login {
         if let Some(old) = replaced
             && let Session::SignedIn(tokens) = &old.session
         {
-            let _ = self.provider.revoke(&old, &tokens.refresh_token).await;
+            let _ = revoke(&old.issuer, &old.client_id, &tokens.refresh_token).await;
         }
         ensure!(
             !declined,
             "the access {} needs was not allowed; run `rh login {}` again to allow it",
-            self.provider.spec.display_name,
-            self.provider.provider
+            self.spec.display_name,
+            self.provider
         );
         Ok(identity.email)
     }
@@ -335,7 +352,7 @@ impl Login {
         if url.path() != CALLBACK || params.get("state") != Some(&self.state) {
             return None;
         }
-        let known = self.client.id().or(self.provider.spec.client_id.as_deref());
+        let known = self.client.id().or(self.spec.client_id.as_deref());
         let mut read = || {
             if params.get("iss").is_some_and(|iss| *iss != self.issuer.issuer) {
                 bail!("the answer came from another sign-in service");
@@ -350,7 +367,7 @@ impl Login {
                 }
                 (_, Some(known)) => known.to_owned(),
                 (given, None) => given
-                    .filter(|id| Some(id) != self.provider.spec.registration_client_id.as_ref())
+                    .filter(|id| Some(id) != self.spec.registration_client_id.as_ref())
                     .context("the registration was not completed")?,
             };
             let code = params
