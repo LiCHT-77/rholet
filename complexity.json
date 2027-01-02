@@ -27,7 +27,7 @@
     "crates/rh/src/main.rs": 18,
     "crates/rholet-session/src/ops.rs": 19,
     "crates/rholet-session/src/server.rs": 16,
-    "crates/rholet-session/src/session.rs": 19
+    "crates/rholet-session/src/session.rs": 16
   },
   "cycles": []
 }

@@ -1,12 +1,18 @@
-use crate::session::{CommandResult, EventLane, EventLanePush, Session};
+use crate::{
+    lane::{EventLane, EventLanePush},
+    session::{CommandResult, Session},
+    settings::load_config,
+};
 use rholet_plugin::{
     Activate, Limits, OpResult, PluginError, PluginHost, PluginSpec, catalog,
     registry::{Entry, Kind},
 };
-use rholet_protocol::{ErrorObject, Event, NoticeLevel, PluginInfo, PluginState, RpcResult};
-use rholet_store::{Config, Index, config::find_project};
+use rholet_protocol::{
+    ErrorObject, Event, Notice, NoticeId, NoticeLevel, PluginInfo, PluginState, RpcResult,
+    method::CommandInfo, now_ms,
+};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 fn info(spec: &PluginSpec, state: PluginState) -> PluginInfo {
@@ -23,20 +29,20 @@ fn lane_key(listener: &Entry) -> String {
     format!("{}:{}:{}", listener.plugin, listener.offer.name, listener.id)
 }
 
-pub fn load_config(paths: &rholet_store::Paths, cwd: &Path) -> anyhow::Result<(Config, Option<String>)> {
-    let project = find_project(cwd);
-    let trusted = match project {
-        Some(dir) => Index::open(paths)?.is_trusted(dir)?,
-        None => false,
-    };
-    let config = Config::load(paths, project.filter(|_| trusted))?;
-    Ok((
-        config,
-        project.filter(|_| !trusted).map(|dir| dir.display().to_string()),
-    ))
-}
-
 impl Session {
+    pub fn notify(&self, source: &str, level: NoticeLevel, text: impl Into<String>) {
+        let notice = Notice {
+            id: NoticeId::generate(),
+            level,
+            source: source.into(),
+            text: text.into(),
+            created_at: now_ms(),
+        };
+        if let Err(error) = self.hub.commit(Event::Notice { notice }) {
+            tracing::debug!("cannot record a notice: {error}");
+        }
+    }
+
     pub fn refresh_catalog(&self) -> anyhow::Result<()> {
         let cwd = self.hub.read(|s| s.meta.cwd.clone());
         let (config, untrusted) = load_config(&self.paths, Path::new(&cwd))?;
@@ -281,54 +287,6 @@ impl Session {
         }
     }
 
-    pub fn apply_config_defaults(&self) -> Result<(), String> {
-        fn default_update(
-            current: &Option<String>,
-            from_config: Option<bool>,
-            configured: &Option<String>,
-        ) -> Option<Option<String>> {
-            match configured {
-                Some(configured) => {
-                    if current.as_ref() == Some(configured) {
-                        return None;
-                    }
-                    let take = match from_config {
-                        Some(from_config) => from_config,
-                        // Journals written before provenance was recorded cannot distinguish an
-                        // explicit value equal to the old default from a default. Preserve them.
-                        None => current.is_none(),
-                    };
-                    take.then(|| Some(configured.clone()))
-                }
-                // Absence clears only values known to have come from configuration. Unknown
-                // legacy values are still preserved because they may have been explicit.
-                None => (current.is_some() && from_config == Some(true)).then_some(None),
-            }
-        }
-
-        let config = self.config();
-        self.hub.commit_if(|s| {
-            let model = default_update(&s.meta.model, s.meta.model_from_config, &config.model);
-            let effort = default_update(&s.meta.effort, s.meta.effort_from_config, &config.effort);
-            let model_updated = model.is_some();
-            let clear_model = matches!(model, Some(None));
-            let model = model.flatten();
-            let effort_updated = effort.is_some();
-            let clear_effort = matches!(effort, Some(None));
-            let effort = effort.flatten();
-            (model_updated || effort_updated).then_some(Event::SessionUpdated {
-                model_from_config: model_updated.then_some(true),
-                effort_from_config: effort_updated.then_some(true),
-                clear_model,
-                clear_effort,
-                title: None,
-                model,
-                effort,
-            })
-        })?;
-        Ok(())
-    }
-
     pub async fn reload_config(self: &Arc<Self>) -> RpcResult<()> {
         let busy = || {
             self.submissions.lock().unwrap().1 > 0
@@ -539,6 +497,32 @@ impl Session {
             }
         }
         Ok(payload)
+    }
+
+    pub fn commands(&self) -> Vec<CommandInfo> {
+        let mut commands = BTreeMap::new();
+        for spec in self.available() {
+            for (name, description) in &spec.manifest.commands {
+                let info = CommandInfo {
+                    name: name.clone(),
+                    description: description.clone(),
+                    plugin: spec.manifest.name.clone(),
+                };
+                commands.insert(name.clone(), info);
+            }
+        }
+        for entry in self.registry.lock().unwrap().unique(Kind::Command) {
+            let info = CommandInfo {
+                name: entry.offer.name.clone(),
+                description: entry.offer.spec["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                plugin: entry.plugin,
+            };
+            commands.insert(entry.offer.name, info);
+        }
+        commands.into_values().collect()
     }
 
     pub async fn run_command(

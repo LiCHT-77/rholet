@@ -1,7 +1,7 @@
 use crate::{
     hub::{Hub, Outbox},
-    plugins::load_config,
     session::{CommandResult, Session, write_index},
+    settings::load_config,
     telemetry::Telemetry,
 };
 use anyhow::{Context, Result, bail};
