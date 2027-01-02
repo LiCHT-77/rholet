@@ -9,7 +9,7 @@ use rmcp::transport::auth::{
     default_oauth_http_client,
     enterprise::{EmaAuthorizationServer, EmaClientAuthentication, EmaExchangeRequest},
 };
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -32,6 +32,49 @@ pub(crate) struct Credentials {
     pub manager: AuthorizationManager,
     /// A token that replaces the ones of `manager`.
     pub token: Option<String>,
+    /// The client that the stored sign-in of the user belongs to.
+    pub client_id: Option<String>,
+}
+
+/// Keeps an open connection on the stored sign-in, which may move to a newly registered client.
+pub(crate) struct SignInFollower {
+    paths: Paths,
+    server: config::HttpEndpoint,
+    manager: Arc<Mutex<AuthorizationManager>>,
+    client_id: Mutex<Option<String>>,
+}
+
+impl SignInFollower {
+    pub fn new(
+        paths: &Paths,
+        server: &config::HttpEndpoint,
+        manager: Arc<Mutex<AuthorizationManager>>,
+        client_id: Option<String>,
+    ) -> Self {
+        Self {
+            paths: paths.clone(),
+            server: server.clone(),
+            manager,
+            client_id: Mutex::new(client_id),
+        }
+    }
+
+    pub async fn follow(&self) -> Result<()> {
+        let config::Auth::Oauth(client) = &self.server.auth else {
+            return Ok(());
+        };
+        let file = store::CredentialFile::new(&self.paths, &self.server.url, client.client_id.as_deref());
+        let Some(saved) = file.read()? else {
+            return Ok(());
+        };
+        let mut client_id = self.client_id.lock().await;
+        if client_id.as_ref() != Some(&saved.credentials.client_id) {
+            let credentials = credentials(&self.paths, &self.server).await?;
+            *self.manager.lock().await = credentials.manager;
+            *client_id = credentials.client_id;
+        }
+        Ok(())
+    }
 }
 
 async fn open_manager(address: &str, private: bool, issuer: Option<&str>) -> Result<AuthorizationManager> {
@@ -87,20 +130,26 @@ pub(crate) async fn credentials(paths: &Paths, server: &config::HttpEndpoint) ->
             let mut manager = open_manager(&server.url, private, client.issuer.as_deref()).await?;
             let file = store::CredentialFile::new(paths, &server.url, client.client_id.as_deref());
             let saved = file.read()?;
-            let registered_secret = saved.as_ref().and_then(|saved| saved.client_secret.clone());
+            let (client_id, registered_secret) = match saved {
+                Some(saved) => (Some(saved.credentials.client_id), saved.client_secret),
+                None => (None, None),
+            };
             manager.set_credential_store(file.with_client_secret(registered_secret.clone()));
             let secret = match &client.client_id {
                 Some(_) => client.client_secret.clone(),
                 None => registered_secret,
             };
             if manager.initialize_from_store().await?
-                && let (Some(saved), Some(secret)) = (saved, secret)
+                && let (Some(id), Some(secret)) = (&client_id, secret)
             {
-                let id = saved.credentials.client_id;
                 let config = OAuthClientConfig::new(id, format!("http://127.0.0.1{CALLBACK}"));
                 manager.configure_client(config.with_client_secret(secret))?;
             }
-            Ok(Credentials { manager, token: None })
+            Ok(Credentials {
+                manager,
+                token: None,
+                client_id,
+            })
         }
         config::Auth::ClientCredentials(client) => {
             let mut manager = open_manager(&server.url, private, client.issuer.as_deref()).await?;
@@ -114,7 +163,11 @@ pub(crate) async fn credentials(paths: &Paths, server: &config::HttpEndpoint) ->
                 exchanged.map(|_| manager)
             };
             let manager = task::spawn_blocking(exchange).await??;
-            Ok(Credentials { manager, token: None })
+            Ok(Credentials {
+                manager,
+                token: None,
+                client_id: None,
+            })
         }
         config::Auth::Enterprise(client) => {
             let manager = open_manager(&server.url, private, client.issuer.as_deref()).await?;
@@ -122,6 +175,7 @@ pub(crate) async fn credentials(paths: &Paths, server: &config::HttpEndpoint) ->
             Ok(Credentials {
                 manager,
                 token: Some(token),
+                client_id: None,
             })
         }
     }

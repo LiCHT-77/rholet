@@ -300,6 +300,20 @@ async fn a_sign_in_registers_a_client_and_is_renewed_with_its_secret() {
 }
 
 #[tokio::test]
+async fn a_session_goes_on_with_the_client_that_another_session_registered() {
+    let stub = registering_stub().await;
+    let home = home_with(&stub).await;
+    let mut first = home.session().await;
+    sign_in(&mut first, &stub).await;
+    let mut second = home.session().await;
+    assert_eq!(sign_in(&mut second, &stub).await["client_id"], "client-2");
+
+    time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(first.ask("call mcp__stub__open {}").await, "done: opened");
+    assert_eq!(stub.fetched("/register").len(), 2);
+}
+
+#[tokio::test]
 async fn signing_in_opens_a_server_until_the_user_signs_out() {
     let base = Arc::new(OnceLock::<String>::new());
     let own = base.clone();
