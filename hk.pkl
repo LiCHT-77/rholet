@@ -16,8 +16,11 @@ local checks = new Mapping<String, Step> {
   ["clippy"] {
     check = "nix develop -c cargo clippy --workspace --all-targets --locked -- -D warnings"
   }
-  ["complexity"] {
+  ["dependencies"] {
     check = "nix develop -c cargo run --quiet --package rholet-complexity --locked"
+  }
+  ["complexity"] {
+    check = "nix develop -c bca check --no-suppress"
   }
   ["tsc"] {
     check = "nix develop -c tsc -p ."
