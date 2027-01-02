@@ -1,4 +1,4 @@
-use crate::print;
+use crate::stdio::print;
 use anyhow::Result;
 use rholet_auth::discover_provider;
 use rholet_store::Paths;

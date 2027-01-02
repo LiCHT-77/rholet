@@ -2,7 +2,7 @@
   "limits": {
     "complexity": 15,
     "fan_out": 15,
-    "propagation_cost": 0.21
+    "propagation_cost": 0.18
   },
   "exempt": {
     "crates/rholet-protocol/src/event.rs Event::kind": "Names each variant of Event, one arm each."
@@ -48,13 +48,6 @@
     "crates/rholet-session/src/session.rs": 19
   },
   "cycles": [
-    [
-      "crates/rh/src/account.rs",
-      "crates/rh/src/main.rs",
-      "crates/rh/src/plugin.rs",
-      "crates/rh/src/run.rs",
-      "crates/rh/src/sessions.rs"
-    ],
     [
       "crates/rholet-auth/src/lib.rs",
       "crates/rholet-auth/src/login.rs",
