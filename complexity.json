@@ -13,7 +13,7 @@
     "crates/rh/src/main.rs dispatch": 34,
     "crates/rh/src/run.rs run": 40,
     "crates/rholet-auth/src/plugin.rs discover_provider": 19,
-    "crates/rholet-plugin/src/ops/fs.rs run": 16,
+    "crates/rholet-plugin/src/ops/fs.rs run": 17,
     "crates/rholet-protocol/src/elicitation.rs validate_property": 28,
     "crates/rholet-protocol/src/elicitation.rs validate_value": 20,
     "crates/rholet-protocol/src/event.rs SessionState::apply": 48,
@@ -38,6 +38,7 @@
     "plugins/anthropic/index.ts readStream": 18,
     "plugins/chatgpt/index.ts readStream": 23,
     "plugins/mcp/server.ts Server::request": 20,
+    "plugins/openai/index.ts readStream": 17,
     "plugins/tools/index.ts {function}::run": 33
   },
   "fan_out": {

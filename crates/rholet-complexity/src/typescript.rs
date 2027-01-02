@@ -6,16 +6,19 @@ use anyhow::{Context, Result, bail};
 use oxc::{
     allocator::Allocator,
     ast::ast::{
-        ArrowFunctionExpression, BindingPattern, CatchClause, Class, ConditionalExpression, DoWhileStatement,
-        ExportAllDeclaration, ExportFromDeclaration, Expression, ForInStatement, ForOfStatement,
-        ForStatement, IfStatement, ImportDeclaration, LogicalExpression, MethodDefinition,
-        ObjectMethodProperty, ObjectProperty, PropertyDefinition, PropertyKey, StringLiteral, SwitchCase,
-        VariableDeclarator, WhileStatement,
+        ArrowFunctionExpression, AssignmentExpression, BindingPattern, CatchClause, Class,
+        ConditionalExpression, DoWhileStatement, ExportAllDeclaration, ExportFromDeclaration, Expression,
+        ForInStatement, ForOfStatement, ForStatement, IfStatement, ImportDeclaration, LogicalExpression,
+        MethodDefinition, ObjectMethodProperty, ObjectProperty, PropertyDefinition, PropertyKey,
+        StringLiteral, SwitchCase, VariableDeclarator, WhileStatement,
     },
     ast_visit::{Visit, walk},
     parser::Parser,
     span::SourceType,
-    syntax::{operator::LogicalOperator, scope::ScopeFlags},
+    syntax::{
+        operator::{AssignmentOperator, LogicalOperator},
+        scope::ScopeFlags,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -64,7 +67,8 @@ fn target(file: &str, import: &str) -> String {
             part => path.push(part),
         }
     }
-    path.join("/")
+    let target = path.join("/");
+    target.strip_suffix(".js").unwrap_or(&target).to_owned()
 }
 
 #[derive(Default)]
@@ -171,6 +175,16 @@ impl<'a> Visit<'a> for Reader {
         walk::walk_conditional_expression(self, it);
     }
 
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if matches!(
+            it.operator,
+            AssignmentOperator::LogicalOr | AssignmentOperator::LogicalAnd
+        ) {
+            self.functions.decide(1);
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+
     fn visit_logical_expression(&mut self, it: &LogicalExpression<'a>) {
         if it.operator != LogicalOperator::Coalesce {
             self.functions.decide(1);
@@ -232,6 +246,7 @@ mod tests {
         assert_eq!(complexity("switch (x) { case 1: case 2: break; default: }"), 3);
         assert_eq!(complexity("try {} catch {} return a ? b : c;"), 3);
         assert_eq!(complexity("return a?.b ?? c;"), 1);
+        assert_eq!(complexity("a ||= b; c &&= d; e ??= f;"), 3);
     }
 
     #[test]
@@ -255,7 +270,7 @@ mod tests {
         let files = [
             (
                 "plugins/a/index.ts",
-                "import { definePlugin } from \"@rholet/sdk\"; import type { B } from \"./b\";",
+                "import { definePlugin } from \"@rholet/sdk\"; import type { B } from \"./b.js\";",
             ),
             ("plugins/a/b.ts", "export * from \"../a\";"),
         ];

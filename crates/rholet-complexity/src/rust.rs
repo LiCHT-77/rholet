@@ -1,6 +1,6 @@
 use crate::function::{Function, Functions};
 use anyhow::Result;
-use proc_macro2::{Spacing, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use std::collections::BTreeSet;
 use syn::{
     Attribute, BinOp, Block, Expr, Item, Meta, Pat, Token, Type, UseTree,
@@ -143,11 +143,17 @@ impl Reader {
         if let Ok(statements) = Block::parse_within.parse2(tokens.clone()) {
             return statements.iter().for_each(|s| self.visit_stmt(s));
         }
+        let tokens: Vec<_> = tokens.into_iter().collect();
         let mut path: Vec<String> = Vec::new();
         let mut joined = false;
-        for token in tokens {
+        for (index, token) in tokens.iter().enumerate() {
             match token {
                 TokenTree::Ident(ident) => {
+                    match ident.to_string().as_str() {
+                        "if" | "while" | "for" | "loop" => self.functions.decide(1),
+                        "match" => self.functions.decide(match_arms(&tokens[index + 1..])),
+                        _ => {}
+                    }
                     if !joined {
                         self.keep_path(&mut path);
                     }
@@ -183,11 +189,25 @@ impl Reader {
 
 fn arrows(tokens: &TokenStream) -> usize {
     let tokens: Vec<_> = tokens.clone().into_iter().collect();
-    let is = |token: &TokenTree, c| matches!(token, TokenTree::Punct(p) if p.as_char() == c);
     tokens
         .windows(2)
-        .filter(|pair| is(&pair[0], '=') && is(&pair[1], '>'))
+        .filter(|pair| punct(&pair[0], '=') && punct(&pair[1], '>'))
         .count()
+}
+
+fn punct(token: &TokenTree, c: char) -> bool {
+    matches!(token, TokenTree::Punct(punct) if punct.as_char() == c)
+}
+
+fn match_arms(tokens: &[TokenTree]) -> usize {
+    tokens
+        .iter()
+        .find_map(|token| match token {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => Some(arrows(&group.stream())),
+            _ => None,
+        })
+        .unwrap_or(0)
+        .saturating_sub(1)
 }
 
 impl<'ast> Visit<'ast> for Reader {
@@ -360,6 +380,10 @@ mod tests {
         assert_eq!(complexity("assert!(a && b);"), 2);
         assert_eq!(
             complexity("tokio::select! { x = a() => { if x {} } () = b(), if c => return, }"),
+            4
+        );
+        assert_eq!(
+            complexity("tokio::select! { x = a() => match x { A => {}, B => {} }, y = b() => {}, }"),
             3
         );
     }
