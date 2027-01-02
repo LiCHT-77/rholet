@@ -74,6 +74,25 @@ const apiError = async (response: Response) => {
   return Object.assign(new Error(`Anthropic API error ${response.status}: ${message}`), { retryable });
 };
 
+/** Input and signatures arrive in pieces, which the block keeps until it ends. */
+const receiveDelta = (block: any, delta: any): StreamEvent | undefined => {
+  if (delta.type === "text_delta") return { type: "text", text: delta.text };
+  if (delta.type === "thinking_delta") return { type: "thinking", text: delta.thinking };
+  if (delta.type === "signature_delta") block.signature = (block.signature ?? "") + delta.signature;
+  else if (delta.type === "input_json_delta") block.json += delta.partial_json;
+};
+
+const finishBlock = (block: any): StreamEvent | undefined => {
+  switch (block.type) {
+    case "tool_use":
+      return { type: "tool_call", id: block.id, name: block.name, input: parseInput(block.json) };
+    case "thinking":
+      return { type: "thinking_data", provider_data: { provider: PROVIDER, signature: block.signature } };
+    case "redacted_thinking":
+      return { type: "thinking_data", provider_data: { provider: PROVIDER, redacted: block.data } };
+  }
+};
+
 async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
   const open = new Map<number, any>();
   for await (const { data } of response.events()) {
@@ -94,23 +113,13 @@ async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
         open.set(event.index, { ...event.content_block, json: "" });
         break;
       case "content_block_delta": {
-        const { delta } = event;
-        const block = open.get(event.index);
-        if (delta.type === "text_delta") yield { type: "text", text: delta.text };
-        else if (delta.type === "thinking_delta") yield { type: "thinking", text: delta.thinking };
-        else if (delta.type === "signature_delta") block.signature = (block.signature ?? "") + delta.signature;
-        else if (delta.type === "input_json_delta") block.json += delta.partial_json;
+        const received = receiveDelta(open.get(event.index), event.delta);
+        if (received) yield received;
         break;
       }
       case "content_block_stop": {
-        const block = open.get(event.index);
-        if (block.type === "tool_use") {
-          yield { type: "tool_call", id: block.id, name: block.name, input: parseInput(block.json) };
-        } else if (block.type === "thinking") {
-          yield { type: "thinking_data", provider_data: { provider: PROVIDER, signature: block.signature } };
-        } else if (block.type === "redacted_thinking") {
-          yield { type: "thinking_data", provider_data: { provider: PROVIDER, redacted: block.data } };
-        }
+        const finished = finishBlock(open.get(event.index));
+        if (finished) yield finished;
         break;
       }
       case "message_delta":

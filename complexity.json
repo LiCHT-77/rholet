@@ -6,10 +6,7 @@
   },
   "exempt": {},
   "complexity": {
-    "plugins/anthropic/index.ts readStream": 18,
-    "plugins/chatgpt/index.ts readStream": 23,
     "plugins/mcp/server.ts Server::request": 20,
-    "plugins/openai/index.ts readStream": 17,
     "plugins/tools/index.ts {function}::run": 33
   },
   "fan_out": {},

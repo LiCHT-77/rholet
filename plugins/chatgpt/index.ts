@@ -128,6 +128,44 @@ const httpFailure = async (response: Response) => {
   }
 };
 
+/** The text and the thinking as they arrive, with a blank line between messages and between summary parts. */
+const toText = (event: any, previous: string | undefined): StreamEvent | undefined => {
+  switch (event.type) {
+    case "response.output_item.added":
+      if (event.item.type === "message" && previous === "message") return { type: "text", text: "\n\n" };
+      break;
+    case "response.output_text.delta":
+    case "response.refusal.delta":
+      return { type: "text", text: event.delta };
+    case "response.reasoning_summary_part.added":
+      if (event.summary_index > 0) return { type: "thinking", text: "\n\n" };
+      break;
+    case "response.reasoning_summary_text.delta":
+      return { type: "thinking", text: event.delta };
+  }
+};
+
+const finishItem = (item: any, origin: Origin): StreamEvent | undefined => {
+  if (item.type === "reasoning" && item.encrypted_content) {
+    const { type, id, summary, encrypted_content } = item;
+    const reasoning: Reasoning = {
+      provider: PROVIDER,
+      model: origin.model,
+      account: origin.account,
+      item: { type, id, summary, encrypted_content },
+    };
+    return { type: "thinking_data", provider_data: reasoning };
+  }
+  if (item.type === "function_call") {
+    return { type: "tool_call", id: item.call_id, name: item.name, input: parseInput(item.arguments) };
+  }
+};
+
+const stopReason = (cut: string | undefined, called: boolean) => {
+  if (cut) return cut === "max_output_tokens" ? "max_tokens" : cut;
+  return called ? "tool_use" : "end_turn";
+};
+
 async function* readStream(response: Response, origin: Origin): AsyncGenerator<StreamEvent> {
   let called = false;
   let previous: string | undefined;
@@ -137,35 +175,12 @@ async function* readStream(response: Response, origin: Origin): AsyncGenerator<S
       case "response.created":
         if (typeof event.response?.id === "string") yield { type: "response", id: event.response.id };
         break;
-      case "response.output_item.added":
-        if (event.item.type === "message" && previous === "message") yield { type: "text", text: "\n\n" };
-        break;
-      case "response.output_text.delta":
-      case "response.refusal.delta":
-        yield { type: "text", text: event.delta };
-        break;
-      case "response.reasoning_summary_part.added":
-        if (event.summary_index > 0) yield { type: "thinking", text: "\n\n" };
-        break;
-      case "response.reasoning_summary_text.delta":
-        yield { type: "thinking", text: event.delta };
-        break;
       case "response.output_item.done": {
         const { item } = event;
         previous = item.type;
-        if (item.type === "reasoning" && item.encrypted_content) {
-          const { type, id, summary, encrypted_content } = item;
-          const reasoning: Reasoning = {
-            provider: PROVIDER,
-            model: origin.model,
-            account: origin.account,
-            item: { type, id, summary, encrypted_content },
-          };
-          yield { type: "thinking_data", provider_data: reasoning };
-        } else if (item.type === "function_call") {
-          called = true;
-          yield { type: "tool_call", id: item.call_id, name: item.name, input: parseInput(item.arguments) };
-        }
+        if (item.type === "function_call") called = true;
+        const finished = finishItem(item, origin);
+        if (finished) yield finished;
         break;
       }
       case "response.completed":
@@ -178,17 +193,17 @@ async function* readStream(response: Response, origin: Origin): AsyncGenerator<S
           output_tokens: usage?.output_tokens ?? 0,
           cache_read_tokens: cached,
         };
-        const cut = incomplete_details?.reason;
-        yield {
-          type: "stop",
-          reason: cut ? (cut === "max_output_tokens" ? "max_tokens" : cut) : called ? "tool_use" : "end_turn",
-        };
+        yield { type: "stop", reason: stopReason(incomplete_details?.reason, called) };
         return;
       }
       case "response.failed":
         throw failure(event.response.error);
       case "error":
         throw failure(event.error ?? event);
+      default: {
+        const text = toText(event, previous);
+        if (text) yield text;
+      }
     }
   }
   throw Object.assign(new Error("the response ended early"), { retryable: true });
