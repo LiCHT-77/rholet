@@ -10,10 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
 oxc = { workspace = true, features = ["ast_visit"] }
 proc-macro2.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 syn.workspace = true
 toml.workspace = true
