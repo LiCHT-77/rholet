@@ -26,6 +26,97 @@ const prefixed = (sign: string, text: string) =>
     .map((line) => `${sign}${line}`)
     .join("\n");
 
+/** Where the free-text answer to a select or multiselect question goes. */
+interface Companion {
+  key: string;
+  type: "select" | "multiselect";
+}
+
+const choiceSchema = (key: string, type: Companion["type"], question: any, base: object) => {
+  const options = question.options;
+  if (!Array.isArray(options) || options.length < 2 || options.length > 4) {
+    throw new Error(`${key}: ${type} needs 2-4 options`);
+  }
+  if (new Set(options).size !== options.length) throw new Error(`${key}: options must be distinct`);
+  if (type === "select") return { ...base, type: "string", enum: options };
+  return {
+    ...base,
+    type: "array",
+    items: { type: "string", enum: options },
+    ...(question.required === true ? { minItems: 1 } : {}),
+  };
+};
+
+const questionSchema = (key: string, type: string, question: any) => {
+  const base = {
+    title: String(question.question),
+    ...(question.description ? { description: String(question.description) } : {}),
+  };
+  switch (type) {
+    case "select":
+    case "multiselect":
+      return choiceSchema(key, type, question, base);
+    case "text":
+      return { ...base, type: "string", ...(question.required === true ? { minLength: 1 } : {}) };
+    case "number":
+    case "integer":
+    case "boolean":
+      return { ...base, type };
+    default:
+      throw new Error(`${key}: unsupported type ${type}`);
+  }
+};
+
+const companionSchema = (type: Companion["type"], question: any) => ({
+  type: "string",
+  title: `Other answer for: ${question.question}`,
+  description:
+    type === "select"
+      ? "Optional free-text answer. A non-empty answer replaces the selected option."
+      : "Optional free-text answer. A non-empty answer is added to the selected options.",
+});
+
+const answerSchema = (questions: any[]) => {
+  const properties: Record<string, any> = {};
+  const required: string[] = [];
+  const companions = new Map<string, Companion>();
+  const keys = new Set<string>();
+  for (const [index, question] of questions.entries()) {
+    const key = String(question.key ?? "");
+    if (!/^[a-z][a-z0-9_]*$/.test(key)) throw new Error(`question ${index + 1}: key must be snake_case`);
+    if (keys.has(key)) throw new Error(`question key ${key} is repeated or collides with a companion key`);
+    keys.add(key);
+    const type = question.type ?? (question.options ? "select" : "text");
+    properties[key] = questionSchema(key, type, question);
+    if ((type === "select" || type === "multiselect") && question.allow_custom !== false) {
+      const customKey = `${key}_custom`;
+      if (keys.has(customKey)) throw new Error(`${key}: companion key ${customKey} collides with a question key`);
+      keys.add(customKey);
+      companions.set(key, { key: customKey, type });
+      properties[customKey] = companionSchema(type, question);
+      if (question.required === true) properties[key]._meta = { "rholet:required-alternative": customKey };
+    } else if (question.required === true) {
+      required.push(key);
+    }
+  }
+  return { properties, required, companions };
+};
+
+const mergeCustomAnswers = (answers: Record<string, any>, companions: Map<string, Companion>) => {
+  const content = { ...answers };
+  for (const [key, companion] of companions) {
+    const custom = content[companion.key];
+    delete content[companion.key];
+    if (typeof custom !== "string" || custom.trim() === "") continue;
+    if (companion.type === "multiselect") {
+      content[key] = [...(Array.isArray(content[key]) ? content[key] : []), custom];
+    } else {
+      content[key] = custom;
+    }
+  }
+  return content;
+};
+
 export default definePlugin((rholet) => {
   const { fs } = rholet;
   const { shell_timeout_seconds = 120 } = rholet.config;
@@ -266,63 +357,7 @@ export default definePlugin((rholet) => {
     ),
     permission: () => ({ kind: "none", title: "ask the user a question" }),
     async run({ message, questions }, { callId, signal }) {
-      const properties: Record<string, any> = {};
-      const required: string[] = [];
-      const customKeys = new Map<string, string>();
-      const customMulti = new Set<string>();
-      const keys = new Set<string>();
-      for (const [index, question] of questions.entries()) {
-        const key = String(question.key ?? "");
-        if (!/^[a-z][a-z0-9_]*$/.test(key)) throw new Error(`question ${index + 1}: key must be snake_case`);
-        if (keys.has(key)) throw new Error(`question key ${key} is repeated or collides with a companion key`);
-        keys.add(key);
-        const type = question.type ?? (question.options ? "select" : "text");
-        const base = {
-          title: String(question.question),
-          ...(question.description ? { description: String(question.description) } : {}),
-        };
-        if (type === "select" || type === "multiselect") {
-          const options = question.options;
-          if (!Array.isArray(options) || options.length < 2 || options.length > 4) {
-            throw new Error(`${key}: ${type} needs 2-4 options`);
-          }
-          if (new Set(options).size !== options.length) throw new Error(`${key}: options must be distinct`);
-          properties[key] =
-            type === "select"
-              ? { ...base, type: "string", enum: options }
-              : {
-                  ...base,
-                  type: "array",
-                  items: { type: "string", enum: options },
-                  ...(question.required === true ? { minItems: 1 } : {}),
-                };
-          if (question.allow_custom !== false) {
-            const customKey = `${key}_custom`;
-            if (keys.has(customKey)) throw new Error(`${key}: companion key ${customKey} collides with a question key`);
-            keys.add(customKey);
-            customKeys.set(key, customKey);
-            if (type === "multiselect") customMulti.add(key);
-            properties[customKey] = {
-              type: "string",
-              title: `Other answer for: ${question.question}`,
-              description:
-                type === "select"
-                  ? "Optional free-text answer. A non-empty answer replaces the selected option."
-                  : "Optional free-text answer. A non-empty answer is added to the selected options.",
-            };
-            if (question.required === true) {
-              properties[key]._meta = { "rholet:required-alternative": customKey };
-            }
-          }
-        } else if (type === "text") {
-          properties[key] = { ...base, type: "string", ...(question.required === true ? { minLength: 1 } : {}) };
-        } else if (type === "number" || type === "integer" || type === "boolean") {
-          properties[key] = { ...base, type };
-        } else {
-          throw new Error(`${key}: unsupported type ${type}`);
-        }
-        if (question.required === true && !customKeys.has(key)) required.push(key);
-      }
+      const { properties, required, companions } = answerSchema(questions);
       const result = await rholet.elicitations.request(
         {
           message: String(message),
@@ -337,17 +372,7 @@ export default definePlugin((rholet) => {
         { signal },
       );
       if (result.action !== "accept") return JSON.stringify({ action: result.action });
-      const content: Record<string, any> = { ...(result.content ?? {}) };
-      for (const [key, customKey] of customKeys) {
-        const custom = content[customKey];
-        delete content[customKey];
-        if (typeof custom !== "string" || custom.trim() === "") continue;
-        if (customMulti.has(key)) {
-          content[key] = [...(Array.isArray(content[key]) ? content[key] : []), custom];
-        } else {
-          content[key] = custom;
-        }
-      }
+      const content = mergeCustomAnswers(result.content ?? {}, companions);
       return JSON.stringify({ action: "accept", content });
     },
   });

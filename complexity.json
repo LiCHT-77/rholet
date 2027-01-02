@@ -6,8 +6,7 @@
   },
   "exempt": {},
   "complexity": {
-    "plugins/mcp/server.ts Server::request": 20,
-    "plugins/tools/index.ts {function}::run": 33
+    "plugins/mcp/server.ts Server::request": 20
   },
   "fan_out": {},
   "cycles": []
