@@ -11,7 +11,6 @@
     "crates/rh/src/main.rs dispatch": 34,
     "crates/rh/src/run.rs run": 40,
     "crates/rholet-auth/src/plugin.rs discover_provider": 19,
-    "crates/rholet-plugin/src/ops/fs.rs run": 17,
     "crates/rholet-session/src/codemode.rs api_answer": 17,
     "crates/rholet-session/src/codemode.rs run_worker::{closure}": 28,
     "crates/rholet-session/src/mcp.rs Session::call_mcp": 19,
