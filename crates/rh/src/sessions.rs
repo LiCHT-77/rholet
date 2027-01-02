@@ -1,13 +1,19 @@
-use crate::{args::ApprovalTarget, print, print_answer};
+use crate::{
+    args::{ApprovalCommand, ApprovalTarget, SessionOptions},
+    stdio::{print, print_answer, read_prompt},
+};
 use anyhow::{Context, Result, bail, ensure};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
     Approval, Block, HistoryPage, Role, SessionId, SessionStatus, Snapshot, ToolStatus, TurnOutcome,
-    method::{Empty, HistoryParams, PromptParams, PromptResult, WaitParams, WaitResult, session as methods},
+    method::{
+        CreateParams, Empty, HistoryParams, PromptParams, PromptResult, WaitParams, WaitResult,
+        session as methods,
+    },
     now_ms,
 };
 use serde_json::{Value, json};
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
 const SHORT_ID: usize = 26;
 
@@ -30,6 +36,43 @@ fn status_name(status: SessionStatus) -> &'static str {
         SessionStatus::Failed => "failed",
         SessionStatus::Stopped => "stopped",
     }
+}
+
+fn session_cwd(cwd: Option<PathBuf>, remote: bool) -> Result<Option<String>> {
+    let cwd = match cwd {
+        None if remote => return Ok(None),
+        None => std::env::current_dir()?,
+        Some(cwd) if remote => cwd,
+        Some(cwd) => std::path::absolute(cwd)?,
+    };
+    Ok(Some(
+        cwd.to_str().context("the path is not valid UTF-8")?.to_owned(),
+    ))
+}
+
+pub fn create_params(new: SessionOptions, remote: bool) -> Result<CreateParams> {
+    Ok(CreateParams {
+        cwd: session_cwd(new.cwd, remote)?,
+        model: new.model,
+        effort: new.effort,
+        model_from_config: None,
+        effort_from_config: None,
+        title: new.title,
+        parent: None,
+    })
+}
+
+pub async fn start(endpoint: &Endpoint, params: CreateParams, prompt: &[String]) -> Result<()> {
+    let text = match prompt {
+        [] => None,
+        words => Some(read_prompt(words)?),
+    };
+    let id = endpoint.connect().await?.create(params).await?;
+    if let Some(text) = text {
+        let session = endpoint.connect().await?.attach(id.as_str()).await?;
+        send(&session, text).await?;
+    }
+    print(id)
 }
 
 pub async fn list(endpoint: &Endpoint, as_json: bool) -> Result<()> {
@@ -206,7 +249,18 @@ pub async fn events(endpoint: &Endpoint, session: &str, snapshot: bool) -> Resul
     }
 }
 
-pub async fn approvals(endpoint: &Endpoint, session: Option<&str>, as_json: bool) -> Result<()> {
+pub async fn approval(endpoint: &Endpoint, command: ApprovalCommand) -> Result<()> {
+    match command {
+        ApprovalCommand::Approvals { session, json } => approvals(endpoint, session.as_deref(), json).await,
+        ApprovalCommand::Approve { target, always } => {
+            let decision = if always { "allow_always" } else { "allow" };
+            respond(endpoint, target, decision, None).await
+        }
+        ApprovalCommand::Deny { target, reason } => respond(endpoint, target, "deny", reason).await,
+    }
+}
+
+async fn approvals(endpoint: &Endpoint, session: Option<&str>, as_json: bool) -> Result<()> {
     let waiting: Vec<String> = match session {
         Some(session) => vec![session.to_owned()],
         None => {
@@ -233,7 +287,7 @@ pub async fn approvals(endpoint: &Endpoint, session: Option<&str>, as_json: bool
     Ok(())
 }
 
-pub async fn respond(
+async fn respond(
     endpoint: &Endpoint,
     target: ApprovalTarget,
     decision: &str,
@@ -258,5 +312,36 @@ pub async fn respond(
         .rpc
         .call::<Value>(methods::APPROVAL_RESPOND, params)
         .await?;
+    Ok(())
+}
+
+pub async fn cancel(endpoint: &Endpoint, session: &str, all: bool) -> Result<()> {
+    let session = endpoint.connect().await?.attach(session).await?;
+    session
+        .rpc
+        .call::<Value>("session.cancel", json!({"clear_queue": all}))
+        .await?;
+    Ok(())
+}
+
+pub async fn call(endpoint: &Endpoint, session: &str, method: &str, params: &str) -> Result<()> {
+    let params: Value = serde_json::from_str(params).context("the parameters are not JSON")?;
+    let session = endpoint.connect().await?.attach(session).await?;
+    print(session.rpc.call::<Value>(method, params).await?)
+}
+
+pub async fn stop(endpoint: &Endpoint, sessions: &[String]) -> Result<()> {
+    let broker = endpoint.connect().await?;
+    for session in sessions {
+        broker.stop(session).await?;
+    }
+    Ok(())
+}
+
+pub async fn remove(endpoint: &Endpoint, sessions: &[String]) -> Result<()> {
+    let broker = endpoint.connect().await?;
+    for session in sessions {
+        broker.delete(session).await?;
+    }
     Ok(())
 }

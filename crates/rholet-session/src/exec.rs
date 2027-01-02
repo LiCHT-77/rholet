@@ -1,5 +1,11 @@
-use crate::session::Session;
-use rholet_plugin::{PluginError, host::OpResult};
+pub mod process;
+
+use crate::{
+    args::{parse, text},
+    session::Session,
+};
+use process::ExecProcess;
+use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
     Event, Exec, ExecId, ExecStatus,
     method::{ExecOutput, ExecReadParams, ExecWaitParams, ExecWaitReason, ExecWaitResult},
@@ -7,7 +13,7 @@ use rholet_protocol::{
 };
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -16,81 +22,16 @@ use std::{
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::{Arc, Weak, atomic::Ordering},
     thread,
     time::Duration,
 };
-use tokio::sync::watch;
 
 const TERM_GRACE: Duration = Duration::from_secs(2);
 const PIPE_GRACE: Duration = Duration::from_millis(300);
 const DEFAULT_WAIT_MS: u64 = 30_000;
 const DEFAULT_READ_BYTES: usize = 64 * 1024;
 const MAX_READ_BYTES: usize = 1024 * 1024;
-
-pub struct ExecProcess {
-    info: Mutex<Exec>,
-    log: Mutex<Option<File>>,
-    output_bytes: AtomicU64,
-    version: watch::Sender<u64>,
-    stop_requested: AtomicBool,
-    active_pumps: AtomicUsize,
-    group: i32,
-}
-
-impl ExecProcess {
-    fn new(info: Exec, log: File) -> Self {
-        Self {
-            info: Mutex::new(info),
-            log: Mutex::new(Some(log)),
-            output_bytes: AtomicU64::new(0),
-            version: watch::channel(0).0,
-            stop_requested: AtomicBool::new(false),
-            active_pumps: AtomicUsize::new(2),
-            group: 0,
-        }
-    }
-
-    fn recovered(info: Exec) -> Self {
-        let output_bytes = std::fs::metadata(&info.log_path).map_or(0, |meta| meta.len());
-        let group = info.pid as i32;
-        Self {
-            info: Mutex::new(info),
-            log: Mutex::new(None),
-            output_bytes: AtomicU64::new(output_bytes),
-            version: watch::channel(0).0,
-            stop_requested: AtomicBool::new(false),
-            active_pumps: AtomicUsize::new(0),
-            group,
-        }
-    }
-
-    fn info(&self) -> Exec {
-        self.info.lock().unwrap().clone()
-    }
-
-    fn running(&self) -> bool {
-        self.info.lock().unwrap().status == ExecStatus::Running
-    }
-
-    fn output_len(&self) -> u64 {
-        self.output_bytes.load(Ordering::Relaxed)
-    }
-
-    fn bump(&self) {
-        self.version.send_modify(|version| *version += 1);
-    }
-
-    fn note_log_error(&self, error: std::io::Error) {
-        let mut info = self.info.lock().unwrap();
-        if info.log_error.is_none() {
-            info.log_error = Some(format!("the output log could not be written: {error}"));
-        }
-    }
-}
 
 #[derive(Deserialize)]
 pub struct ExecStart {
@@ -355,6 +296,17 @@ fn read_exact_at(file: &mut File, offset: u64, len: usize) -> std::io::Result<Ve
 }
 
 impl Session {
+    pub async fn call_exec(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
+        match op {
+            "start" => Ok(json!(self.start_exec(parse(args)?)?)),
+            "wait" => Ok(json!(self.wait_exec(parse(args)?).await?)),
+            "read" => Ok(json!(self.read_exec(parse(args)?)?)),
+            "stop" => Ok(json!(self.stop_exec(&ExecId(text(&args, "exec_id")?))?)),
+            "list" => Ok(self.list_execs()),
+            _ => Err(PluginError::new(format!("unknown operation: exec.{op}"))),
+        }
+    }
+
     pub fn recover_execs(self: &Arc<Self>) {
         let execs = self.hub.read(|state| state.execs.clone());
         for exec in execs {
@@ -666,7 +618,7 @@ impl Session {
         tracing::warn!("some execs did not stop before the session ended");
     }
 
-    pub fn list_execs(&self) -> serde_json::Value {
+    pub fn list_execs(&self) -> Value {
         let mut execs: Vec<_> = self
             .execs
             .lock()

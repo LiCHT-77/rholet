@@ -1,47 +1,25 @@
-mod baseline;
 mod function;
 mod graph;
+mod limits;
 mod resolve;
 mod rust;
 mod typescript;
 
 use anyhow::{Context, Result, bail};
-use baseline::{Baseline, Measured};
-use clap::Parser;
 use function::Function;
+use limits::Measured;
 use std::{cmp::Reverse, collections::BTreeMap, fs, path::Path};
 
-const BASELINE: &str = "complexity.json";
-
-/// Fails when code gets more complex than complexity.json allows. Run it in the root of the repository.
-#[derive(Parser)]
-struct Args {
-    /// Record improvements in complexity.json
-    #[arg(long)]
-    update: bool,
-}
-
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let text = fs::read_to_string(BASELINE).with_context(|| format!("cannot read {BASELINE}"))?;
-    let baseline: Baseline =
-        serde_json::from_str(&text).with_context(|| format!("cannot parse {BASELINE}"))?;
     let measured = measure()?;
-    let regressions = baseline.regressions(&measured);
-    if !regressions.is_empty() {
-        bail!("the code became more complex\n{}", regressions.join("\n"));
-    }
-    let tightened = serde_json::to_string_pretty(&baseline.tightened(&measured))? + "\n";
-    if args.update {
-        fs::write(BASELINE, tightened)?;
-    } else if tightened != text {
-        bail!("{BASELINE} is out of date, run `cargo run -p rholet-complexity -- --update`");
+    let violations = measured.violations();
+    if !violations.is_empty() {
+        bail!("the code is too complex\n{}", violations.join("\n"));
     }
     println!(
-        "{} functions and {} modules over the limit, {} cycles, propagation cost {:.4}",
-        baseline.complexity.len(),
-        baseline.fan_out.len(),
-        measured.cycles.len(),
+        "{} functions, {} modules, propagation cost {:.4}",
+        measured.complexity.len(),
+        measured.fan_out.len(),
         measured.propagation_cost
     );
     Ok(())

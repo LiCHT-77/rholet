@@ -29,12 +29,15 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[cfg_attr(test, derive(strum::VariantNames))]
 #[serde(tag = "type")]
 pub enum Event {
     #[serde(rename = "session.created")]
+    #[strum(serialize = "session.created")]
     SessionCreated { meta: SessionMeta },
     #[serde(rename = "session.updated")]
+    #[strum(serialize = "session.updated")]
     SessionUpdated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
@@ -52,12 +55,16 @@ pub enum Event {
         clear_effort: bool,
     },
     #[serde(rename = "turn.started")]
+    #[strum(serialize = "turn.started")]
     TurnStarted { turn_id: TurnId },
     #[serde(rename = "turn.finished")]
+    #[strum(serialize = "turn.finished")]
     TurnFinished { turn_id: TurnId, outcome: TurnOutcome },
     #[serde(rename = "prompt.queued")]
+    #[strum(serialize = "prompt.queued")]
     PromptQueued { prompt: QueuedPrompt },
     #[serde(rename = "prompt.dequeued")]
+    #[strum(serialize = "prompt.dequeued")]
     PromptDequeued {
         prompt_id: PromptId,
         /// The turn that consumed the prompt. Absent when the prompt was dropped before running.
@@ -65,34 +72,45 @@ pub enum Event {
         turn_id: Option<TurnId>,
     },
     #[serde(rename = "message.started")]
+    #[strum(serialize = "message.started")]
     MessageStarted { message: ChatMessage },
     #[serde(rename = "message.block")]
+    #[strum(serialize = "message.block")]
     MessageBlock { message_id: MessageId, block: Block },
     #[serde(rename = "message.delta")]
+    #[strum(serialize = "message.delta")]
     MessageDelta {
         message_id: MessageId,
         kind: DeltaKind,
         text: String,
     },
     #[serde(rename = "message.finished")]
+    #[strum(serialize = "message.finished")]
     MessageFinished { message: ChatMessage },
     #[serde(rename = "message.discarded")]
+    #[strum(serialize = "message.discarded")]
     MessageDiscarded { message_id: MessageId },
     #[serde(rename = "tool.started")]
+    #[strum(serialize = "tool.started")]
     ToolStarted { run: ToolRun },
     #[serde(rename = "tool.status")]
+    #[strum(serialize = "tool.status")]
     ToolStatusChanged { call_id: CallId, status: ToolStatus },
     #[serde(rename = "tool.output")]
+    #[strum(serialize = "tool.output")]
     ToolOutput { call_id: CallId, text: String },
     #[serde(rename = "tool.finished")]
+    #[strum(serialize = "tool.finished")]
     ToolFinished {
         call_id: CallId,
         status: ToolStatus,
         content: Vec<Block>,
     },
     #[serde(rename = "exec.started")]
+    #[strum(serialize = "exec.started")]
     ExecStarted { exec: Exec },
     #[serde(rename = "exec.finished")]
+    #[strum(serialize = "exec.finished")]
     ExecFinished {
         exec_id: ExecId,
         status: ExecStatus,
@@ -103,22 +121,28 @@ pub enum Event {
         finished_at: u64,
     },
     #[serde(rename = "approval.requested")]
+    #[strum(serialize = "approval.requested")]
     ApprovalRequested { approval: Approval },
     #[serde(rename = "approval.resolved")]
+    #[strum(serialize = "approval.resolved")]
     ApprovalResolved {
         approval_id: ApprovalId,
         decision: Decision,
     },
     #[serde(rename = "elicitation.requested")]
+    #[strum(serialize = "elicitation.requested")]
     ElicitationRequested { elicitation: Elicitation },
     #[serde(rename = "elicitation.resolved")]
+    #[strum(serialize = "elicitation.resolved")]
     ElicitationResolved {
         elicitation_id: ElicitationId,
         action: ElicitationAction,
     },
     #[serde(rename = "plugin.updated")]
+    #[strum(serialize = "plugin.updated")]
     PluginUpdated { plugin: PluginInfo },
     #[serde(rename = "plugin.state")]
+    #[strum(serialize = "plugin.state")]
     PluginStateChanged {
         plugin: String,
         key: String,
@@ -126,14 +150,18 @@ pub enum Event {
     },
     /// The set of slash commands changed. Clients should fetch `command.list` again.
     #[serde(rename = "commands.changed")]
+    #[strum(serialize = "commands.changed")]
     CommandsChanged,
     #[serde(rename = "notice")]
+    #[strum(serialize = "notice")]
     Notice { notice: Notice },
     /// A durable write failed. This event is deliberately volatile: after a restart the session
     /// is again the last state that was fully written to the journal.
     #[serde(rename = "persistence.failed")]
+    #[strum(serialize = "persistence.failed")]
     PersistenceFailed { error: String },
     #[serde(rename = "custom")]
+    #[strum(serialize = "custom")]
     Custom {
         plugin: String,
         name: String,
@@ -196,35 +224,25 @@ impl Event {
     }
 
     pub fn kind(&self) -> &'static str {
-        match self {
-            Self::SessionCreated { .. } => "session.created",
-            Self::SessionUpdated { .. } => "session.updated",
-            Self::TurnStarted { .. } => "turn.started",
-            Self::TurnFinished { .. } => "turn.finished",
-            Self::PromptQueued { .. } => "prompt.queued",
-            Self::PromptDequeued { .. } => "prompt.dequeued",
-            Self::MessageStarted { .. } => "message.started",
-            Self::MessageBlock { .. } => "message.block",
-            Self::MessageDelta { .. } => "message.delta",
-            Self::MessageFinished { .. } => "message.finished",
-            Self::MessageDiscarded { .. } => "message.discarded",
-            Self::ToolStarted { .. } => "tool.started",
-            Self::ToolStatusChanged { .. } => "tool.status",
-            Self::ToolOutput { .. } => "tool.output",
-            Self::ExecStarted { .. } => "exec.started",
-            Self::ExecFinished { .. } => "exec.finished",
-            Self::ToolFinished { .. } => "tool.finished",
-            Self::ApprovalRequested { .. } => "approval.requested",
-            Self::ApprovalResolved { .. } => "approval.resolved",
-            Self::ElicitationRequested { .. } => "elicitation.requested",
-            Self::ElicitationResolved { .. } => "elicitation.resolved",
-            Self::PluginUpdated { .. } => "plugin.updated",
-            Self::PluginStateChanged { .. } => "plugin.state",
-            Self::CommandsChanged => "commands.changed",
-            Self::Notice { .. } => "notice",
-            Self::PersistenceFailed { .. } => "persistence.failed",
-            Self::Custom { .. } => "custom",
-        }
+        self.into()
+    }
+}
+
+/// Changes the model or the effort. Where it came from is only recorded together with a change.
+fn update_setting(
+    (current, current_from_config): (&mut Option<String>, &mut Option<bool>),
+    (new, from_config): (&Option<String>, &Option<bool>),
+    clear: bool,
+) {
+    if clear {
+        *current = None;
+    } else if new.is_some() {
+        current.clone_from(new);
+    } else {
+        return;
+    }
+    if from_config.is_some() {
+        *current_from_config = *from_config;
     }
 }
 
@@ -280,6 +298,40 @@ impl SessionState {
     /// clients both fold with it, so a snapshot plus later events equals a later snapshot.
     pub fn apply(&mut self, event: &Event) {
         match event {
+            Event::SessionCreated { .. }
+            | Event::SessionUpdated { .. }
+            | Event::TurnStarted { .. }
+            | Event::TurnFinished { .. }
+            | Event::PersistenceFailed { .. } => self.apply_session(event),
+            Event::PromptQueued { prompt } => self.queue.push(prompt.clone()),
+            Event::PromptDequeued { prompt_id, .. } => self.queue.retain(|p| &p.id != prompt_id),
+            Event::MessageStarted { .. }
+            | Event::MessageBlock { .. }
+            | Event::MessageDelta { .. }
+            | Event::MessageFinished { .. }
+            | Event::MessageDiscarded { .. } => self.apply_message(event),
+            Event::ToolStarted { .. }
+            | Event::ToolStatusChanged { .. }
+            | Event::ToolOutput { .. }
+            | Event::ToolFinished { .. } => self.apply_tool(event),
+            Event::ExecStarted { .. } | Event::ExecFinished { .. } => self.apply_exec(event),
+            Event::ApprovalRequested { .. }
+            | Event::ApprovalResolved { .. }
+            | Event::ElicitationRequested { .. }
+            | Event::ElicitationResolved { .. } => self.apply_user_request(event),
+            Event::PluginUpdated { .. } | Event::PluginStateChanged { .. } => self.apply_plugin(event),
+            Event::Notice { notice } => {
+                self.notices.push(notice.clone());
+                if self.notices.len() > MAX_NOTICES {
+                    self.notices.remove(0);
+                }
+            }
+            Event::CommandsChanged | Event::Custom { .. } => {}
+        }
+    }
+
+    fn apply_session(&mut self, event: &Event) {
+        match event {
             Event::SessionCreated { meta } => self.meta = meta.clone(),
             Event::SessionUpdated {
                 title,
@@ -290,29 +342,20 @@ impl SessionState {
                 clear_model,
                 clear_effort,
             } => {
+                let meta = &mut self.meta;
                 if title.is_some() {
-                    self.meta.title.clone_from(title);
+                    meta.title.clone_from(title);
                 }
-                if *clear_model {
-                    self.meta.model = None;
-                } else if model.is_some() {
-                    self.meta.model.clone_from(model);
-                }
-                if (*clear_model || model.is_some())
-                    && let Some(from_config) = model_from_config
-                {
-                    self.meta.model_from_config = Some(*from_config);
-                }
-                if *clear_effort {
-                    self.meta.effort = None;
-                } else if effort.is_some() {
-                    self.meta.effort.clone_from(effort);
-                }
-                if (*clear_effort || effort.is_some())
-                    && let Some(from_config) = effort_from_config
-                {
-                    self.meta.effort_from_config = Some(*from_config);
-                }
+                update_setting(
+                    (&mut meta.model, &mut meta.model_from_config),
+                    (model, model_from_config),
+                    *clear_model,
+                );
+                update_setting(
+                    (&mut meta.effort, &mut meta.effort_from_config),
+                    (effort, effort_from_config),
+                    *clear_effort,
+                );
             }
             Event::TurnStarted { turn_id } => self.turn = Some(turn_id.clone()),
             Event::TurnFinished { turn_id, outcome } => {
@@ -321,8 +364,13 @@ impl SessionState {
                 self.last_outcome = Some(outcome.clone());
                 self.turn_outcomes.insert(turn_id.clone(), outcome.clone());
             }
-            Event::PromptQueued { prompt } => self.queue.push(prompt.clone()),
-            Event::PromptDequeued { prompt_id, .. } => self.queue.retain(|p| &p.id != prompt_id),
+            Event::PersistenceFailed { error } => self.persistence_error = Some(error.clone()),
+            _ => unreachable!("{} is not a session event", event.kind()),
+        }
+    }
+
+    fn apply_message(&mut self, event: &Event) {
+        match event {
             Event::MessageStarted { message } => self.messages.push(message.clone()),
             Event::MessageBlock { message_id, block } => {
                 if let Some(message) = self.message_mut(message_id) {
@@ -346,6 +394,12 @@ impl SessionState {
                 }
             }
             Event::MessageDiscarded { message_id } => self.messages.retain(|m| &m.id != message_id),
+            _ => unreachable!("{} is not a message event", event.kind()),
+        }
+    }
+
+    fn apply_tool(&mut self, event: &Event) {
+        match event {
             Event::ToolStarted { run } => match self.tool_mut(&run.call_id) {
                 Some(existing) => *existing = run.clone(),
                 None => self.tools.push(run.clone()),
@@ -372,6 +426,12 @@ impl SessionState {
                     run.output.clear();
                 }
             }
+            _ => unreachable!("{} is not a tool event", event.kind()),
+        }
+    }
+
+    fn apply_exec(&mut self, event: &Event) {
+        match event {
             Event::ExecStarted { exec } => {
                 self.execs.retain(|existing| existing.id != exec.id);
                 self.execs.push(exec.clone());
@@ -390,6 +450,13 @@ impl SessionState {
                     exec.finished_at = Some(*finished_at);
                 }
             }
+            _ => unreachable!("{} is not an execution event", event.kind()),
+        }
+    }
+
+    /// Approvals and elicitations: what waits for an answer of the user.
+    fn apply_user_request(&mut self, event: &Event) {
+        match event {
             Event::ApprovalRequested { approval } => {
                 self.approvals.retain(|a| a.id != approval.id);
                 self.approvals.push(approval.clone());
@@ -402,6 +469,12 @@ impl SessionState {
             Event::ElicitationResolved { elicitation_id, .. } => {
                 self.elicitations.retain(|e| &e.id != elicitation_id)
             }
+            _ => unreachable!("{} is not a request to the user", event.kind()),
+        }
+    }
+
+    fn apply_plugin(&mut self, event: &Event) {
+        match event {
             Event::PluginUpdated { plugin } => {
                 match self.plugins.iter_mut().find(|p| p.name == plugin.name) {
                     Some(existing) => *existing = plugin.clone(),
@@ -416,14 +489,7 @@ impl SessionState {
                     entry.insert(key.clone(), value.clone());
                 }
             }
-            Event::Notice { notice } => {
-                self.notices.push(notice.clone());
-                if self.notices.len() > MAX_NOTICES {
-                    self.notices.remove(0);
-                }
-            }
-            Event::PersistenceFailed { error } => self.persistence_error = Some(error.clone()),
-            Event::CommandsChanged | Event::Custom { .. } => {}
+            _ => unreachable!("{} is not a plugin event", event.kind()),
         }
     }
 
@@ -554,6 +620,48 @@ mod tests {
         for event in events.as_array().unwrap() {
             state.apply(&serde_json::from_value(event.clone()).unwrap());
         }
+    }
+
+    #[test]
+    fn every_event_has_one_name_one_json_form_and_a_place_in_the_state() {
+        let mut s = state();
+        let mut kinds = Vec::new();
+        for text in [
+            r#"{"type":"session.created","meta":{"id":"s","cwd":"/","created_at":0,"title":null,"model":null,"parent":null,"depth":0}}"#,
+            r#"{"type":"session.updated","title":"t","model":"m","effort":"e","model_from_config":true,"effort_from_config":false}"#,
+            r#"{"type":"turn.started","turn_id":"t"}"#,
+            r#"{"type":"turn.finished","turn_id":"t","outcome":{"type":"completed"}}"#,
+            r#"{"type":"prompt.queued","prompt":{"id":"p","blocks":[]}}"#,
+            r#"{"type":"prompt.dequeued","prompt_id":"p","turn_id":"t"}"#,
+            r#"{"type":"message.started","message":{"id":"m","role":"assistant","blocks":[],"created_at":1}}"#,
+            r#"{"type":"message.block","message_id":"m","block":{"type":"text","text":"a"}}"#,
+            r#"{"type":"message.delta","message_id":"m","kind":"text","text":"b"}"#,
+            r#"{"type":"message.finished","message":{"id":"m","role":"assistant","blocks":[],"created_at":1}}"#,
+            r#"{"type":"message.discarded","message_id":"m"}"#,
+            r#"{"type":"tool.started","run":{"call_id":"c","name":"n","input":{},"title":"t","status":"pending","output":"","content":[]}}"#,
+            r#"{"type":"tool.status","call_id":"c","status":"running"}"#,
+            r#"{"type":"tool.output","call_id":"c","text":"o"}"#,
+            r#"{"type":"tool.finished","call_id":"c","status":"completed","content":[]}"#,
+            r#"{"type":"exec.started","exec":{"id":"e","pid":1,"command":"x","cwd":"/","log_path":"/l","status":"running","started_at":1}}"#,
+            r#"{"type":"exec.finished","exec_id":"e","status":"exited","exit_code":0,"finished_at":2}"#,
+            r#"{"type":"approval.requested","approval":{"id":"a","title":"t","detail":"","reason":"","created_at":1}}"#,
+            r#"{"type":"approval.resolved","approval_id":"a","decision":"allow"}"#,
+            r#"{"type":"elicitation.requested","elicitation":{"id":"q","message":"m","url":"https://a/","created_at":1}}"#,
+            r#"{"type":"elicitation.resolved","elicitation_id":"q","action":{"action":"decline"}}"#,
+            r#"{"type":"plugin.updated","plugin":{"name":"p","version":"1","description":"","source":"builtin","state":"active"}}"#,
+            r#"{"type":"plugin.state","plugin":"p","key":"k","value":1}"#,
+            r#"{"type":"commands.changed"}"#,
+            r#"{"type":"notice","notice":{"id":"n","level":"info","source":"s","text":"t","created_at":1}}"#,
+            r#"{"type":"persistence.failed","error":"e"}"#,
+            r#"{"type":"custom","plugin":"p","name":"n","payload":null}"#,
+        ] {
+            let event: Event = serde_json::from_str(text).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), text);
+            assert_eq!(serde_json::to_value(&event).unwrap()["type"], event.kind());
+            s.apply(&event);
+            kinds.push(event.kind());
+        }
+        assert_eq!(kinds, <Event as strum::VariantNames>::VARIANTS);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-use super::{parse, resolve};
-use crate::host::{OpResult, PluginError};
+use super::resources::{parse, resolve};
+use crate::error::{OpResult, PluginError};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
@@ -67,17 +67,7 @@ fn run(cwd: &Path, op: &str, args: Value, cancelled: &AtomicBool) -> OpResult {
             fs::write(&path, args.text).map_err(named)?;
             Value::Null
         }
-        "fs.stat" => match fs::metadata(&path) {
-            Ok(meta) => json!({
-                "type": if meta.is_dir() { "directory" } else { "file" },
-                "size": meta.len(),
-                "modified_at": meta.modified().ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64),
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Null,
-            Err(e) => return Err(named(e)),
-        },
+        "fs.stat" => stat(&path).map_err(named)?,
         "fs.list" => {
             let mut entries = fs::read_dir(&path)
                 .map_err(named)?
@@ -100,18 +90,34 @@ fn run(cwd: &Path, op: &str, args: Value, cancelled: &AtomicBool) -> OpResult {
             Value::Null
         }
         "fs.remove" => {
-            let directory = fs::symlink_metadata(&path).map_err(named)?.is_dir();
-            if directory {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            }
-            .map_err(named)?;
+            remove(&path).map_err(named)?;
             Value::Null
         }
         "fs.resolve" => real_path(&path).to_string_lossy().into(),
         _ => return Err(PluginError::new(format!("unknown operation: {op}"))),
     })
+}
+
+fn stat(path: &Path) -> io::Result<Value> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(json!({
+            "type": if meta.is_dir() { "directory" } else { "file" },
+            "size": meta.len(),
+            "modified_at": meta.modified().ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64),
+        })),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(e) => Err(e),
+    }
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
 }
 
 /// Follows symlinks through the part of the path that exists, so that a file about to be

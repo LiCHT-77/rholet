@@ -204,13 +204,7 @@ impl Renderer<'_> {
                     links: Vec::new(),
                 });
             }
-            NodeValue::Emph(_) => style.add_modifier(Modifier::ITALIC),
-            NodeValue::Strong(_) => style.add_modifier(Modifier::BOLD),
-            NodeValue::Strikethrough(_) => style.add_modifier(Modifier::CROSSED_OUT),
-            NodeValue::Link(_) | NodeValue::Image(_) => {
-                style.fg(Color::Blue).add_modifier(Modifier::UNDERLINED)
-            }
-            _ => style,
+            mark => mark_style(mark, style),
         };
         if depth >= MAX_DEPTH {
             for node in node.descendants() {
@@ -230,36 +224,7 @@ impl Renderer<'_> {
             self.inline(child, style, depth + 1, lines);
         }
         if let NodeValue::Link(link) | NodeValue::Image(link) = &data.value {
-            let label: String = lines[first_line..]
-                .iter()
-                .enumerate()
-                .flat_map(|(i, line)| &line.spans[if i == 0 { first_span } else { 0 }..])
-                .map(|span| span.content.as_ref())
-                .collect();
-            let url: std::sync::Arc<str> = plain(&link.url).into();
-            if !url.is_empty() {
-                for (index, line) in lines.iter_mut().enumerate().skip(first_line) {
-                    line.links.push(TextLink {
-                        start: if index == first_line { first_width } else { 0 },
-                        end: spans_width(&line.spans),
-                        url: url.clone(),
-                    });
-                }
-            }
-            let line = lines.last_mut().expect("there is always a line");
-            if label.is_empty() {
-                let start = spans_width(&line.spans);
-                line.spans.push(Span::styled(url.to_string(), style));
-                let end = spans_width(&line.spans);
-                if !url.is_empty() {
-                    line.links.push(TextLink { start, end, url });
-                }
-            } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(url.as_ref()) {
-                let start = spans_width(&line.spans) + 2;
-                let end = start + url.width();
-                line.spans.push(Span::styled(format!(" ({url})"), DIM));
-                line.links.push(TextLink { start, end, url });
-            }
+            link_label(lines, &link.url, style, first_line, first_span, first_width);
         }
     }
 
@@ -285,17 +250,9 @@ impl Renderer<'_> {
         let available = self
             .width
             .saturating_sub(self.prefix.width() + 3 * columns.saturating_sub(1));
-        let mut widths = vec![1; columns];
-        for (column, cell) in rows.iter().flat_map(|row| row.iter().enumerate()) {
-            let natural = cell.iter().map(|line| spans_width(&line.0)).max().unwrap_or(0);
-            widths[column] = widths[column].max(natural.min(available));
-        }
-        while widths.iter().sum::<usize>() > available {
-            match widths.iter_mut().max_by_key(|width| **width) {
-                Some(widest) if *widest > MIN_COLUMN => *widest -= 1,
-                _ => return self.table_as_records(rows),
-            }
-        }
+        let Some(widths) = column_widths(&rows, columns, available) else {
+            return self.table_as_records(rows);
+        };
 
         let cells: Vec<Vec<Vec<TableLine>>> = rows
             .into_iter()
@@ -485,6 +442,73 @@ impl Renderer<'_> {
             },
         });
     }
+}
+
+fn mark_style(mark: &NodeValue, style: Style) -> Style {
+    match mark {
+        NodeValue::Emph(_) => style.add_modifier(Modifier::ITALIC),
+        NodeValue::Strong(_) => style.add_modifier(Modifier::BOLD),
+        NodeValue::Strikethrough(_) => style.add_modifier(Modifier::CROSSED_OUT),
+        NodeValue::Link(_) | NodeValue::Image(_) => style.fg(Color::Blue).add_modifier(Modifier::UNDERLINED),
+        _ => style,
+    }
+}
+
+/// Links what was rendered since the label began, and shows the address unless the label is the address.
+fn link_label(
+    lines: &mut [InlineLine],
+    url: &str,
+    style: Style,
+    first_line: usize,
+    first_span: usize,
+    first_width: usize,
+) {
+    let label: String = lines[first_line..]
+        .iter()
+        .enumerate()
+        .flat_map(|(i, line)| &line.spans[if i == 0 { first_span } else { 0 }..])
+        .map(|span| span.content.as_ref())
+        .collect();
+    let url: std::sync::Arc<str> = plain(url).into();
+    if !url.is_empty() {
+        for (index, line) in lines.iter_mut().enumerate().skip(first_line) {
+            line.links.push(TextLink {
+                start: if index == first_line { first_width } else { 0 },
+                end: spans_width(&line.spans),
+                url: url.clone(),
+            });
+        }
+    }
+    let line = lines.last_mut().expect("there is always a line");
+    if label.is_empty() {
+        let start = spans_width(&line.spans);
+        line.spans.push(Span::styled(url.to_string(), style));
+        let end = spans_width(&line.spans);
+        if !url.is_empty() {
+            line.links.push(TextLink { start, end, url });
+        }
+    } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(url.as_ref()) {
+        let start = spans_width(&line.spans) + 2;
+        let end = start + url.width();
+        line.spans.push(Span::styled(format!(" ({url})"), DIM));
+        line.links.push(TextLink { start, end, url });
+    }
+}
+
+/// Narrows the widest columns until the table fits, unless that leaves too little to read.
+fn column_widths(rows: &[Vec<Vec<TableLine>>], columns: usize, available: usize) -> Option<Vec<usize>> {
+    let mut widths = vec![1; columns];
+    for (column, cell) in rows.iter().flat_map(|row| row.iter().enumerate()) {
+        let natural = cell.iter().map(|line| spans_width(&line.0)).max().unwrap_or(0);
+        widths[column] = widths[column].max(natural.min(available));
+    }
+    while widths.iter().sum::<usize>() > available {
+        match widths.iter_mut().max_by_key(|width| **width) {
+            Some(widest) if *widest > MIN_COLUMN => *widest -= 1,
+            _ => return None,
+        }
+    }
+    Some(widths)
 }
 
 fn join_lines(lines: &[TableLine]) -> (Spans, Vec<TextLink>) {

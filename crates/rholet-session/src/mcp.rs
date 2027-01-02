@@ -1,11 +1,17 @@
 //! Host operations of the MCP plugin.
 
-use crate::session::Session;
+pub mod handle;
+
+use crate::{
+    args::{failed, parse},
+    session::Session,
+};
+use handle::{McpHandle, McpResource};
 use rholet_mcp::{
     AppCsp, AppHost, ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoint, ServerConfig, SignIn,
 };
-use rholet_plugin::{PluginError, host::OpResult};
-use serde::{Deserialize, de::DeserializeOwned};
+use rholet_plugin::{OpResult, PluginError};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -17,18 +23,6 @@ use std::{
 };
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
-
-#[derive(Clone)]
-pub enum McpResource {
-    Connection(Arc<Connection>),
-    SignIn(Arc<SignIn>),
-    Apps(Arc<AppHost>),
-}
-
-pub struct McpHandle {
-    pub plugin: String,
-    pub resource: McpResource,
-}
 
 #[derive(Deserialize)]
 struct Connect {
@@ -49,10 +43,6 @@ struct Respond {
     result: Value,
 }
 
-fn parse<T: DeserializeOwned>(args: Value) -> OpResult<T> {
-    Ok(serde_json::from_value(args)?)
-}
-
 fn http(server: &ServerConfig) -> OpResult<&HttpEndpoint> {
     match &server.endpoint {
         Endpoint::Http(server) => Ok(server),
@@ -60,10 +50,6 @@ fn http(server: &ServerConfig) -> OpResult<&HttpEndpoint> {
             "only servers with a url use sign-in; a command gets its credentials from env",
         )),
     }
-}
-
-fn failed(e: anyhow::Error) -> PluginError {
-    PluginError::new(format!("{e:#}"))
 }
 
 impl Session {
@@ -110,21 +96,7 @@ impl Session {
 
     pub(crate) async fn call_mcp(self: Arc<Self>, plugin: String, op: &str, args: Value) -> OpResult {
         match op {
-            "connect" => {
-                let Connect { name, server, client } = parse(args)?;
-                let cwd = self.hub.read(|s| s.meta.cwd.clone());
-                match Connection::open(&name, &server, client, Path::new(&cwd), &self.paths).await {
-                    Ok(connection) => {
-                        let server = connection.server().clone();
-                        let rid = self.keep_mcp(plugin, McpResource::Connection(connection.into()));
-                        Ok(json!({"rid": rid, "server": server}))
-                    }
-                    Err(ConnectError::Unauthorized { challenge }) => {
-                        Ok(json!({"unauthorized": challenge.unwrap_or_default()}))
-                    }
-                    Err(e) => Err(PluginError::new(e)),
-                }
-            }
+            "connect" => self.connect_mcp(plugin, parse(args)?).await,
             "request" => {
                 let connection = self.mcp_connection(&plugin, &args)?;
                 let outcome = connection.request(parse(args)?).await;
@@ -144,11 +116,7 @@ impl Session {
                 let resource = self.mcp_resource(&plugin, &args)?;
                 let rid = args["rid"].as_u64().unwrap_or_default() as u32;
                 self.mcp.lock().unwrap().remove(&rid);
-                match resource {
-                    McpResource::Connection(connection) => connection.close().await,
-                    McpResource::SignIn(sign_in) => sign_in.close().await,
-                    McpResource::Apps(_) => {}
-                }
+                resource.close().await;
                 Ok(Value::Null)
             }
             "sign_in" => {
@@ -176,33 +144,57 @@ impl Session {
                 let removed = rholet_mcp::sign_out(&self.paths, http(&server)?);
                 Ok(removed.map_err(failed)?.into())
             }
-            "apps_open" => {
+            _ => match op.strip_prefix("apps_") {
+                Some(op) => self.call_mcp_apps(plugin, op, args).await,
+                None => Err(PluginError::new(format!("unknown operation: mcp.{op}"))),
+            },
+        }
+    }
+
+    async fn connect_mcp(&self, plugin: String, Connect { name, server, client }: Connect) -> OpResult {
+        let cwd = self.hub.read(|s| s.meta.cwd.clone());
+        match Connection::open(&name, &server, client, Path::new(&cwd), &self.paths).await {
+            Ok(connection) => {
+                let server = connection.server().clone();
+                let rid = self.keep_mcp(plugin, McpResource::Connection(connection.into()));
+                Ok(json!({"rid": rid, "server": server}))
+            }
+            Err(ConnectError::Unauthorized { challenge }) => {
+                Ok(json!({"unauthorized": challenge.unwrap_or_default()}))
+            }
+            Err(e) => Err(PluginError::new(e)),
+        }
+    }
+
+    async fn call_mcp_apps(&self, plugin: String, op: &str, args: Value) -> OpResult {
+        match op {
+            "open" => {
                 let apps = AppHost::start().await.map_err(failed)?;
                 let url = apps.url();
                 let rid = self.keep_mcp(plugin, McpResource::Apps(apps.into()));
                 Ok(json!({"rid": rid, "url": url}))
             }
-            "apps_sandbox" => {
+            "sandbox" => {
                 let apps = self.mcp_apps(&plugin, &args)?;
                 let mut csp: AppCsp = parse(args["csp"].clone())?;
                 let refused = csp.sanitize();
                 let url = apps.sandbox(&csp).map_err(failed)?;
                 Ok(json!({"url": url, "csp": csp, "refused": refused}))
             }
-            "apps_close_sandbox" => {
+            "close_sandbox" => {
                 let apps = self.mcp_apps(&plugin, &args)?;
                 apps.close_sandbox(args["url"].as_str().unwrap_or_default());
                 Ok(Value::Null)
             }
-            "apps_send" => {
+            "send" => {
                 let apps = self.mcp_apps(&plugin, &args)?;
                 Ok(apps.send(args["message"].clone()).into())
             }
-            "apps_next_event" => {
+            "next_event" => {
                 let apps = self.mcp_apps(&plugin, &args)?;
                 Ok(json!(apps.next_event().await))
             }
-            _ => Err(PluginError::new(format!("unknown operation: mcp.{op}"))),
+            _ => Err(PluginError::new(format!("unknown operation: mcp.apps_{op}"))),
         }
     }
 

@@ -4,6 +4,8 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const PROTOCOL_VERSION: u32 = 6;
+
 pub mod session {
     pub const GET: &str = "session.get";
     pub const HISTORY: &str = "session.history";

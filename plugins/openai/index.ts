@@ -87,8 +87,22 @@ const apiError = async (id: string, response: Response) => {
 
 const STOP_REASONS: Record<string, string> = { stop: "end_turn", tool_calls: "tool_use", length: "max_tokens" };
 
+type Calls = Map<number, { id: string; name: string; json: string }>;
+
+/** A tool call arrives in parts. */
+const collectCalls = (calls: Calls, parts: any[]) => {
+  for (const part of parts) {
+    const index = part.index ?? calls.size;
+    const call = calls.get(index) ?? { id: "", name: "", json: "" };
+    call.id ||= part.id ?? "";
+    call.name ||= part.function?.name ?? "";
+    call.json += part.function?.arguments ?? "";
+    calls.set(index, call);
+  }
+};
+
 async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
-  const calls = new Map<number, { id: string; name: string; json: string }>();
+  const calls: Calls = new Map();
   let response_id: string | undefined;
   let reason: string | undefined;
   for await (const { data } of response.events()) {
@@ -115,14 +129,7 @@ async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
     const thinking = delta.reasoning_content ?? delta.reasoning;
     if (thinking) yield { type: "thinking", text: thinking };
     if (delta.content) yield { type: "text", text: delta.content };
-    for (const part of delta.tool_calls ?? []) {
-      const index = part.index ?? calls.size;
-      const call = calls.get(index) ?? { id: "", name: "", json: "" };
-      call.id ||= part.id ?? "";
-      call.name ||= part.function?.name ?? "";
-      call.json += part.function?.arguments ?? "";
-      calls.set(index, call);
-    }
+    collectCalls(calls, delta.tool_calls ?? []);
     if (choice.finish_reason) reason = choice.finish_reason;
   }
   if (!reason) throw Object.assign(new Error("the response ended early"), { retryable: true });

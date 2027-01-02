@@ -2,14 +2,16 @@ use crate::{
     connection::{Connection, Message},
     editor::Editor,
     form::{Form, FormKey},
+    row::Cache,
     text::CopyText,
-    view::Cache,
 };
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use rholet_client::{Live, RpcClient};
 use rholet_protocol::{
-    Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, Notice, NoticeId, NoticeLevel,
-    SessionStatus, SessionSummary,
+    Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, EventEnvelope, HistoryPage, Notice,
+    NoticeId, NoticeLevel, SessionStatus, SessionSummary, Snapshot,
     method::{CommandInfo, ElicitationParams, session as methods},
     now_ms,
 };
@@ -324,55 +326,9 @@ impl App {
 
     pub fn on_message(&mut self, message: Message) {
         match message {
-            Message::Snapshot(snapshot, _) if snapshot.state.meta.id != self.connection.session => {}
-            Message::Snapshot(snapshot, rpc) => {
-                self.history_generation += 1;
-                self.has_history = snapshot.has_history;
-                self.history_before = snapshot.history_before.clone();
-                self.history_loading = false;
-                self.wants_history = false;
-                self.history_scroll_extra = 0;
-                self.live = Some(Live(*snapshot));
-                self.connection.list_commands(&rpc);
-                self.link = Link::Up(rpc);
-            }
-            Message::Event(event) => {
-                let commands_changed = matches!(event.event, rholet_protocol::Event::CommandsChanged);
-                if let Some(live) = &mut self.live {
-                    live.apply(&event);
-                }
-                if commands_changed && let Link::Up(rpc) = &self.link {
-                    self.connection.list_commands(rpc);
-                }
-            }
-            Message::History { generation, page } => {
-                if generation == self.history_generation {
-                    self.history_loading = false;
-                    if let Some(live) = &mut self.live {
-                        let state = &mut live.0.state;
-                        let known: std::collections::HashSet<_> =
-                            state.messages.iter().map(|m| m.id.clone()).collect();
-                        let messages: Vec<_> = page
-                            .messages
-                            .into_iter()
-                            .filter(|message| !known.contains(&message.id))
-                            .collect();
-                        let known_tools: std::collections::HashSet<_> =
-                            state.tools.iter().map(|run| run.call_id.clone()).collect();
-                        for run in page.tools {
-                            if !known_tools.contains(&run.call_id) {
-                                state.tools.push(run);
-                            }
-                        }
-                        let mut older = messages;
-                        older.extend(std::mem::take(&mut state.messages));
-                        state.messages = older;
-                        self.scroll += std::mem::take(&mut self.history_scroll_extra);
-                        self.has_history = page.has_more;
-                        self.history_before = page.next_before;
-                    }
-                }
-            }
+            Message::Snapshot(snapshot, rpc) => self.on_snapshot(*snapshot, rpc),
+            Message::Event(event) => self.on_event(&event),
+            Message::History { generation, page } => self.on_history(generation, *page),
             Message::HistoryFailed { generation, error } => {
                 if generation == self.history_generation {
                     self.history_loading = false;
@@ -393,31 +349,92 @@ impl App {
                 self.say(NoticeLevel::Error, error);
             }
             Message::Commands(commands) => self.commands = commands,
-            Message::Models(models) => {
-                let current = self.live.as_ref().and_then(|l| l.0.state.meta.model.clone());
-                if let Some(Overlay::Models {
-                    list,
-                    query,
-                    selected,
-                    loading,
-                }) = &mut self.overlay
-                {
-                    *list = merge_models(current.as_deref(), models);
-                    *loading = false;
-                    let visible = filtered_models(list, query);
-                    if query.is_empty() {
-                        *selected = current
-                            .as_deref()
-                            .and_then(|cur| visible.iter().position(|m| *m == cur))
-                            .unwrap_or(0);
-                    } else {
-                        *selected = (*selected).min(visible.len().saturating_sub(1));
-                    }
-                }
-            }
+            Message::Models(models) => self.on_models(models),
             Message::Output(text) => self.say(NoticeLevel::Info, text),
             Message::Error(text) => self.say(NoticeLevel::Error, text),
         }
+        self.follow_requests();
+    }
+
+    fn on_snapshot(&mut self, snapshot: Snapshot, rpc: RpcClient) {
+        if snapshot.state.meta.id != self.connection.session {
+            return;
+        }
+        self.history_generation += 1;
+        self.has_history = snapshot.has_history;
+        self.history_before = snapshot.history_before.clone();
+        self.history_loading = false;
+        self.wants_history = false;
+        self.history_scroll_extra = 0;
+        self.live = Some(Live(snapshot));
+        self.connection.list_commands(&rpc);
+        self.link = Link::Up(rpc);
+    }
+
+    fn on_event(&mut self, event: &EventEnvelope) {
+        if let Some(live) = &mut self.live {
+            live.apply(event);
+        }
+        if matches!(event.event, rholet_protocol::Event::CommandsChanged)
+            && let Link::Up(rpc) = &self.link
+        {
+            self.connection.list_commands(rpc);
+        }
+    }
+
+    fn on_history(&mut self, generation: u64, page: HistoryPage) {
+        if generation != self.history_generation {
+            return;
+        }
+        self.history_loading = false;
+        let Some(live) = &mut self.live else { return };
+        let state = &mut live.0.state;
+        let known: std::collections::HashSet<_> = state.messages.iter().map(|m| m.id.clone()).collect();
+        let messages: Vec<_> = page
+            .messages
+            .into_iter()
+            .filter(|message| !known.contains(&message.id))
+            .collect();
+        let known_tools: std::collections::HashSet<_> =
+            state.tools.iter().map(|run| run.call_id.clone()).collect();
+        for run in page.tools {
+            if !known_tools.contains(&run.call_id) {
+                state.tools.push(run);
+            }
+        }
+        let mut older = messages;
+        older.extend(std::mem::take(&mut state.messages));
+        state.messages = older;
+        self.scroll += std::mem::take(&mut self.history_scroll_extra);
+        self.has_history = page.has_more;
+        self.history_before = page.next_before;
+    }
+
+    fn on_models(&mut self, models: Vec<String>) {
+        let current = self.live.as_ref().and_then(|l| l.0.state.meta.model.clone());
+        if let Some(Overlay::Models {
+            list,
+            query,
+            selected,
+            loading,
+        }) = &mut self.overlay
+        {
+            *list = merge_models(current.as_deref(), models);
+            *loading = false;
+            let visible = filtered_models(list, query);
+            if query.is_empty() {
+                *selected = current
+                    .as_deref()
+                    .and_then(|cur| visible.iter().position(|m| *m == cur))
+                    .unwrap_or(0);
+            } else {
+                *selected = (*selected).min(visible.len().saturating_sub(1));
+            }
+        }
+    }
+
+    /// Keeps what answers an approval or an elicitation in step with the one that waits first.
+    fn follow_requests(&mut self) {
         let shown = self.approval().map(|a| a.id.clone());
         if shown.is_none() {
             self.approval_command_input = false;
@@ -435,45 +452,51 @@ impl App {
     pub fn on_terminal(&mut self, event: Event) {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key),
-            Event::Paste(text) => {
-                if let Some(Overlay::Models { query, selected, .. }) = &mut self.overlay {
-                    query.push_str(text.trim_matches(['\r', '\n']));
-                    *selected = 0;
-                } else if self.elicitation().is_some() {
-                    if let Some(editor) = self.elicitation_form.as_mut().and_then(Form::focused_text) {
-                        editor.insert(&text);
-                    }
-                } else if self.approval().is_none() {
-                    self.editor.insert(&text);
-                    self.sync_suggestion_selection();
+            Event::Paste(text) => self.paste(&text),
+            Event::Mouse(mouse) => self.on_mouse(mouse),
+            _ => {}
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if let Some(Overlay::Models { query, selected, .. }) = &mut self.overlay {
+            query.push_str(text.trim_matches(['\r', '\n']));
+            *selected = 0;
+        } else if self.elicitation().is_some() {
+            if let Some(editor) = self.elicitation_form.as_mut().and_then(Form::focused_text) {
+                editor.insert(text);
+            }
+        } else if self.approval().is_none() {
+            self.editor.insert(text);
+            self.sync_suggestion_selection();
+        }
+    }
+
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_up(WHEEL),
+            MouseEventKind::ScrollDown => self.scroll_down(WHEEL),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.overlay.is_none() && (mouse.row as usize) < self.height {
+                    self.selection = Some(Selection::at(mouse.row as usize, mouse.column as usize));
+                    self.copy_status = None;
+                } else {
+                    self.selection = None;
                 }
             }
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.scroll_up(WHEEL),
-                MouseEventKind::ScrollDown => self.scroll_down(WHEEL),
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if self.overlay.is_none() && (mouse.row as usize) < self.height {
-                        self.selection = Some(Selection::at(mouse.row as usize, mouse.column as usize));
-                        self.copy_status = None;
-                    } else {
-                        self.selection = None;
-                    }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let point = self.mouse_point(mouse.row, mouse.column);
+                if let Some(selection) = &mut self.selection {
+                    selection.head = point;
                 }
-                MouseEventKind::Drag(MouseButton::Left) => {
-                    let point = self.mouse_point(mouse.row, mouse.column);
-                    if let Some(selection) = &mut self.selection {
-                        selection.head = point;
-                    }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let point = self.mouse_point(mouse.row, mouse.column);
+                if let Some(selection) = &mut self.selection {
+                    selection.head = point;
                 }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    let point = self.mouse_point(mouse.row, mouse.column);
-                    if let Some(selection) = &mut self.selection {
-                        selection.head = point;
-                    }
-                    self.finish_selection();
-                }
-                _ => {}
-            },
+                self.finish_selection();
+            }
             _ => {}
         }
     }
@@ -601,31 +624,27 @@ impl App {
             }
             return;
         }
-        if control && matches!(key.code, KeyCode::Char('o')) {
-            self.expanded = !self.expanded;
+        if self.common_key(key) {
             return;
-        }
-        match key.code {
-            KeyCode::PageUp => return self.scroll_up(self.height),
-            KeyCode::PageDown => return self.scroll_down(self.height),
-            KeyCode::F(1) => {
-                self.overlay = Some(Overlay::Help { scroll: 0 });
-                return;
-            }
-            _ => {}
         }
         if !self.form_interactive {
-            if key.code == KeyCode::Esc && self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) {
-                self.call(methods::CANCEL, json!({}));
+            if key.code == KeyCode::Esc {
+                self.cancel_turn();
             }
             return;
         }
+        if let Some(form) = &mut self.elicitation_form {
+            let action = form.key(key);
+            self.on_form_key(action);
+        }
+    }
+
+    fn on_form_key(&mut self, key: FormKey) {
         let Some(form) = &mut self.elicitation_form else {
             return;
         };
-        let incomplete = self.form_incomplete;
-        match form.key(key) {
-            FormKey::Submit if incomplete => {
+        match key {
+            FormKey::Submit | FormKey::Open if self.form_incomplete => {
                 form.error = Some(match form.mode {
                     ElicitationMode::Url { .. } => "Address hidden: widen the terminal or decline.".into(),
                     ElicitationMode::Form { .. } => "Form hidden: widen the terminal or decline.".into(),
@@ -635,9 +654,6 @@ impl App {
                 Ok(action) => self.respond_elicitation(action),
                 Err(error) => form.error = Some(error),
             },
-            FormKey::Open if incomplete => {
-                form.error = Some("Address hidden: widen the terminal or decline.".into());
-            }
             FormKey::Open => {
                 let ElicitationMode::Url { url } = &form.mode else {
                     return;
@@ -807,57 +823,64 @@ impl App {
     }
 
     fn on_overlay_key(&mut self, key: KeyEvent) {
-        if let Some(Overlay::Help { scroll }) = &mut self.overlay {
-            match key.code {
+        match &mut self.overlay {
+            Some(Overlay::Help { scroll }) => match key.code {
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down => *scroll = scroll.saturating_add(1),
                 _ => self.overlay = None,
-            }
-            return;
+            },
+            Some(Overlay::Models { .. }) => self.key_in_models(key),
+            Some(Overlay::Sessions { .. }) => self.key_in_sessions(key),
+            None => {}
         }
-        if let Some(Overlay::Models {
+    }
+
+    fn key_in_models(&mut self, key: KeyEvent) {
+        let Some(Overlay::Models {
             list,
             query,
             selected,
             ..
         }) = &mut self.overlay
-        {
-            let control = key.modifiers.contains(KeyModifiers::CONTROL);
-            match key.code {
-                KeyCode::Up => *selected = selected.saturating_sub(1),
-                KeyCode::Down => {
-                    let len = filtered_models(list, query).len();
-                    *selected = (*selected + 1).min(len.saturating_sub(1));
-                }
-                KeyCode::Enter => {
-                    let chosen = filtered_models(list, query)
-                        .get(*selected)
-                        .map(|model| (*model).to_owned());
-                    self.overlay = None;
-                    if let Some(model) = chosen {
-                        self.set_model(model);
-                    }
-                }
-                KeyCode::Esc => self.overlay = None,
-                KeyCode::Char('c') if control => self.overlay = None,
-                KeyCode::Char('u') if control => {
-                    query.clear();
-                    *selected = 0;
-                }
-                KeyCode::Backspace => {
-                    query.pop();
-                    *selected = 0;
-                }
-                KeyCode::Char(c) if !control => {
-                    query.push(c);
-                    *selected = 0;
-                }
-                _ => {}
-            }
+        else {
             return;
+        };
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => {
+                let len = filtered_models(list, query).len();
+                *selected = (*selected + 1).min(len.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                let chosen = filtered_models(list, query)
+                    .get(*selected)
+                    .map(|model| (*model).to_owned());
+                self.overlay = None;
+                if let Some(model) = chosen {
+                    self.set_model(model);
+                }
+            }
+            KeyCode::Esc => self.overlay = None,
+            KeyCode::Char('c') if control => self.overlay = None,
+            KeyCode::Char('u') if control => {
+                query.clear();
+                *selected = 0;
+            }
+            KeyCode::Backspace => {
+                query.pop();
+                *selected = 0;
+            }
+            KeyCode::Char(c) if !control => {
+                query.push(c);
+                *selected = 0;
+            }
+            _ => {}
         }
+    }
+
+    fn key_in_sessions(&mut self, key: KeyEvent) {
         let Some(Overlay::Sessions { list, selected }) = &mut self.overlay else {
-            self.overlay = None;
             return;
         };
         match key.code {
@@ -880,101 +903,126 @@ impl App {
         if self.overlay.is_some() {
             return self.on_overlay_key(key);
         }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let newline = key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
         if self.approval().is_some() {
-            let typing_command = self.approval_command_input && self.editor.text().starts_with('/');
-            match key.code {
-                KeyCode::Char('/') if !control && self.editor.is_empty() => {
-                    self.editor.insert("/");
-                    self.approval_command_input = true;
+            self.key_in_approval(key);
+        } else if self.elicitation().is_some() {
+            return self.key_in_elicitation(key);
+        } else {
+            self.key_in_composer(key);
+        }
+        self.sync_suggestion_selection();
+    }
+
+    /// Keys that mean the same whatever waits for an answer. Returns whether the key was one of them.
+    fn common_key(&mut self, key: KeyEvent) -> bool {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c' | 'd') if control && self.editor.is_empty() => self.quit = true,
+            KeyCode::Char('o') if control => self.expanded = !self.expanded,
+            KeyCode::PageUp => self.scroll_up(self.height),
+            KeyCode::PageDown => self.scroll_down(self.height),
+            KeyCode::F(1) => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            _ => return false,
+        }
+        true
+    }
+
+    fn cancel_turn(&mut self) {
+        if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) {
+            self.call(methods::CANCEL, json!({}));
+        }
+    }
+
+    fn key_in_approval(&mut self, key: KeyEvent) {
+        if self.key_in_approval_command(key) || self.common_key(key) {
+            return;
+        }
+        match key.code {
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(choice) = Self::approval_key_choice(c) {
+                    self.approval_choice = choice;
                 }
-                KeyCode::Char(c) if typing_command && !control => {
-                    self.editor.insert(c.encode_utf8(&mut [0; 4]))
-                }
-                KeyCode::Backspace if typing_command => self.editor.backspace(),
-                KeyCode::Enter if typing_command && key.modifiers.is_empty() => self.submit(),
-                KeyCode::Esc if typing_command => {
-                    self.editor.clear();
-                    self.approval_command_input = false;
-                }
-                KeyCode::Char(c) if !control && Self::approval_key_choice(c).is_some() => {
-                    self.approval_choice = Self::approval_key_choice(c).expect("checked by the guard");
-                }
-                KeyCode::Up | KeyCode::Left => self.move_approval_choice(-1),
-                KeyCode::Down | KeyCode::Right => self.move_approval_choice(1),
-                KeyCode::Enter if key.modifiers.is_empty() && self.approval_interactive => {
-                    let decision = self.selected_decision();
-                    self.respond(decision);
-                }
-                KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
-                    self.call(methods::CANCEL, json!({}));
-                }
-                KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
-                KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
-                KeyCode::Char('o') if control => self.expanded = !self.expanded,
-                KeyCode::PageUp => self.scroll_up(self.height),
-                KeyCode::PageDown => self.scroll_down(self.height),
-                KeyCode::F(1) => self.overlay = Some(Overlay::Help { scroll: 0 }),
-                _ => {}
             }
-            self.sync_suggestion_selection();
+            KeyCode::Up | KeyCode::Left => self.move_approval_choice(-1),
+            KeyCode::Down | KeyCode::Right => self.move_approval_choice(1),
+            KeyCode::Enter if key.modifiers.is_empty() && self.approval_interactive => {
+                let decision = self.selected_decision();
+                self.respond(decision);
+            }
+            KeyCode::Esc => self.cancel_turn(),
+            _ => {}
+        }
+    }
+
+    /// Commands can be typed while an approval waits. Returns whether the key went to the command.
+    fn key_in_approval_command(&mut self, key: KeyEvent) -> bool {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let typing_command = self.approval_command_input && self.editor.text().starts_with('/');
+        match key.code {
+            KeyCode::Char('/') if !control && self.editor.is_empty() => {
+                self.editor.insert("/");
+                self.approval_command_input = true;
+            }
+            _ if !typing_command => return false,
+            KeyCode::Char(c) if !control => self.editor.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Backspace => self.editor.backspace(),
+            KeyCode::Enter if key.modifiers.is_empty() => self.submit(),
+            KeyCode::Esc => {
+                self.editor.clear();
+                self.approval_command_input = false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_in_composer(&mut self, key: KeyEvent) {
+        if self.common_key(key) || self.composer_shortcut(key) || self.key_in_suggestions(key) {
             return;
         }
-        if self.elicitation().is_some() {
-            self.key_in_elicitation(key);
-            return;
-        }
-        let suggesting = !self.suggestions().is_empty();
         match key.code {
             KeyCode::Char('r') if matches!(self.link, Link::Stopped) && self.editor.is_empty() => {
                 self.switch(self.connection.session.clone());
             }
-            KeyCode::Enter if newline => self.editor.insert("\n"),
+            KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => {
+                self.editor.insert("\n");
+            }
             KeyCode::Enter => {
                 self.complete();
                 self.submit();
             }
-            KeyCode::Tab => self.complete(),
             KeyCode::BackTab => self.cycle_effort(),
-            KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
-                self.call(methods::CANCEL, json!({}));
+            KeyCode::Esc => self.cancel_turn(),
+            _ => {
+                self.editor.key(key);
             }
-            KeyCode::Char('c') if control && self.editor.is_empty() => self.quit = true,
-            KeyCode::Char('d') if control && self.editor.is_empty() => self.quit = true,
-            KeyCode::Char(c) if control => match c {
-                'c' => self.editor.clear(),
-                'j' => self.editor.insert("\n"),
-                'a' => self.editor.home(),
-                'e' => self.editor.end(),
-                'b' => self.editor.left(),
-                'f' => self.editor.right(),
-                'd' => self.editor.delete(),
-                'h' => self.editor.backspace(),
-                'w' => self.editor.delete_word(),
-                'u' => self.editor.delete_to_line_start(),
-                'k' => self.editor.delete_to_line_end(),
-                'o' => self.expanded = !self.expanded,
-                's' => self.connection.list_sessions(),
-                _ => {}
-            },
-            KeyCode::Char(c) => self.editor.insert(c.encode_utf8(&mut [0; 4])),
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete => self.editor.delete(),
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Home => self.editor.home(),
-            KeyCode::End => self.editor.end(),
-            KeyCode::Up if suggesting => self.move_suggestion(-1),
-            KeyCode::Down if suggesting => self.move_suggestion(1),
-            KeyCode::Up => self.editor.up(),
-            KeyCode::Down => self.editor.down(),
-            KeyCode::PageUp => self.scroll_up(self.height),
-            KeyCode::PageDown => self.scroll_down(self.height),
-            KeyCode::F(1) => self.overlay = Some(Overlay::Help { scroll: 0 }),
-            _ => {}
         }
-        self.sync_suggestion_selection();
+    }
+
+    fn composer_shortcut(&mut self, key: KeyEvent) -> bool {
+        if !key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('c') => self.editor.clear(),
+            KeyCode::Char('j') => self.editor.insert("\n"),
+            KeyCode::Char('s') => self.connection.list_sessions(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_in_suggestions(&mut self, key: KeyEvent) -> bool {
+        if self.suggestions().is_empty() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Tab => self.complete(),
+            KeyCode::Up => self.move_suggestion(-1),
+            KeyCode::Down => self.move_suggestion(1),
+            _ => return false,
+        }
+        true
     }
 
     fn typed_command(&self) -> Option<&str> {
@@ -1276,6 +1324,24 @@ mod tests {
         f.server.tx.send(reply.to_string()).await.unwrap();
         let message = f._inbox.recv().await.unwrap();
         f.app.on_message(message);
+    }
+
+    #[tokio::test]
+    async fn the_next_history_page_starts_where_the_loaded_one_ended() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(text_message("3", "newest"));
+        f.app.has_history = true;
+        f.app.history_before = Some("3".into());
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        let request = f.request().await;
+        assert_eq!(request["params"]["before"], "3");
+        let older = text_message("2", "older")["message"].clone();
+        let page = json!({"messages": [older], "tools": [], "has_more": true, "next_before": "2"});
+        reply(&mut f, &request, page).await;
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        assert_eq!(f.request().await["params"]["before"], "2");
     }
 
     fn text_message(id: &str, text: &str) -> Value {

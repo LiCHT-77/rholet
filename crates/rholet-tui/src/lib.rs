@@ -6,6 +6,7 @@ mod form;
 mod hyperlink;
 mod markdown;
 pub mod resume;
+mod row;
 mod status;
 mod text;
 mod view;

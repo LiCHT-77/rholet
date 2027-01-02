@@ -4,9 +4,9 @@ use agent_client_protocol::{Agent, Client, Error as AcpError, ErrorCode, Stdio};
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient};
 use rholet_protocol::{
-    Approval, Block, ChatMessage, Decision, DeltaKind, Elicitation, ElicitationAction, ElicitationMode,
-    ErrorObject, Event, EventEnvelope, NoticeLevel, Role, SessionState, SessionStatus, Snapshot, ToolRun,
-    ToolStatus, TurnOutcome,
+    Approval, Block, CallId, ChatMessage, Decision, DeltaKind, Elicitation, ElicitationAction,
+    ElicitationMode, ErrorObject, Event, EventEnvelope, Notice, NoticeLevel, Role, SessionState,
+    SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
     method::{self, CommandInfo, notification, session},
 };
 use serde::de::DeserializeOwned;
@@ -750,6 +750,35 @@ fn missed_events(old: &SessionState, new: &SessionState) -> Vec<Event> {
             });
         }
     }
+    events.extend(missed_content(old, new));
+    for notice in &new.notices {
+        if !old.notices.iter().any(|known| known.id == notice.id) {
+            events.push(Event::Notice {
+                notice: notice.clone(),
+            });
+        }
+    }
+    for approval in &new.approvals {
+        if !old.approvals.contains(approval) {
+            events.push(Event::ApprovalRequested {
+                approval: approval.clone(),
+            });
+        }
+    }
+    for elicitation in &new.elicitations {
+        if !old.elicitations.contains(elicitation) {
+            events.push(Event::ElicitationRequested {
+                elicitation: elicitation.clone(),
+            });
+        }
+    }
+    events.push(Event::CommandsChanged);
+    events
+}
+
+/// The text and the tool calls that the messages of the assistant gained.
+fn missed_content(old: &SessionState, new: &SessionState) -> Vec<Event> {
+    let mut events = Vec::new();
     let known = |message: &ChatMessage| old.messages.iter().find(|known| known.id == message.id);
     let first = new
         .messages
@@ -788,28 +817,6 @@ fn missed_events(old: &SessionState, new: &SessionState) -> Vec<Event> {
             }
         }
     }
-    for notice in &new.notices {
-        if !old.notices.iter().any(|known| known.id == notice.id) {
-            events.push(Event::Notice {
-                notice: notice.clone(),
-            });
-        }
-    }
-    for approval in &new.approvals {
-        if !old.approvals.contains(approval) {
-            events.push(Event::ApprovalRequested {
-                approval: approval.clone(),
-            });
-        }
-    }
-    for elicitation in &new.elicitations {
-        if !old.elicitations.contains(elicitation) {
-            events.push(Event::ElicitationRequested {
-                elicitation: elicitation.clone(),
-            });
-        }
-    }
-    events.push(Event::CommandsChanged);
     events
 }
 
@@ -1082,25 +1089,10 @@ fn forward_event(
         }
         Event::ToolStarted { run } => notify_tool_call(connection, id, folders, run),
         Event::ToolStatusChanged { call_id, status } => {
-            if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, folders, run, Some(*status))
-            } else {
-                Ok(())
-            }
+            notify_tool_update(connection, id, folders, &snapshot.state, call_id, Some(*status))
         }
-        Event::ToolOutput { call_id, .. } => {
-            if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, folders, run, None)
-            } else {
-                Ok(())
-            }
-        }
-        Event::ToolFinished { call_id, .. } => {
-            if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, folders, run, None)
-            } else {
-                Ok(())
-            }
+        Event::ToolOutput { call_id, .. } | Event::ToolFinished { call_id, .. } => {
+            notify_tool_update(connection, id, folders, &snapshot.state, call_id, None)
         }
         Event::ApprovalRequested { approval } => {
             spawn_permission(
@@ -1138,50 +1130,9 @@ fn forward_event(
                     acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().title(title.clone())),
                 )?;
             }
-            if let Some(model) = model {
-                handle.set_model(Some(model.clone()));
-                let immediate = build_model_config_options(Some(model), Vec::new());
-                if !immediate.is_empty() {
-                    notify(
-                        connection,
-                        id,
-                        acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(immediate)),
-                    )?;
-                }
-                send_model_options(handle, connection.clone());
-            }
-            if *clear_model {
-                handle.set_model(None);
-                notify(
-                    connection,
-                    id,
-                    acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(vec![
-                        unset_model_config_option(),
-                    ])),
-                )?;
-                send_model_options(handle, connection.clone());
-            }
-            Ok(())
+            notify_model(connection, id, handle, model.as_deref(), *clear_model)
         }
-        Event::Notice { notice } => {
-            let notices = client_supports_notices(client_capabilities);
-            if notices {
-                let severity = match notice.level {
-                    NoticeLevel::Info => acp::NoticeSeverity::Info,
-                    NoticeLevel::Warning => acp::NoticeSeverity::Warning,
-                    NoticeLevel::Error => acp::NoticeSeverity::Error,
-                };
-                notify(
-                    connection,
-                    id,
-                    acp::SessionUpdate::Notice(acp::Notice::new(severity, notice.text.clone())),
-                )
-            } else if notice.level == NoticeLevel::Error {
-                send_message_chunk(connection, id, Role::Assistant, &notice.text)
-            } else {
-                Ok(())
-            }
-        }
+        Event::Notice { notice } => notify_notice(connection, id, notice, client_capabilities),
         Event::PersistenceFailed { error } => send_message_chunk(
             connection,
             id,
@@ -1189,6 +1140,64 @@ fn forward_event(
             &format!("persistence failed: {error}"),
         ),
         _ => Ok(()),
+    }
+}
+
+fn notify_model(
+    connection: &v1::ConnectionTo<Client>,
+    id: &str,
+    handle: &Arc<SessionHandle>,
+    model: Option<&str>,
+    cleared: bool,
+) -> BridgeResult<()> {
+    if let Some(model) = model {
+        handle.set_model(Some(model.to_owned()));
+        let immediate = build_model_config_options(Some(model), Vec::new());
+        if !immediate.is_empty() {
+            notify(
+                connection,
+                id,
+                acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(immediate)),
+            )?;
+        }
+        send_model_options(handle, connection.clone());
+    }
+    if cleared {
+        handle.set_model(None);
+        notify(
+            connection,
+            id,
+            acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(vec![
+                unset_model_config_option(),
+            ])),
+        )?;
+        send_model_options(handle, connection.clone());
+    }
+    Ok(())
+}
+
+fn notify_notice(
+    connection: &v1::ConnectionTo<Client>,
+    id: &str,
+    notice: &Notice,
+    client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>,
+) -> BridgeResult<()> {
+    let notices = client_supports_notices(client_capabilities);
+    if notices {
+        let severity = match notice.level {
+            NoticeLevel::Info => acp::NoticeSeverity::Info,
+            NoticeLevel::Warning => acp::NoticeSeverity::Warning,
+            NoticeLevel::Error => acp::NoticeSeverity::Error,
+        };
+        notify(
+            connection,
+            id,
+            acp::SessionUpdate::Notice(acp::Notice::new(severity, notice.text.clone())),
+        )
+    } else if notice.level == NoticeLevel::Error {
+        send_message_chunk(connection, id, Role::Assistant, &notice.text)
+    } else {
+        Ok(())
     }
 }
 
@@ -1410,9 +1419,13 @@ fn notify_tool_update(
     connection: &v1::ConnectionTo<Client>,
     id: &str,
     folders: ToolFolders<'_>,
-    run: &ToolRun,
+    state: &SessionState,
+    call_id: &CallId,
     status: Option<ToolStatus>,
 ) -> BridgeResult<()> {
+    let Some(run) = state.tools.iter().find(|run| &run.call_id == call_id) else {
+        return Ok(());
+    };
     let mut fields = acp::ToolCallUpdateFields::new()
         .title(run.title.clone())
         .name(run.name.clone())

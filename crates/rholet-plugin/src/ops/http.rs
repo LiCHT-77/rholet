@@ -1,5 +1,8 @@
-use super::{Resource, Resources, Rid, Utf8Stream, parse};
-use crate::host::{OpResult, PluginError};
+use super::{
+    resources::{Resources, Rid, parse},
+    utf8::Utf8Stream,
+};
+use crate::error::{OpResult, PluginError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, error::Error, rc::Rc, sync::LazyLock, time::Duration};
@@ -89,15 +92,12 @@ impl Resources {
             .iter()
             .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
             .collect();
-        let rid = self.insert(Resource::Http(Rc::new(Body(Mutex::new((
-            response,
-            Utf8Stream::default(),
-        ))))));
+        let rid = self.insert(Body(Mutex::new((response, Utf8Stream::default()))));
         Ok(json!({"status": status, "headers": headers, "rid": rid}))
     }
 
     pub(super) async fn http_read(&self, args: Value) -> OpResult {
-        let body = self.http(parse::<Rid>(args)?.rid)?;
+        let body: Rc<Body> = self.get(parse::<Rid>(args)?.rid, "the response body is closed")?;
         let (response, utf8) = &mut *body.0.lock().await;
         loop {
             let (text, done) = match response.chunk().await.map_err(failure)? {

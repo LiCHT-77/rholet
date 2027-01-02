@@ -1,3 +1,4 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -181,6 +182,40 @@ impl Editor {
     fn recall(&mut self, index: usize) {
         self.set(self.history[index].clone());
         self.recalled = Some(index);
+    }
+
+    /// Returns whether the key edits text or moves the cursor.
+    pub fn key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => return self.control_key(c),
+            KeyCode::Char(c) => self.insert(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left => self.left(),
+            KeyCode::Right => self.right(),
+            KeyCode::Home => self.home(),
+            KeyCode::End => self.end(),
+            KeyCode::Up => self.up(),
+            KeyCode::Down => self.down(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn control_key(&mut self, c: char) -> bool {
+        match c {
+            'a' => self.home(),
+            'e' => self.end(),
+            'b' => self.left(),
+            'f' => self.right(),
+            'd' => self.delete(),
+            'h' => self.backspace(),
+            'w' => self.delete_word(),
+            'u' => self.delete_to_line_start(),
+            'k' => self.delete_to_line_end(),
+            _ => return false,
+        }
+        true
     }
 
     pub fn layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {

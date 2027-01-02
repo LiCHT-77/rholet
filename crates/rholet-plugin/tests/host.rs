@@ -1,5 +1,5 @@
 use futures_util::future::BoxFuture;
-use rholet_plugin::{HostOps, Limits, PluginError, PluginHost, PluginSpec, host::OpResult};
+use rholet_plugin::{HostOps, Limits, OpResult, PluginError, PluginHost, PluginSpec};
 use rholet_protocol::PluginSource;
 use serde_json::{Value, json};
 use std::{

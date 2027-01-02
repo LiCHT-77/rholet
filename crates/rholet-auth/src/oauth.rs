@@ -1,14 +1,44 @@
-use crate::{
-    http,
-    store::{Session, Tokens},
-};
+use crate::store::{Session, Tokens};
 use anyhow::{Context, Result, ensure};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use reqwest::{RequestBuilder, Response};
 use rholet_protocol::now_ms;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::error::Error;
+use std::{error::Error, sync::LazyLock, time::Duration};
+
+static HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(concat!("rholet/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| explain_client_failure(&e))
+});
+
+fn explain_client_failure(e: &reqwest::Error) -> String {
+    let mut detail = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        detail = format!("{detail}: {cause}");
+        source = cause.source();
+    }
+    let advice = if detail.contains("No CA certificates were loaded from the system") {
+        " HTTPS requires CA certificates. Install the ca-certificates package \
+         (on Debian/Ubuntu: apt-get update && apt-get install -y ca-certificates) \
+         or point SSL_CERT_FILE at a CA certificate bundle."
+    } else {
+        ""
+    };
+    format!("cannot initialize the HTTP client: {detail}.{advice}")
+}
+
+fn http() -> Result<&'static reqwest::Client, Failure> {
+    HTTP.as_ref().map_err(|message| Failure {
+        code: None,
+        message: message.clone(),
+        retryable: false,
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
