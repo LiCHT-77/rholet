@@ -113,21 +113,19 @@ pub struct ProviderSignIn {
     pub messages: Vec<String>,
 }
 
-/// Loads provider plugins far enough to read the authentication they declare.
-pub async fn discover_provider(
-    paths: &Paths,
+/// The plugins that may declare the requested account, or any account when none is requested.
+fn sign_in_candidates(
+    specs: Vec<PluginSpec>,
+    config: &Config,
     requested: Option<&str>,
     include_unavailable: bool,
-) -> Result<ProviderSignIn> {
-    let cwd = std::env::current_dir()?;
-    let config = effective_config(paths, &cwd)?;
-    let (specs, errors) = catalog::discover(paths, &config);
+) -> Result<Vec<PluginSpec>> {
     let mut specs: Vec<_> = specs
         .into_iter()
         .filter(|spec| {
             let may_sign_in = !spec.manifest.providers.is_empty()
                 || (spec.manifest.activate != Activate::Demand && spec.source != PluginSource::Builtin);
-            may_sign_in && (include_unavailable || available(spec, &config))
+            may_sign_in && (include_unavailable || available(spec, config))
         })
         .collect();
     if let Some(provider) = requested {
@@ -142,6 +140,53 @@ pub async fn discover_provider(
     if specs.is_empty() {
         bail!("no provider with an account sign-in is installed");
     }
+    Ok(specs)
+}
+
+type Named<T> = Vec<(String, T)>;
+
+/// The account sign-ins that the loaded providers declared, and the declarations that are invalid.
+fn declared_accounts(
+    ops: &DeclarationOps,
+    requested: Option<&str>,
+) -> Result<(Named<ProviderAuth>, Named<serde_json::Error>)> {
+    let providers = ops.registry.lock().unwrap().unique(Kind::Provider);
+    let mut accounts = Vec::new();
+    let mut invalid = Vec::new();
+    for provider in providers {
+        let auth = provider.offer.spec.get("auth").cloned().unwrap_or(Value::Null);
+        let parsed: Result<Option<ProviderAuth>, _> = serde_json::from_value(auth);
+        match parsed {
+            Ok(Some(auth)) => accounts.push((provider.offer.name.clone(), auth)),
+            Ok(None) => {}
+            Err(error) => {
+                if requested == Some(provider.offer.name.as_str()) {
+                    return Err(error).context(format!(
+                        "the account sign-in of {} is invalid",
+                        provider.offer.name
+                    ));
+                }
+                ops.messages.lock().unwrap().push(format!(
+                    "the account sign-in of {} is invalid: {error}",
+                    provider.offer.name
+                ));
+                invalid.push((provider.offer.name.clone(), error));
+            }
+        }
+    }
+    Ok((accounts, invalid))
+}
+
+/// Loads provider plugins far enough to read the authentication they declare.
+pub async fn discover_provider(
+    paths: &Paths,
+    requested: Option<&str>,
+    include_unavailable: bool,
+) -> Result<ProviderSignIn> {
+    let cwd = std::env::current_dir()?;
+    let config = effective_config(paths, &cwd)?;
+    let (specs, errors) = catalog::discover(paths, &config);
+    let specs = sign_in_candidates(specs, &config, requested, include_unavailable)?;
 
     let sources = specs
         .iter()
@@ -168,30 +213,7 @@ pub async fn discover_provider(
             load_errors.push((spec.manifest.name.clone(), e));
         }
     }
-    let providers = ops.registry.lock().unwrap().unique(Kind::Provider);
-    let mut accounts = Vec::new();
-    let mut invalid = Vec::new();
-    for provider in providers {
-        let auth = provider.offer.spec.get("auth").cloned().unwrap_or(Value::Null);
-        let parsed: Result<Option<ProviderAuth>, _> = serde_json::from_value(auth);
-        match parsed {
-            Ok(Some(auth)) => accounts.push((provider.offer.name.clone(), auth)),
-            Ok(None) => {}
-            Err(error) => {
-                if requested == Some(provider.offer.name.as_str()) {
-                    return Err(error).context(format!(
-                        "the account sign-in of {} is invalid",
-                        provider.offer.name
-                    ));
-                }
-                ops.messages.lock().unwrap().push(format!(
-                    "the account sign-in of {} is invalid: {error}",
-                    provider.offer.name
-                ));
-                invalid.push((provider.offer.name.clone(), error));
-            }
-        }
-    }
+    let (mut accounts, invalid) = declared_accounts(&ops, requested)?;
     for (name, error) in &load_errors {
         ops.messages
             .lock()
