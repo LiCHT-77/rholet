@@ -12,6 +12,11 @@ const MIN_POLL_MS = 100;
 const MAX_FAILURES = 10;
 const INVALID_PARAMS = -32602;
 
+const failureOf = ({ status, error, statusMessage }: any): Error | undefined => {
+  if (status === "failed") return new RequestFailure(error ?? { code: 0, message: statusMessage ?? "the task failed" });
+  if (status === "cancelled") return new Error(statusMessage ?? "the server cancelled the task");
+};
+
 /** What is needed to go on with a task after a restart. */
 interface Pending {
   server: string;
@@ -204,10 +209,8 @@ export class Tasks {
         if (failure) throw failure;
         if (task.statusMessage && task.statusMessage !== told) options.progress?.(`${(told = task.statusMessage)}\n`);
         if (task.status === "completed") return task.result;
-        if (task.status === "failed") {
-          throw new RequestFailure(task.error ?? { code: 0, message: task.statusMessage ?? "the task failed" });
-        }
-        if (task.status === "cancelled") throw new Error(task.statusMessage ?? "the server cancelled the task");
+        const unfinished = failureOf(task);
+        if (unfinished) throw unfinished;
         ask(task.status === "input_required" ? (task.inputRequests ?? {}) : {});
         await pause();
         if (pushed) [task, pushed] = [pushed, undefined];

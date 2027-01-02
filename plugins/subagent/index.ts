@@ -1,5 +1,34 @@
 import { type SessionConnection, definePlugin } from "@rholet/sdk";
 
+/** The questions of a child that wait for an answer in this session. */
+class Forwarded {
+  readonly #open = new Map<string, AbortController>();
+
+  constructor(private readonly forward: (question: any, signal: AbortSignal) => Promise<void>) {}
+
+  add(question: any) {
+    if (this.#open.has(question.id)) return;
+    const answered = new AbortController();
+    this.#open.set(question.id, answered);
+    this.forward(question, answered.signal).catch(() => {});
+  }
+
+  settle(id: string) {
+    this.#open.get(id)?.abort();
+  }
+
+  /** Catches up with the questions that are still open after events were missed. */
+  replace(questions: any[]) {
+    const waiting = new Set(questions.map(({ id }) => id));
+    for (const [id, answered] of this.#open) if (!waiting.has(id)) answered.abort();
+    for (const question of questions) this.add(question);
+  }
+
+  close() {
+    for (const answered of this.#open.values()) answered.abort();
+  }
+}
+
 export default definePlugin((rholet) => {
   const { max_depth = 1, model: childModel, effort: childEffort } = rholet.config;
   if (rholet.session.depth >= max_depth) return;
@@ -67,40 +96,26 @@ export default definePlugin((rholet) => {
       try {
         await child.call("session.subscribe");
         const watch = async () => {
-          const open = new Map<string, AbortController>();
-          const openElicitations = new Map<string, AbortController>();
-          const forward = (approval: any) => {
-            if (open.has(approval.id)) return;
-            const answered = new AbortController();
-            open.set(approval.id, answered);
-            forwardApproval(child, approval, description, answered.signal).catch(() => {});
-          };
-          const forwardForm = (elicitation: any) => {
-            if (openElicitations.has(elicitation.id)) return;
-            const answered = new AbortController();
-            openElicitations.set(elicitation.id, answered);
-            forwardElicitation(child, elicitation, description, session_id, answered.signal).catch(() => {});
-          };
+          const approvals = new Forwarded((approval, signal) => forwardApproval(child, approval, description, signal));
+          const elicitations = new Forwarded((elicitation, signal) =>
+            forwardElicitation(child, elicitation, description, session_id, signal),
+          );
           try {
             for await (const event of child.events({ signal: settled.signal })) {
               if (event.type === "tool.started") output(`${event.run.title}\n`);
-              if (event.type === "approval.resolved") open.get(event.approval_id)?.abort();
-              if (event.type === "approval.requested") forward(event.approval);
-              if (event.type === "elicitation.resolved") openElicitations.get(event.elicitation_id)?.abort();
-              if (event.type === "elicitation.requested") forwardForm(event.elicitation);
+              if (event.type === "approval.resolved") approvals.settle(event.approval_id);
+              if (event.type === "approval.requested") approvals.add(event.approval);
+              if (event.type === "elicitation.resolved") elicitations.settle(event.elicitation_id);
+              if (event.type === "elicitation.requested") elicitations.add(event.elicitation);
               if (event.type === "events.lagged") {
                 const { state } = await child.call("session.subscribe");
-                const waiting = new Set(state.approvals.map((approval: any) => approval.id));
-                for (const [id, answered] of open) if (!waiting.has(id)) answered.abort();
-                state.approvals.forEach(forward);
-                const waitingForms = new Set(state.elicitations.map((elicitation: any) => elicitation.id));
-                for (const [id, answered] of openElicitations) if (!waitingForms.has(id)) answered.abort();
-                state.elicitations.forEach(forwardForm);
+                approvals.replace(state.approvals);
+                elicitations.replace(state.elicitations);
               }
             }
           } finally {
-            for (const answered of open.values()) answered.abort();
-            for (const answered of openElicitations.values()) answered.abort();
+            approvals.close();
+            elicitations.close();
           }
         };
         const watching = watch().catch(() => {});

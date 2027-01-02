@@ -101,6 +101,22 @@ const collectCalls = (calls: Calls, parts: any[]) => {
   }
 };
 
+const toUsage = (usage: any): StreamEvent => {
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
+  return {
+    type: "usage",
+    input_tokens: (usage.prompt_tokens ?? 0) - cached,
+    output_tokens: usage.completion_tokens ?? 0,
+    cache_read_tokens: cached,
+  };
+};
+
+function* toText(delta: any): Generator<StreamEvent> {
+  const thinking = delta.reasoning_content ?? delta.reasoning;
+  if (thinking) yield { type: "thinking", text: thinking };
+  if (delta.content) yield { type: "text", text: delta.content };
+}
+
 async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
   const calls: Calls = new Map();
   let response_id: string | undefined;
@@ -114,21 +130,11 @@ async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
       response_id = id;
       yield { type: "response", id };
     }
-    if (chunk.usage) {
-      const cached = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
-      yield {
-        type: "usage",
-        input_tokens: (chunk.usage.prompt_tokens ?? 0) - cached,
-        output_tokens: chunk.usage.completion_tokens ?? 0,
-        cache_read_tokens: cached,
-      };
-    }
+    if (chunk.usage) yield toUsage(chunk.usage);
     const choice = chunk.choices?.[0];
     if (!choice) continue;
     const { delta = {} } = choice;
-    const thinking = delta.reasoning_content ?? delta.reasoning;
-    if (thinking) yield { type: "thinking", text: thinking };
-    if (delta.content) yield { type: "text", text: delta.content };
+    yield* toText(delta);
     collectCalls(calls, delta.tool_calls ?? []);
     if (choice.finish_reason) reason = choice.finish_reason;
   }

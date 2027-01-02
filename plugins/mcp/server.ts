@@ -133,14 +133,18 @@ export class Server {
     await connection?.close();
   }
 
+  #elicit(params: any, signal: AbortSignal) {
+    const callId = this.#calls.size === 1 ? [...this.#calls][0] : undefined;
+    return elicit(this.rholet, this.name, params, { callId, signal });
+  }
+
   async #read(connection: McpConnection, since: number) {
     const asked = new Map<number, AbortController>();
     for await (const event of connection.events()) {
       if (event.type === "elicitation") {
         const withdrawn = new AbortController();
         asked.set(event.id, withdrawn);
-        const callId = this.#calls.size === 1 ? [...this.#calls][0] : undefined;
-        elicit(this.rholet, this.name, event.params, { callId, signal: withdrawn.signal })
+        this.#elicit(event.params, withdrawn.signal)
           .then((answer) => connection.respond(event.id, answer))
           .catch(() => {})
           .finally(() => asked.delete(event.id));

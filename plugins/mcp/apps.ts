@@ -120,12 +120,8 @@ export class Apps {
 
   async #load(view: View, uri: string) {
     const { server, tool } = view;
-    if (!uri.startsWith("ui://")) throw new Error(`${uri} is not a ui:// address`);
-    const { contents } = await server.request("resources/read", { uri });
-    const app = contents?.find((item: any) => item.uri === uri) ?? contents?.[0];
-    if (app?.mimeType !== MIME_TYPE) throw new Error(`${uri} has the unsupported type ${app?.mimeType}`);
-    const listed = app._meta?.ui || !server.offers.resources ? [] : await server.list("resources/list", "resources");
-    const settings = app._meta?.ui ?? listed.find((item) => item.uri === uri)?._meta?.ui ?? {};
+    const app = await this.#read(server, uri);
+    const settings = app._meta?.ui ?? (await this.#listedSettings(server, uri)) ?? {};
 
     const host = await this.#start();
     const { url, csp, refused } = await host.sandbox(settings.csp ?? {});
@@ -143,6 +139,21 @@ export class Apps {
     };
     if (this.#connected) await host.send(this.#describe(view));
     else await this.#invite(host, view);
+  }
+
+  async #read(server: Server, uri: string) {
+    if (!uri.startsWith("ui://")) throw new Error(`${uri} is not a ui:// address`);
+    const { contents } = await server.request("resources/read", { uri });
+    const app = contents?.find((item: any) => item.uri === uri) ?? contents?.[0];
+    if (app?.mimeType !== MIME_TYPE) throw new Error(`${uri} has the unsupported type ${app?.mimeType}`);
+    return app;
+  }
+
+  /** Servers may describe the page in the list of resources instead of in the resource. */
+  async #listedSettings(server: Server, uri: string) {
+    if (!server.offers.resources) return undefined;
+    const listed = await server.list("resources/list", "resources");
+    return listed.find((item) => item.uri === uri)?._meta?.ui;
   }
 
   async #invite(host: McpApps, { server, tool }: View) {
@@ -245,55 +256,63 @@ export class Apps {
   }
 
   async #perform(view: View, method: string, params: any, signal: AbortSignal): Promise<any> {
-    const { server, tool } = view;
     switch (method) {
-      case "tools/call": {
-        const called = this.tools.find(server, params.name);
-        if (!called) throw refusal(`there is no tool ${params.name}`, INVALID_PARAMS);
-        if (!(called._meta?.ui?.visibility?.includes("app") ?? true)) {
-          throw refusal(`the tool ${params.name} is not for apps`);
-        }
-        const input = params.arguments ?? {};
-        const key = JSON.stringify([server.name, called.name]);
-        const consent = (this.#consents.get(key) ?? Promise.resolve()).then(async () => {
-          if (this.#allowed.has(key)) return;
-          const title = `The app of ${tool.name} wants to call ${server.name}: ${called.name}`;
-          const decision = await this.#ask(title, JSON.stringify(input, null, 2), true, signal);
-          if (decision === "deny") throw refusal("the user denied the call");
-          if (decision === "allow_always") this.#allowed.add(key);
-        });
-        this.#consents.set(key, consent.catch(() => {}));
-        await consent;
-        return this.tools.call(server, called, input, { signal });
-      }
+      case "tools/call":
+        return this.#callTool(view, params, signal);
       case "resources/read":
         if (typeof params.uri !== "string") throw refusal("uri is missing", INVALID_PARAMS);
-        return server.request("resources/read", { uri: params.uri }, { signal });
-      case "ui/message": {
-        const content = [params.content ?? []].flat();
-        if (params.role !== "user" || content.length === 0) throw refusal("Invalid message format", INVALID_PARAMS);
-        const blocks = content.map(toBlock);
-        const text = blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n");
-        const title = `The app of ${server.name}: ${tool.name} wants to send this as your message`;
-        if ((await this.#ask(title, text, false, signal)) === "deny") throw refusal("Message sending denied");
-        const images = blocks.flatMap((block) =>
-          block.type === "image" ? [{ media_type: block.media_type, data: block.data }] : [],
-        );
-        await tell(this.rholet, `[Sent with the app of ${server.name}: ${tool.name}]\n${text}`, images);
-        return {};
-      }
-      case "ui/update-model-context": {
-        const blocks = (params.content ?? []).map(toBlock);
-        const parts = blocks.map((block: any) => (block.type === "text" ? block.text : "[an image]"));
-        if (params.structuredContent) parts.push(JSON.stringify(params.structuredContent));
-        const context = parts.join("\n");
-        if (context.length > MAX_CONTEXT) throw refusal(`the context is longer than ${MAX_CONTEXT} characters`);
-        view.context = context || undefined;
-        return {};
-      }
+        return view.server.request("resources/read", { uri: params.uri }, { signal });
+      case "ui/message":
+        return this.#sendMessage(view, params, signal);
+      case "ui/update-model-context":
+        return this.#updateContext(view, params);
       default:
         throw refusal(`${method} is not supported`, METHOD_NOT_FOUND);
     }
+  }
+
+  async #callTool({ server, tool }: View, params: any, signal: AbortSignal) {
+    const called = this.tools.find(server, params.name);
+    if (!called) throw refusal(`there is no tool ${params.name}`, INVALID_PARAMS);
+    if (!(called._meta?.ui?.visibility?.includes("app") ?? true)) {
+      throw refusal(`the tool ${params.name} is not for apps`);
+    }
+    const input = params.arguments ?? {};
+    const key = JSON.stringify([server.name, called.name]);
+    const consent = (this.#consents.get(key) ?? Promise.resolve()).then(async () => {
+      if (this.#allowed.has(key)) return;
+      const title = `The app of ${tool.name} wants to call ${server.name}: ${called.name}`;
+      const decision = await this.#ask(title, JSON.stringify(input, null, 2), true, signal);
+      if (decision === "deny") throw refusal("the user denied the call");
+      if (decision === "allow_always") this.#allowed.add(key);
+    });
+    this.#consents.set(key, consent.catch(() => {}));
+    await consent;
+    return this.tools.call(server, called, input, { signal });
+  }
+
+  async #sendMessage({ server, tool }: View, params: any, signal: AbortSignal) {
+    const content = [params.content ?? []].flat();
+    if (params.role !== "user" || content.length === 0) throw refusal("Invalid message format", INVALID_PARAMS);
+    const blocks = content.map(toBlock);
+    const text = blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n");
+    const title = `The app of ${server.name}: ${tool.name} wants to send this as your message`;
+    if ((await this.#ask(title, text, false, signal)) === "deny") throw refusal("Message sending denied");
+    const images = blocks.flatMap((block) =>
+      block.type === "image" ? [{ media_type: block.media_type, data: block.data }] : [],
+    );
+    await tell(this.rholet, `[Sent with the app of ${server.name}: ${tool.name}]\n${text}`, images);
+    return {};
+  }
+
+  #updateContext(view: View, params: any) {
+    const blocks = (params.content ?? []).map(toBlock);
+    const parts = blocks.map((block: any) => (block.type === "text" ? block.text : "[an image]"));
+    if (params.structuredContent) parts.push(JSON.stringify(params.structuredContent));
+    const context = parts.join("\n");
+    if (context.length > MAX_CONTEXT) throw refusal(`the context is longer than ${MAX_CONTEXT} characters`);
+    view.context = context || undefined;
+    return {};
   }
 
   /** Asks on the page, where the user is looking. */
