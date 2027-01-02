@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, Write},
+    num::NonZeroUsize,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -52,7 +53,7 @@ pub struct Limits {
     /// How long a plugin may run without yielding before it is interrupted.
     pub js_busy_seconds: u64,
     /// How many bytes of events one client connection may queue before events are dropped.
-    pub event_queue_bytes: usize,
+    pub event_queue_bytes: NonZeroUsize,
 }
 
 impl Default for Limits {
@@ -60,7 +61,7 @@ impl Default for Limits {
         Self {
             js_memory_mb: 256,
             js_busy_seconds: 10,
-            event_queue_bytes: 8 * 1024 * 1024,
+            event_queue_bytes: NonZeroUsize::new(8 * 1024 * 1024).unwrap(),
         }
     }
 }
@@ -274,6 +275,15 @@ mod tests {
         let paths = paths(dir.path());
         fs::create_dir_all(&paths.config_dir).unwrap();
         fs::write(paths.config_file(), r#"{"modle": "a/b"}"#).unwrap();
+        assert!(Config::load(&paths, None).is_err());
+    }
+
+    #[test]
+    fn a_zero_event_queue_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(paths.config_file(), r#"{"limits":{"event_queue_bytes":0}}"#).unwrap();
         assert!(Config::load(&paths, None).is_err());
     }
 

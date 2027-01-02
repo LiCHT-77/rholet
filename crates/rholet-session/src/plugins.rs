@@ -67,7 +67,7 @@ impl Plugins {
         ops: Weak<dyn HostOps>,
         shutdown: CancellationToken,
     ) -> Self {
-        let event_queue_bytes = Arc::new(AtomicUsize::new(config.limits.event_queue_bytes));
+        let event_queue_bytes = Arc::new(AtomicUsize::new(config.limits.event_queue_bytes.get()));
         Self {
             hub,
             paths,
@@ -179,7 +179,7 @@ impl Plugins {
             specs.insert(name, spec);
         }
         self.event_queue_bytes
-            .store(config.limits.event_queue_bytes, Ordering::Relaxed);
+            .store(config.limits.event_queue_bytes.get(), Ordering::Relaxed);
         *self.config.lock().unwrap() = Arc::new(config);
         Ok(())
     }
