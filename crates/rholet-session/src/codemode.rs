@@ -1213,7 +1213,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
 
 async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpResult<Value> {
     let (code, options) = split_options(&script).map_err(PluginError::new)?;
-    let tools = parse_tools(session.tool_definitions());
+    let tools = parse_tools(session.tools.definitions());
     let max_output_chars = options
         .max_output_tokens
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
@@ -1239,11 +1239,9 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
         {"name": "describeNamespace", "spread": true},
     ]))?;
     let cancel = session
-        .turn
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|turn| turn.cancel.clone())
+        .turns
+        .current()
+        .map(|turn| turn.cancel)
         .unwrap_or_else(|| session.shutdown.clone());
     let worker_cancel = cancel.child_token();
     let _worker_guard = worker_cancel.clone().drop_guard();
@@ -1334,7 +1332,11 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
                         None => json!({}),
                     };
                     let call = ToolCall::new(CallId::generate(), request.name.clone(), input);
-                    let result = session.run_tool(call, &cancel).await;
+                    let turn = session.turns.current();
+                    let result = session
+                        .tools
+                        .run(call, turn.as_ref().map(|turn| &turn.id), &cancel)
+                        .await;
                     let response = match result {
                         Ok(result) if !result.is_error => Ok(Some(content_value(&result.content).to_string())),
                         Ok(result) => Err(content_error(&result.content)),

@@ -1,17 +1,37 @@
-use crate::{
-    args::text,
-    session::{ApprovalSlot, Session},
-};
+use crate::{args::text, hub::Hub};
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
     Approval, ApprovalId, Decision, ErrorObject, Event, RpcResult, method::ApprovalParams, now_ms,
 };
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-impl Session {
-    pub async fn ask_approval(&self, args: Value) -> OpResult {
+enum Slot {
+    Waiting(oneshot::Sender<ApprovalParams>),
+    Answered(ApprovalParams),
+}
+
+pub struct Approvals {
+    hub: Arc<Hub>,
+    shutdown: CancellationToken,
+    slots: Mutex<HashMap<ApprovalId, Slot>>,
+}
+
+impl Approvals {
+    pub fn new(hub: Arc<Hub>, shutdown: CancellationToken) -> Self {
+        Self {
+            hub,
+            shutdown,
+            slots: Default::default(),
+        }
+    }
+
+    pub async fn ask(&self, args: Value) -> OpResult {
         let approval = Approval {
             id: ApprovalId::generate(),
             call_id: None,
@@ -21,25 +41,25 @@ impl Session {
             created_at: now_ms(),
         };
         let answer = self
-            .request_approval(approval, &self.shutdown)
+            .request(approval, &self.shutdown)
             .await
             .map_err(PluginError::new)?;
         Ok(json!(answer.ok_or_else(PluginError::aborted)?.decision))
     }
 
-    pub async fn request_approval(
+    pub async fn request(
         &self,
         approval: Approval,
         cancel: &CancellationToken,
     ) -> Result<Option<ApprovalParams>, String> {
         let id = approval.id.clone();
         let answer = {
-            let mut slots = self.approvals.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap();
             match slots.remove(&id) {
-                Some(ApprovalSlot::Answered(answer)) => Err(answer),
+                Some(Slot::Answered(answer)) => Err(answer),
                 _ => {
                     let (reply, answer) = oneshot::channel();
-                    slots.insert(id.clone(), ApprovalSlot::Waiting(reply));
+                    slots.insert(id.clone(), Slot::Waiting(reply));
                     Ok(answer)
                 }
             }
@@ -51,11 +71,11 @@ impl Session {
         if let Err(error) = self.hub.commit_if(|state| {
             (!state.approvals.contains(&approval)).then_some(Event::ApprovalRequested { approval })
         }) {
-            self.approvals.lock().unwrap().remove(&id);
+            self.slots.lock().unwrap().remove(&id);
             return Err(error);
         }
         let guard = Withdraw {
-            session: self,
+            approvals: self,
             id: &id,
         };
         let answer = tokio::select! {
@@ -71,7 +91,7 @@ impl Session {
             approval_id: params.approval_id.clone(),
             decision: params.decision,
         };
-        let mut slots = self.approvals.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap();
         let pending = |id: &ApprovalId| self.hub.read(|s| s.approvals.iter().any(|a| &a.id == id));
         if !pending(&params.approval_id) {
             return Err(ErrorObject::not_found(
@@ -80,11 +100,11 @@ impl Session {
         }
         self.hub.commit(resolved).map_err(ErrorObject::internal)?;
         match slots.remove(&params.approval_id) {
-            Some(ApprovalSlot::Waiting(reply)) => {
+            Some(Slot::Waiting(reply)) => {
                 let _ = reply.send(params);
             }
             _ => {
-                slots.insert(params.approval_id.clone(), ApprovalSlot::Answered(params));
+                slots.insert(params.approval_id.clone(), Slot::Answered(params));
             }
         }
         Ok(())
@@ -92,14 +112,14 @@ impl Session {
 }
 
 struct Withdraw<'a> {
-    session: &'a Session,
+    approvals: &'a Approvals,
     id: &'a ApprovalId,
 }
 
 impl Drop for Withdraw<'_> {
     fn drop(&mut self) {
-        self.session.approvals.lock().unwrap().remove(self.id);
-        let _ = self.session.hub.commit_if(|state| {
+        self.approvals.slots.lock().unwrap().remove(self.id);
+        let _ = self.approvals.hub.commit_if(|state| {
             state
                 .approvals
                 .iter()

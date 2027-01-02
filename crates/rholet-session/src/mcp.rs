@@ -1,22 +1,21 @@
 //! Host operations of the MCP plugin.
 
-pub mod handle;
-
 use crate::{
     args::{failed, parse},
-    session::Session,
+    hub::Hub,
 };
-use handle::{McpHandle, McpResource};
 use rholet_mcp::{
     AppCsp, AppHost, ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoint, ServerConfig, SignIn,
 };
 use rholet_plugin::{OpResult, PluginError};
+use rholet_store::Paths;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
@@ -52,70 +51,111 @@ fn http(server: &ServerConfig) -> OpResult<&HttpEndpoint> {
     }
 }
 
-impl Session {
-    fn keep_mcp(&self, plugin: String, resource: McpResource) -> u32 {
+#[derive(Clone)]
+enum Resource {
+    Connection(Arc<Connection>),
+    SignIn(Arc<SignIn>),
+    Apps(Arc<AppHost>),
+}
+
+impl Resource {
+    async fn close(&self) {
+        match self {
+            Self::Connection(connection) => connection.close().await,
+            Self::SignIn(sign_in) => sign_in.close().await,
+            Self::Apps(_) => {}
+        }
+    }
+}
+
+struct Handle {
+    plugin: String,
+    resource: Resource,
+}
+
+/// The connections, sign-ins and app pages that plugins hold open.
+pub struct Mcp {
+    hub: Arc<Hub>,
+    paths: Paths,
+    open: Mutex<HashMap<u32, Handle>>,
+}
+
+impl Mcp {
+    pub fn new(hub: Arc<Hub>, paths: Paths) -> Self {
+        Self {
+            hub,
+            paths,
+            open: Default::default(),
+        }
+    }
+
+    pub fn forget(&self, plugin: &str) {
+        self.open
+            .lock()
+            .unwrap()
+            .retain(|_, handle| handle.plugin != plugin);
+    }
+
+    fn keep(&self, plugin: String, resource: Resource) -> u32 {
         // Never used twice, so that a late answer cannot reach the connection that came after.
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let rid = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.mcp
-            .lock()
-            .unwrap()
-            .insert(rid, McpHandle { plugin, resource });
+        self.open.lock().unwrap().insert(rid, Handle { plugin, resource });
         rid
     }
 
-    fn mcp_resource(&self, plugin: &str, args: &Value) -> OpResult<McpResource> {
+    fn resource(&self, plugin: &str, args: &Value) -> OpResult<Resource> {
         let rid = args["rid"].as_u64().unwrap_or_default() as u32;
-        let open = self.mcp.lock().unwrap();
+        let open = self.open.lock().unwrap();
         let handle = open.get(&rid).filter(|handle| handle.plugin == plugin);
         handle
             .map(|handle| handle.resource.clone())
             .ok_or_else(|| PluginError::new("the connection is closed"))
     }
 
-    fn mcp_connection(&self, plugin: &str, args: &Value) -> OpResult<Arc<Connection>> {
-        match self.mcp_resource(plugin, args)? {
-            McpResource::Connection(connection) => Ok(connection),
+    fn connection(&self, plugin: &str, args: &Value) -> OpResult<Arc<Connection>> {
+        match self.resource(plugin, args)? {
+            Resource::Connection(connection) => Ok(connection),
             _ => Err(PluginError::new("the connection is closed")),
         }
     }
 
-    fn mcp_sign_in(&self, plugin: &str, args: &Value) -> OpResult<Arc<SignIn>> {
-        match self.mcp_resource(plugin, args)? {
-            McpResource::SignIn(sign_in) => Ok(sign_in),
+    fn sign_in(&self, plugin: &str, args: &Value) -> OpResult<Arc<SignIn>> {
+        match self.resource(plugin, args)? {
+            Resource::SignIn(sign_in) => Ok(sign_in),
             _ => Err(PluginError::new("the sign-in ended")),
         }
     }
 
-    fn mcp_apps(&self, plugin: &str, args: &Value) -> OpResult<Arc<AppHost>> {
-        match self.mcp_resource(plugin, args)? {
-            McpResource::Apps(apps) => Ok(apps),
+    fn apps(&self, plugin: &str, args: &Value) -> OpResult<Arc<AppHost>> {
+        match self.resource(plugin, args)? {
+            Resource::Apps(apps) => Ok(apps),
             _ => Err(PluginError::new("the page of the apps is closed")),
         }
     }
 
-    pub(crate) async fn call_mcp(self: Arc<Self>, plugin: String, op: &str, args: Value) -> OpResult {
+    pub async fn call(&self, plugin: String, op: &str, args: Value) -> OpResult {
         match op {
-            "connect" => self.connect_mcp(plugin, parse(args)?).await,
+            "connect" => self.connect(plugin, parse(args)?).await,
             "request" => {
-                let connection = self.mcp_connection(&plugin, &args)?;
+                let connection = self.connection(&plugin, &args)?;
                 let outcome = connection.request(parse(args)?).await;
                 Ok(json!(outcome.map_err(PluginError::new)?))
             }
             "next_event" => {
-                let connection = self.mcp_connection(&plugin, &args)?;
+                let connection = self.connection(&plugin, &args)?;
                 Ok(json!(connection.next_event().await))
             }
             "respond" => {
-                let connection = self.mcp_connection(&plugin, &args)?;
+                let connection = self.connection(&plugin, &args)?;
                 let Respond { id, result } = parse(args)?;
                 connection.respond(id, result).map_err(PluginError::new)?;
                 Ok(Value::Null)
             }
             "close" => {
-                let resource = self.mcp_resource(&plugin, &args)?;
+                let resource = self.resource(&plugin, &args)?;
                 let rid = args["rid"].as_u64().unwrap_or_default() as u32;
-                self.mcp.lock().unwrap().remove(&rid);
+                self.open.lock().unwrap().remove(&rid);
                 resource.close().await;
                 Ok(Value::Null)
             }
@@ -125,17 +165,17 @@ impl Session {
                 let sign_in = SignIn::start(&self.paths, http(&server)?, challenge.as_deref()).await;
                 let sign_in = sign_in.map_err(failed)?;
                 let url = sign_in.url().to_owned();
-                let rid = self.keep_mcp(plugin, McpResource::SignIn(sign_in.into()));
+                let rid = self.keep(plugin, Resource::SignIn(sign_in.into()));
                 Ok(json!({"rid": rid, "url": url}))
             }
             "sign_in_finished" => {
-                let sign_in = self.mcp_sign_in(&plugin, &args)?;
+                let sign_in = self.sign_in(&plugin, &args)?;
                 sign_in.finish().await.map_err(failed)?;
                 Ok(Value::Null)
             }
             "sign_in_paste" => {
                 let address = args["address"].as_str().unwrap_or_default();
-                let sign_in = self.mcp_sign_in(&plugin, &args)?;
+                let sign_in = self.sign_in(&plugin, &args)?;
                 sign_in.paste(address).map_err(failed)?;
                 Ok(Value::Null)
             }
@@ -145,18 +185,18 @@ impl Session {
                 Ok(removed.map_err(failed)?.into())
             }
             _ => match op.strip_prefix("apps_") {
-                Some(op) => self.call_mcp_apps(plugin, op, args).await,
+                Some(op) => self.call_apps(plugin, op, args).await,
                 None => Err(PluginError::new(format!("unknown operation: mcp.{op}"))),
             },
         }
     }
 
-    async fn connect_mcp(&self, plugin: String, Connect { name, server, client }: Connect) -> OpResult {
+    async fn connect(&self, plugin: String, Connect { name, server, client }: Connect) -> OpResult {
         let cwd = self.hub.read(|s| s.meta.cwd.clone());
         match Connection::open(&name, &server, client, Path::new(&cwd), &self.paths).await {
             Ok(connection) => {
                 let server = connection.server().clone();
-                let rid = self.keep_mcp(plugin, McpResource::Connection(connection.into()));
+                let rid = self.keep(plugin, Resource::Connection(connection.into()));
                 Ok(json!({"rid": rid, "server": server}))
             }
             Err(ConnectError::Unauthorized { challenge }) => {
@@ -166,32 +206,32 @@ impl Session {
         }
     }
 
-    async fn call_mcp_apps(&self, plugin: String, op: &str, args: Value) -> OpResult {
+    async fn call_apps(&self, plugin: String, op: &str, args: Value) -> OpResult {
         match op {
             "open" => {
                 let apps = AppHost::start().await.map_err(failed)?;
                 let url = apps.url();
-                let rid = self.keep_mcp(plugin, McpResource::Apps(apps.into()));
+                let rid = self.keep(plugin, Resource::Apps(apps.into()));
                 Ok(json!({"rid": rid, "url": url}))
             }
             "sandbox" => {
-                let apps = self.mcp_apps(&plugin, &args)?;
+                let apps = self.apps(&plugin, &args)?;
                 let mut csp: AppCsp = parse(args["csp"].clone())?;
                 let refused = csp.sanitize();
                 let url = apps.sandbox(&csp).map_err(failed)?;
                 Ok(json!({"url": url, "csp": csp, "refused": refused}))
             }
             "close_sandbox" => {
-                let apps = self.mcp_apps(&plugin, &args)?;
+                let apps = self.apps(&plugin, &args)?;
                 apps.close_sandbox(args["url"].as_str().unwrap_or_default());
                 Ok(Value::Null)
             }
             "send" => {
-                let apps = self.mcp_apps(&plugin, &args)?;
+                let apps = self.apps(&plugin, &args)?;
                 Ok(apps.send(args["message"].clone()).into())
             }
             "next_event" => {
-                let apps = self.mcp_apps(&plugin, &args)?;
+                let apps = self.apps(&plugin, &args)?;
                 Ok(json!(apps.next_event().await))
             }
             _ => Err(PluginError::new(format!("unknown operation: mcp.apps_{op}"))),
@@ -199,10 +239,10 @@ impl Session {
     }
 
     /// Lets servers end cleanly before the runtime that serves them goes away.
-    pub async fn close_mcp(&self) {
-        let open: Vec<_> = self.mcp.lock().unwrap().drain().collect();
+    pub async fn close_all(&self) {
+        let open: Vec<_> = self.open.lock().unwrap().drain().collect();
         let closing = open.iter().filter_map(|(_, handle)| match &handle.resource {
-            McpResource::Connection(connection) => Some(connection.close()),
+            Resource::Connection(connection) => Some(connection.close()),
             _ => None,
         });
         let closing = futures_util::future::join_all(closing);

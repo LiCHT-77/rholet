@@ -1,18 +1,38 @@
-use crate::{
-    args::text,
-    session::{ElicitationSlot, Session},
-};
+use crate::{args::text, hub::Hub};
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
     CallId, Elicitation, ElicitationAction, ElicitationId, ElicitationMode, ErrorObject, Event, RpcResult,
     method::ElicitationParams, normalize_url, now_ms, validate_content, validate_message, validate_schema,
 };
 use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-impl Session {
-    pub async fn ask_elicitation(&self, args: Value) -> OpResult {
+enum Slot {
+    Waiting(oneshot::Sender<ElicitationAction>),
+    Answered(ElicitationAction),
+}
+
+pub struct Elicitations {
+    hub: Arc<Hub>,
+    shutdown: CancellationToken,
+    slots: Mutex<HashMap<ElicitationId, Slot>>,
+}
+
+impl Elicitations {
+    pub fn new(hub: Arc<Hub>, shutdown: CancellationToken) -> Self {
+        Self {
+            hub,
+            shutdown,
+            slots: Default::default(),
+        }
+    }
+
+    pub async fn ask(&self, args: Value) -> OpResult {
         let message = text(&args, "message")?;
         let mode = match (args.get("requested_schema"), args["url"].as_str()) {
             (Some(schema), None) => {
@@ -35,25 +55,25 @@ impl Session {
             created_at: now_ms(),
         };
         let answer = self
-            .request_elicitation(elicitation, &self.shutdown)
+            .request(elicitation, &self.shutdown)
             .await
             .map_err(PluginError::new)?;
         Ok(json!(answer.ok_or_else(PluginError::aborted)?))
     }
 
-    pub async fn request_elicitation(
+    pub async fn request(
         &self,
         elicitation: Elicitation,
         cancel: &CancellationToken,
     ) -> Result<Option<ElicitationAction>, String> {
         let id = elicitation.id.clone();
         let answer = {
-            let mut slots = self.elicitations.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap();
             match slots.remove(&id) {
-                Some(ElicitationSlot::Answered(answer)) => Err(answer),
+                Some(Slot::Answered(answer)) => Err(answer),
                 _ => {
                     let (reply, answer) = oneshot::channel();
-                    slots.insert(id.clone(), ElicitationSlot::Waiting(reply));
+                    slots.insert(id.clone(), Slot::Waiting(reply));
                     Ok(answer)
                 }
             }
@@ -66,11 +86,11 @@ impl Session {
             (!state.elicitations.contains(&elicitation))
                 .then_some(Event::ElicitationRequested { elicitation })
         }) {
-            self.elicitations.lock().unwrap().remove(&id);
+            self.slots.lock().unwrap().remove(&id);
             return Err(error);
         }
-        let guard = WithdrawElicitation {
-            session: self,
+        let guard = Withdraw {
+            elicitations: self,
             id: &id,
         };
         let answer = tokio::select! {
@@ -81,7 +101,7 @@ impl Session {
         Ok(answer)
     }
 
-    pub fn respond_elicitation(&self, params: ElicitationParams) -> RpcResult<()> {
+    pub fn respond(&self, params: ElicitationParams) -> RpcResult<()> {
         let Some(pending) = self.hub.read(|state| {
             state
                 .elicitations
@@ -112,7 +132,7 @@ impl Session {
             elicitation_id: params.elicitation_id.clone(),
             action: params.action.clone(),
         };
-        let mut slots = self.elicitations.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap();
         let committed = self
             .hub
             .commit_if(|state| {
@@ -129,29 +149,26 @@ impl Session {
             ));
         }
         match slots.remove(&params.elicitation_id) {
-            Some(ElicitationSlot::Waiting(reply)) => {
+            Some(Slot::Waiting(reply)) => {
                 let _ = reply.send(params.action);
             }
             _ => {
-                slots.insert(
-                    params.elicitation_id.clone(),
-                    ElicitationSlot::Answered(params.action),
-                );
+                slots.insert(params.elicitation_id.clone(), Slot::Answered(params.action));
             }
         }
         Ok(())
     }
 }
 
-struct WithdrawElicitation<'a> {
-    session: &'a Session,
+struct Withdraw<'a> {
+    elicitations: &'a Elicitations,
     id: &'a ElicitationId,
 }
 
-impl Drop for WithdrawElicitation<'_> {
+impl Drop for Withdraw<'_> {
     fn drop(&mut self) {
-        self.session.elicitations.lock().unwrap().remove(self.id);
-        let _ = self.session.hub.commit_if(|state| {
+        self.elicitations.slots.lock().unwrap().remove(self.id);
+        let _ = self.elicitations.hub.commit_if(|state| {
             state
                 .elicitations
                 .iter()

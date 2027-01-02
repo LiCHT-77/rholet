@@ -2,7 +2,7 @@ pub mod process;
 
 use crate::{
     args::{parse, text},
-    session::Session,
+    hub::Hub,
 };
 use process::ExecProcess;
 use rholet_plugin::{OpResult, PluginError};
@@ -11,18 +11,19 @@ use rholet_protocol::{
     method::{ExecOutput, ExecReadParams, ExecWaitParams, ExecWaitReason, ExecWaitResult},
     now_ms,
 };
+use rholet_store::Paths;
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
     thread,
     time::Duration,
 };
@@ -206,7 +207,7 @@ fn group_alive(group: i32) -> bool {
 fn monitor(
     mut child: Child,
     process: Arc<ExecProcess>,
-    session: Weak<Session>,
+    execs: Weak<Execs>,
     exec_id: ExecId,
     done: std::sync::mpsc::Receiver<()>,
 ) {
@@ -240,8 +241,8 @@ fn monitor(
         Ok(status) => (status.code(), status.signal()),
         Err(_) => (None, None),
     };
-    if let Some(session) = session.upgrade() {
-        session.finish_exec(
+    if let Some(execs) = execs.upgrade() {
+        execs.finish(
             &exec_id,
             if stop {
                 ExecStatus::Stopped
@@ -295,24 +296,38 @@ fn read_exact_at(file: &mut File, offset: u64, len: usize) -> std::io::Result<Ve
     Ok(bytes)
 }
 
-impl Session {
-    pub async fn call_exec(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
+pub struct Execs {
+    hub: Arc<Hub>,
+    paths: Paths,
+    processes: Mutex<HashMap<ExecId, Arc<ExecProcess>>>,
+}
+
+impl Execs {
+    pub fn new(hub: Arc<Hub>, paths: Paths) -> Self {
+        Self {
+            hub,
+            paths,
+            processes: Default::default(),
+        }
+    }
+
+    pub async fn call(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
         match op {
-            "start" => Ok(json!(self.start_exec(parse(args)?)?)),
-            "wait" => Ok(json!(self.wait_exec(parse(args)?).await?)),
-            "read" => Ok(json!(self.read_exec(parse(args)?)?)),
-            "stop" => Ok(json!(self.stop_exec(&ExecId(text(&args, "exec_id")?))?)),
-            "list" => Ok(self.list_execs()),
+            "start" => Ok(json!(self.start(parse(args)?)?)),
+            "wait" => Ok(json!(self.wait(parse(args)?).await?)),
+            "read" => Ok(json!(self.read(parse(args)?)?)),
+            "stop" => Ok(json!(self.stop(&ExecId(text(&args, "exec_id")?))?)),
+            "list" => Ok(self.list()),
             _ => Err(PluginError::new(format!("unknown operation: exec.{op}"))),
         }
     }
 
-    pub fn recover_execs(self: &Arc<Self>) {
+    pub fn recover(&self) {
         let execs = self.hub.read(|state| state.execs.clone());
         for exec in execs {
             let running = exec.status == ExecStatus::Running;
             let id = exec.id.clone();
-            self.execs
+            self.processes
                 .lock()
                 .unwrap()
                 .insert(id.clone(), Arc::new(ExecProcess::recovered(exec)));
@@ -320,13 +335,13 @@ impl Session {
                 // The output pump stopped with the previous session process. Whether the command
                 // itself still runs is unknown, so the durable record ends here instead of pretending
                 // that later output is being captured.
-                self.finish_exec(&id, ExecStatus::Interrupted, None, None);
+                self.finish(&id, ExecStatus::Interrupted, None, None);
             }
         }
     }
 
-    pub fn exec_process(&self, id: &ExecId) -> OpResult<Arc<ExecProcess>> {
-        self.execs
+    fn process(&self, id: &ExecId) -> OpResult<Arc<ExecProcess>> {
+        self.processes
             .lock()
             .unwrap()
             .get(id)
@@ -334,7 +349,7 @@ impl Session {
             .ok_or_else(|| PluginError::new(format!("there is no exec {id}")))
     }
 
-    pub fn start_exec(self: &Arc<Self>, start: ExecStart) -> OpResult<Exec> {
+    fn start(self: &Arc<Self>, start: ExecStart) -> OpResult<Exec> {
         if start.command.is_some() == start.shell.is_some() {
             return Err(PluginError::new("pass either `command` or `shell`"));
         }
@@ -403,12 +418,12 @@ impl Session {
         let mut process = ExecProcess::new(info.clone(), log);
         process.group = pid as i32;
         let process = Arc::new(process);
-        self.execs
+        self.processes
             .lock()
             .unwrap()
             .insert(exec_id.clone(), process.clone());
         if let Err(error) = self.hub.commit(Event::ExecStarted { exec: info.clone() }) {
-            self.execs.lock().unwrap().remove(&exec_id);
+            self.processes.lock().unwrap().remove(&exec_id);
             if let Some(pid) = Pid::from_raw(pid as i32) {
                 let _ = kill_process_group(pid, Signal::KILL);
             }
@@ -443,20 +458,14 @@ impl Session {
         }
         drop(done);
         thread::spawn({
-            let (process, session, exec_id) = (process.clone(), Arc::downgrade(self), exec_id.clone());
-            move || monitor(child, process, session, exec_id, finished)
+            let (process, execs, exec_id) = (process.clone(), Arc::downgrade(self), exec_id.clone());
+            move || monitor(child, process, execs, exec_id, finished)
         });
         Ok(info)
     }
 
-    pub fn finish_exec(
-        &self,
-        id: &ExecId,
-        status: ExecStatus,
-        exit_code: Option<i32>,
-        exit_signal: Option<i32>,
-    ) {
-        let Some(process) = self.execs.lock().unwrap().get(id).cloned() else {
+    fn finish(&self, id: &ExecId, status: ExecStatus, exit_code: Option<i32>, exit_signal: Option<i32>) {
+        let Some(process) = self.processes.lock().unwrap().get(id).cloned() else {
             return;
         };
         let finished_at = now_ms();
@@ -485,8 +494,8 @@ impl Session {
         process.bump();
     }
 
-    pub async fn wait_exec(self: &Arc<Self>, params: ExecWaitParams) -> OpResult<ExecWaitResult> {
-        let process = self.exec_process(&params.exec_id)?;
+    pub async fn wait(&self, params: ExecWaitParams) -> OpResult<ExecWaitResult> {
+        let process = self.process(&params.exec_id)?;
         let mut version = process.version.subscribe();
         let prompt = self.hub.wait_for(|state| (!state.queue.is_empty()).then_some(()));
         tokio::pin!(prompt);
@@ -518,8 +527,8 @@ impl Session {
         Ok(ExecWaitResult { exec: info, reason })
     }
 
-    pub fn read_exec(&self, params: ExecReadParams) -> OpResult<ExecOutput> {
-        let process = self.exec_process(&params.exec_id)?;
+    pub fn read(&self, params: ExecReadParams) -> OpResult<ExecOutput> {
+        let process = self.process(&params.exec_id)?;
         let info = process.info();
         let path = PathBuf::from(&info.log_path);
         let total = std::fs::metadata(&path).map_or_else(
@@ -574,8 +583,8 @@ impl Session {
         })
     }
 
-    pub fn stop_exec(&self, id: &ExecId) -> OpResult<Exec> {
-        let process = self.exec_process(id)?;
+    pub fn stop(&self, id: &ExecId) -> OpResult<Exec> {
+        let process = self.process(id)?;
         if !process.running() {
             return Ok(process.info());
         }
@@ -591,9 +600,9 @@ impl Session {
         Ok(process.info())
     }
 
-    pub async fn stop_execs(&self) {
+    pub async fn stop_all(&self) {
         let ids: Vec<_> = self
-            .execs
+            .processes
             .lock()
             .unwrap()
             .iter()
@@ -601,11 +610,11 @@ impl Session {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            let _ = self.stop_exec(&id);
+            let _ = self.stop(&id);
         }
         for _ in 0..30 {
             if !self
-                .execs
+                .processes
                 .lock()
                 .unwrap()
                 .values()
@@ -618,9 +627,9 @@ impl Session {
         tracing::warn!("some execs did not stop before the session ended");
     }
 
-    pub fn list_execs(&self) -> Value {
+    pub fn list(&self) -> Value {
         let mut execs: Vec<_> = self
-            .execs
+            .processes
             .lock()
             .unwrap()
             .values()

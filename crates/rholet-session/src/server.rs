@@ -1,4 +1,11 @@
-use crate::{hub::Hub, requests::connection, session::Session, settings::load_config, telemetry::Telemetry};
+use crate::{
+    hub::Hub,
+    listeners::Listeners,
+    requests::connection,
+    session::Session,
+    settings::{apply_config_defaults, load_config},
+    telemetry::Telemetry,
+};
 use anyhow::{Context, Result, bail};
 use rholet_client::{LocalBroker, broker::StartReport};
 use rholet_plugin::Activate;
@@ -9,13 +16,12 @@ use std::{
     fs,
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::{
     net::UnixListener,
     signal::unix::{SignalKind, signal},
-    sync::Notify,
     task::JoinSet,
     time::timeout,
 };
@@ -56,40 +62,16 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
     let (config, _) = load_config(&paths, state.meta.cwd.as_ref())?;
     let last = events.last().expect("a folded journal has events");
 
-    let (flushes, due) = tokio::sync::mpsc::unbounded_channel();
+    let hub = Hub::new(state, journal, last);
+    let broker = LocalBroker::new(paths.clone(), exe);
     let telemetry = Telemetry::open(&paths.telemetry_file(id));
-    let session = Arc::new(Session {
-        hub: Hub::new(state, journal, last),
-        broker: LocalBroker::new(paths.clone(), exe),
-        config: Arc::new(config).into(),
-        specs: Default::default(),
-        registry: Default::default(),
-        host: Default::default(),
-        loading: Default::default(),
-        reload_lock: Default::default(),
-        turn: Default::default(),
-        submissions: Mutex::new((0, 0, CancellationToken::new())),
-        work: Notify::new(),
-        approvals: Default::default(),
-        elicitations: Default::default(),
-        streams: Default::default(),
-        outputs: Default::default(),
-        connections: Default::default(),
-        mcp: Default::default(),
-        execs: Default::default(),
-        event_lanes: Default::default(),
-        context_cover: Default::default(),
-        flushes,
-        listening: Notify::new(),
-        shutdown: CancellationToken::new(),
-        telemetry,
-        paths,
+    let session = Arc::new_cyclic(|session: &Weak<Session>| {
+        Session::new(hub, config, paths, broker, telemetry, session.clone())
     });
-    tokio::spawn(session.clone().publish_outputs(due));
-    session.refresh_catalog()?;
-    session.apply_config_defaults().map_err(|e| anyhow::anyhow!(e))?;
+    session.plugins.refresh_catalog()?;
+    apply_config_defaults(&session.hub, &session.plugins.config()).map_err(|e| anyhow::anyhow!(e))?;
     let resumed = recover(&session);
-    session.recover_execs();
+    session.execs.recover();
 
     create_runtime_dir(&session.paths.runtime_dir)?;
     let socket = session.paths.socket_file(id);
@@ -104,7 +86,12 @@ const NEVER_RAN: &str = "the session process stopped before this ran";
 
 fn recover(session: &Session) -> Option<TurnId> {
     let state = session.hub.snapshot().state;
-    let resumable: Vec<_> = session.open_calls().into_iter().map(|call| call.id).collect();
+    let resumable: Vec<_> = session
+        .tools
+        .open_calls()
+        .into_iter()
+        .map(|call| call.id)
+        .collect();
     let mut waiting = false;
     for approval in &state.approvals {
         let call = approval.call_id.as_ref().and_then(|id| state.tool(id));
@@ -136,13 +123,15 @@ fn recover(session: &Session) -> Option<TurnId> {
         } else {
             continue;
         };
-        let _ = session.finish_tool(&run.call_id, ToolStatus::Interrupted, vec![text_block(reason)]);
+        let _ = session
+            .tools
+            .finish(&run.call_id, ToolStatus::Interrupted, vec![text_block(reason)]);
     }
     let turn_id = state.turn?;
     if waiting {
         return Some(turn_id);
     }
-    session.settle_calls(ToolStatus::Interrupted, NEVER_RAN);
+    session.tools.settle_calls(ToolStatus::Interrupted, NEVER_RAN);
     let finished = session.hub.commit(Event::TurnFinished {
         turn_id: turn_id.clone(),
         outcome: TurnOutcome::Interrupted,
@@ -166,21 +155,27 @@ fn text_block(text: &str) -> rholet_protocol::Block {
 
 async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<TurnId>, lock: SessionLock) {
     let shutdown = session.shutdown.clone();
-    let turns = tokio::spawn(session.clone().run_turns(resumed));
+    let turns = tokio::spawn(session.turns.clone().run(resumed));
     let index = tokio::spawn(keep_index(session.clone()));
-    session.dispatch_events();
+    Listeners {
+        hub: session.hub.clone(),
+        plugins: session.plugins.clone(),
+        shutdown: shutdown.clone(),
+    }
+    .start();
     if session
+        .plugins
         .available()
         .iter()
         .any(|spec| spec.manifest.activate == Activate::Startup)
     {
-        let session = session.clone();
-        tokio::spawn(async move { session.activate_startup().await });
+        let plugins = session.plugins.clone();
+        tokio::spawn(async move { plugins.activate_startup().await });
     }
     tokio::spawn({
         // Left behind when the previous process crashed.
-        let session = session.clone();
-        async move { session.stop_children().await }
+        let connections = session.connections.clone();
+        async move { connections.stop_children().await }
     });
     let mut terminate = signal(SignalKind::terminate()).expect("signals can be handled");
     let mut interrupt = signal(SignalKind::interrupt()).expect("signals can be handled");
@@ -208,10 +203,10 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     if let Err(e) = index.await {
         tracing::error!("the index updater stopped unexpectedly: {e}");
     }
-    session.close_mcp().await;
-    session.unload_all().await;
-    session.stop_children().await;
-    session.stop_execs().await;
+    session.mcp.close_all().await;
+    session.plugins.unload_all().await;
+    session.connections.stop_children().await;
+    session.execs.stop_all().await;
     session.hub.freeze();
     let _ = fs::remove_file(
         session
@@ -283,14 +278,14 @@ mod tests {
             .append(&created)
             .unwrap();
         let (session, _listener, _, _lock) = open(paths, &id, at("rh")).unwrap();
-        let turns = tokio::spawn(session.clone().run_turns(None));
+        let turns = tokio::spawn(session.turns.clone().run(None));
 
         for round in 0..50 {
             session
                 .hub
                 .wait_for(|state| state.turn.is_none().then_some(()))
                 .await;
-            while session.turn.lock().unwrap().is_some() {
+            while session.turns.current().is_some() {
                 tokio::task::yield_now().await;
             }
             let prompt = QueuedPrompt {
@@ -306,9 +301,9 @@ mod tests {
                 {
                     std::hint::spin_loop();
                 }
-                waiting.cancel(false).unwrap() || waiting.hub.read(|state| state.turn.is_none())
+                waiting.prompts.cancel(false).unwrap() || waiting.hub.read(|state| state.turn.is_none())
             });
-            session.work.notify_one();
+            session.turns.wake();
             let cancelled = tokio::task::spawn_blocking(|| cancelled.join().unwrap())
                 .await
                 .unwrap();

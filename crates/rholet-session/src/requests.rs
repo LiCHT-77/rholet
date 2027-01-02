@@ -1,7 +1,4 @@
-use crate::{
-    hub::Outbox,
-    session::{CommandResult, Session},
-};
+use crate::{hub::Outbox, plugins::CommandResult, session::Session, settings};
 use rholet_client::{Wire, rpc::answer};
 use rholet_protocol::{
     ErrorObject, Message, RpcResult, SessionStatus, TurnOutcome,
@@ -100,12 +97,12 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
         "plugin" => handle_plugin(session, method, params).await,
         _ => match method {
             methods::DISCOVER => done(DiscoverResult::new(methods::ALL)),
-            methods::CONFIG_RELOAD => done(session.reload_config().await?),
+            methods::CONFIG_RELOAD => done(session.plugins.reload(|| session.is_busy()).await?),
             methods::TOOL_LIST => {
-                session.activate_for_turn().await;
-                done(session.tool_definitions())
+                session.plugins.activate_for_turn().await;
+                done(session.tools.definitions())
             }
-            methods::MODEL_LIST => done(session.models().await),
+            methods::MODEL_LIST => done(session.plugins.models().await),
             _ => Err(ErrorObject::method_not_found(method)),
         },
     }
@@ -135,12 +132,14 @@ async fn handle_session(session: &Arc<Session>, outbox: &Outbox, method: &str, p
             outbox.unsubscribe();
             done(Value::Null)
         }
-        methods::PROMPT => done(session.prompt(parse_params(params)?).await?),
+        methods::PROMPT => done(session.prompts.submit(parse_params(params)?).await?),
         methods::CANCEL => {
             let params: CancelParams = parse_params(params)?;
-            done(json!({"cancelled": session.cancel(params.clear_queue).map_err(ErrorObject::internal)?}))
+            done(
+                json!({"cancelled": session.prompts.cancel(params.clear_queue).map_err(ErrorObject::internal)?}),
+            )
         }
-        methods::UPDATE => done(session.update(parse_params(params)?)?),
+        methods::UPDATE => done(settings::update(&session.hub, parse_params(params)?)?),
         methods::WAIT => done(wait(session, parse_params(params)?).await),
         methods::SHUTDOWN => {
             let session = session.clone();
@@ -236,9 +235,9 @@ async fn wait(session: &Session, params: WaitParams) -> WaitResult {
 fn handle_question(session: &Session, method: &str, params: Value) -> RpcResult {
     match method {
         methods::APPROVAL_LIST => done(session.hub.read(|s| s.approvals.clone())),
-        methods::APPROVAL_RESPOND => done(session.respond(parse_params(params)?)?),
+        methods::APPROVAL_RESPOND => done(session.approvals.respond(parse_params(params)?)?),
         methods::ELICITATION_LIST => done(session.hub.read(|s| s.elicitations.clone())),
-        methods::ELICITATION_RESPOND => done(session.respond_elicitation(parse_params(params)?)?),
+        methods::ELICITATION_RESPOND => done(session.elicitations.respond(parse_params(params)?)?),
         _ => Err(ErrorObject::method_not_found(method)),
     }
 }
@@ -246,20 +245,25 @@ fn handle_question(session: &Session, method: &str, params: Value) -> RpcResult 
 async fn handle_command(session: &Arc<Session>, method: &str, params: Value) -> RpcResult {
     match method {
         methods::COMMAND_LIST => {
-            session.activate_startup().await;
-            done(session.commands())
+            session.plugins.activate_startup().await;
+            done(session.plugins.commands())
         }
         methods::COMMAND_RUN => {
             let CommandParams { name, args } = parse_params(params)?;
-            session.activate_startup().await;
+            session.plugins.activate_startup().await;
             let _ = session
+                .plugins
                 .run_hooks(
                     "command.before",
                     json!({"name": name, "args": args}),
                     &session.shutdown,
                 )
                 .await;
-            match session.run_command(&name, &args, &session.shutdown).await? {
+            match session
+                .plugins
+                .run_command(&name, &args, &session.shutdown)
+                .await?
+            {
                 CommandResult::Output(output) => done(json!({"output": output})),
                 CommandResult::Prompt(prompt) => done(json!({"prompt": prompt})),
             }
@@ -270,24 +274,27 @@ async fn handle_command(session: &Arc<Session>, method: &str, params: Value) -> 
 
 async fn handle_exec(session: &Arc<Session>, method: &str, params: Value) -> RpcResult {
     match method {
-        methods::EXEC_LIST => done(session.list_execs()),
+        methods::EXEC_LIST => done(session.execs.list()),
         methods::EXEC_WAIT => {
             let result = session
-                .wait_exec(parse_params(params)?)
+                .execs
+                .wait(parse_params(params)?)
                 .await
                 .map_err(|e| ErrorObject::internal(e.message))?;
             done(result)
         }
         methods::EXEC_READ => {
             let result = session
-                .read_exec(parse_params(params)?)
+                .execs
+                .read(parse_params(params)?)
                 .map_err(|e| ErrorObject::internal(e.message))?;
             done(result)
         }
         methods::EXEC_STOP => {
             let params: ExecParams = parse_params(params)?;
             let result = session
-                .stop_exec(&params.exec_id)
+                .execs
+                .stop(&params.exec_id)
                 .map_err(|e| ErrorObject::internal(e.message))?;
             done(result)
         }
@@ -302,7 +309,8 @@ async fn handle_plugin(session: &Arc<Session>, method: &str, params: Value) -> R
             let PluginParams { name } = parse_params(params)?;
             done(
                 session
-                    .restart_plugin(&name, method != methods::PLUGIN_DISABLE)
+                    .plugins
+                    .restart(&name, method != methods::PLUGIN_DISABLE)
                     .await?,
             )
         }
@@ -312,10 +320,14 @@ async fn handle_plugin(session: &Arc<Session>, method: &str, params: Value) -> R
                 method,
                 params,
             } = parse_params(params)?;
-            session.activate(|spec| spec.manifest.name == plugin).await;
-            let entry = session.registry.lock().unwrap().rpc(&plugin, &method);
+            session
+                .plugins
+                .activate(|spec| spec.manifest.name == plugin)
+                .await;
+            let entry = session.plugins.rpc(&plugin, &method);
             let missing = || ErrorObject::not_found(format!("plugin {plugin} does not expose {method}"));
             let result = session
+                .plugins
                 .invoke(&entry.ok_or_else(missing)?, "run", params, &session.shutdown)
                 .await;
             result.map_err(|e| ErrorObject::internal(e.message))

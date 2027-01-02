@@ -1,16 +1,17 @@
 use crate::{
     args::{parse, text},
-    session::{ActiveTurn, ModelTelemetry, Session, Stream},
-    telemetry::{ErrorStatus, SpanStatus, attrs, bounded_error, utf16_len},
+    hub::Hub,
+    plugins::Plugins,
+    streams::{ModelTelemetry, Stream, Streams},
+    telemetry::{ErrorStatus, Span, SpanStatus, Telemetry, attrs, bounded_error, utf16_len},
+    tools::Tools,
 };
 use rholet_plugin::{OpResult, PluginError, registry::Kind};
 use rholet_protocol::{Block, ChatMessage, Event, MessageId, Role, ToolStatus, TurnId, TurnOutcome, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
-};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Deserialize)]
@@ -26,30 +27,59 @@ pub struct GenerateRequest {
     effort: Option<String>,
 }
 
-struct OpenStream<'a> {
-    session: &'a Session,
-    id: u32,
-}
-
-impl OpenStream<'_> {
-    fn take(&self) -> Option<Stream> {
-        self.session.streams.lock().unwrap().remove(&self.id)
-    }
-}
-
-impl Drop for OpenStream<'_> {
-    fn drop(&mut self) {
-        self.take();
-    }
-}
-
 struct BuiltContext {
     value: Value,
     reused_messages_json: Option<String>,
 }
 
-impl Session {
-    pub async fn call_turn(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
+#[derive(Clone)]
+pub struct ActiveTurn {
+    pub id: TurnId,
+    pub cancel: CancellationToken,
+}
+
+pub struct Turns {
+    hub: Arc<Hub>,
+    plugins: Arc<Plugins>,
+    tools: Arc<Tools>,
+    telemetry: Telemetry,
+    shutdown: CancellationToken,
+    pub streams: Streams,
+    active: Mutex<Option<ActiveTurn>>,
+    context_cover: Mutex<Option<(u32, MessageId)>>,
+    work: Notify,
+}
+
+impl Turns {
+    pub fn new(
+        hub: Arc<Hub>,
+        plugins: Arc<Plugins>,
+        tools: Arc<Tools>,
+        telemetry: Telemetry,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            streams: Streams::new(hub.clone()),
+            hub,
+            plugins,
+            tools,
+            telemetry,
+            shutdown,
+            active: Default::default(),
+            context_cover: Default::default(),
+            work: Notify::new(),
+        }
+    }
+
+    pub fn current(&self) -> Option<ActiveTurn> {
+        self.active.lock().unwrap().clone()
+    }
+
+    pub fn wake(&self) {
+        self.work.notify_one();
+    }
+
+    pub async fn call(&self, op: &str, args: Value) -> OpResult {
         match op {
             "context" => {
                 let turn = self.running_turn(&args)?;
@@ -69,22 +99,24 @@ impl Session {
             "run_tool" => {
                 let turn = self.running_turn(&args)?;
                 Ok(json!(
-                    self.run_tool(parse(args["call"].clone())?, &turn.cancel).await?
+                    self.tools
+                        .run(parse(args["call"].clone())?, Some(&turn.id), &turn.cancel)
+                        .await?
                 ))
             }
             _ => Err(PluginError::new(format!("unknown operation: turn.{op}"))),
         }
     }
 
-    pub async fn call_model(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
+    pub async fn call_model(&self, op: &str, args: Value) -> OpResult {
         match op {
             "complete" => self.complete(args).await,
-            "list" => Ok(json!(self.models().await)),
+            "list" => Ok(json!(self.plugins.models().await)),
             _ => Err(PluginError::new(format!("unknown operation: model.{op}"))),
         }
     }
 
-    async fn complete(self: &Arc<Self>, mut args: Value) -> OpResult {
+    async fn complete(&self, mut args: Value) -> OpResult {
         let turn_id = args
             .get("turn_id")
             .and_then(Value::as_str)
@@ -93,7 +125,7 @@ impl Session {
             object.remove("turn_id");
         }
         let (cancel, _cancel_on_drop) = if let Some(turn_id) = &turn_id {
-            (self.active_turn(turn_id)?.cancel, None)
+            (self.active(turn_id)?.cancel, None)
         } else {
             let cancel = CancellationToken::new();
             (cancel.clone(), Some(cancel.drop_guard()))
@@ -101,21 +133,21 @@ impl Session {
         Ok(json!(self.generate(parse(args)?, false, turn_id, &cancel).await?))
     }
 
-    pub fn active_turn(&self, id: &TurnId) -> OpResult<ActiveTurn> {
-        let turn = self.turn.lock().unwrap().clone();
-        turn.filter(|turn| &turn.id == id)
+    pub fn active(&self, id: &TurnId) -> OpResult<ActiveTurn> {
+        self.current()
+            .filter(|turn| &turn.id == id)
             .ok_or_else(PluginError::aborted)
     }
 
     fn running_turn(&self, args: &Value) -> OpResult<ActiveTurn> {
-        let turn = self.active_turn(&TurnId(text(args, "turn_id")?))?;
+        let turn = self.active(&TurnId(text(args, "turn_id")?))?;
         if turn.cancel.is_cancelled() {
             return Err(PluginError::aborted());
         }
         Ok(turn)
     }
 
-    pub async fn run_turns(self: Arc<Self>, resumed: Option<TurnId>) {
+    pub async fn run(self: Arc<Self>, resumed: Option<TurnId>) {
         if let Some(id) = resumed {
             let cancel = self.begin_turn(&id);
             self.run_turn(id, cancel).await;
@@ -132,17 +164,17 @@ impl Session {
                 match started {
                     Ok(true) => {}
                     Ok(false) => {
-                        *self.turn.lock().unwrap() = None;
+                        *self.active.lock().unwrap() = None;
                         break;
                     }
                     Err(error) => {
-                        *self.turn.lock().unwrap() = None;
+                        *self.active.lock().unwrap() = None;
                         tracing::error!("cannot start a turn: {error}");
                         return;
                     }
                 }
                 if let Err(error) = self.take_queued(&turn_id) {
-                    *self.turn.lock().unwrap() = None;
+                    *self.active.lock().unwrap() = None;
                     tracing::error!("cannot record the queued input: {error}");
                     return;
                 }
@@ -157,14 +189,14 @@ impl Session {
 
     fn begin_turn(&self, id: &TurnId) -> CancellationToken {
         let cancel = self.shutdown.child_token();
-        *self.turn.lock().unwrap() = Some(ActiveTurn {
+        *self.active.lock().unwrap() = Some(ActiveTurn {
             id: id.clone(),
             cancel: cancel.clone(),
         });
         cancel
     }
 
-    async fn run_turn(self: &Arc<Self>, id: TurnId, cancel: CancellationToken) {
+    async fn run_turn(&self, id: TurnId, cancel: CancellationToken) {
         let telemetry = self.telemetry.start_turn(&id);
         let result = self.drive(&id, &cancel).await;
         if self.shutdown.is_cancelled() {
@@ -178,7 +210,8 @@ impl Session {
             Err(e) if e.name == "TurnIncompleteError" => TurnOutcome::Incomplete { reason: e.message },
             Err(e) => TurnOutcome::Failed { error: e.message },
         };
-        self.settle_recent_calls(ToolStatus::Cancelled, "the turn ended before this call ran", &id);
+        self.tools
+            .settle_recent_calls(ToolStatus::Cancelled, "the turn ended before this call ran", &id);
         let journal_error = match self.hub.commit(Event::TurnFinished {
             turn_id: id.clone(),
             outcome: outcome.clone(),
@@ -191,6 +224,7 @@ impl Session {
         };
         if journal_error.is_none() {
             let _ = self
+                .plugins
                 .run_hooks(
                     "turn.after",
                     json!({"turn_id": id, "outcome": outcome}),
@@ -198,27 +232,30 @@ impl Session {
                 )
                 .await;
         }
-        *self.turn.lock().unwrap() = None;
+        *self.active.lock().unwrap() = None;
         finish_turn(telemetry, &outcome, journal_error.as_deref());
         self.telemetry.end_turn(&id);
     }
 
-    async fn drive(self: &Arc<Self>, id: &TurnId, cancel: &CancellationToken) -> OpResult<()> {
-        let session = self.clone();
+    async fn drive(&self, id: &TurnId, cancel: &CancellationToken) -> OpResult<()> {
+        let plugins = self.plugins.clone();
         // Abandoning a plugin halfway through loading would leave it neither loaded nor failed.
-        let activation = tokio::spawn(async move { session.activate_for_turn().await });
+        let activation = tokio::spawn(async move { plugins.activate_for_turn().await });
         tokio::select! {
             _ = activation => {}
             () = cancel.cancelled() => return Err(PluginError::aborted()),
         }
         let _ = self
+            .plugins
             .run_hooks("turn.before", json!({"turn_id": id}), cancel)
             .await;
-        let name = self.config().slots.agent_loop.clone();
+        let name = self.plugins.config().slots.agent_loop.clone();
         let agent_loop = self
+            .plugins
             .slot(Kind::Loop, &name)
             .ok_or_else(|| PluginError::new(format!("plugin {name} does not provide an agent loop")))?;
-        self.invoke(&agent_loop, "run", json!({"turn_id": id}), cancel)
+        self.plugins
+            .invoke(&agent_loop, "run", json!({"turn_id": id}), cancel)
             .await
             .map(drop)
     }
@@ -247,23 +284,20 @@ impl Session {
         Ok(queue.len())
     }
 
-    async fn build_context(
-        self: &Arc<Self>,
-        cancel: &CancellationToken,
-        turn_id: Option<&TurnId>,
-    ) -> OpResult {
+    async fn build_context(&self, cancel: &CancellationToken, turn_id: Option<&TurnId>) -> OpResult {
         Ok(self.build_context_inner(cancel, turn_id, true, None).await?.value)
     }
 
     async fn build_context_inner(
-        self: &Arc<Self>,
+        &self,
         cancel: &CancellationToken,
         turn_id: Option<&TurnId>,
         expand_reused_messages: bool,
         tools: Option<&[Value]>,
     ) -> OpResult<BuiltContext> {
-        let name = self.config().slots.context.clone();
+        let name = self.plugins.config().slots.context.clone();
         let context = self
+            .plugins
             .slot(Kind::Context, &name)
             .ok_or_else(|| PluginError::new(format!("plugin {name} does not provide a context")))?;
         let cover = self
@@ -288,7 +322,10 @@ impl Session {
             request.push_str(&serde_json::to_string(tools)?);
         }
         request.push('}');
-        let mut built = self.invoke_serialized(&context, "build", request, cancel).await?;
+        let mut built = self
+            .plugins
+            .invoke_serialized(&context, "build", request, cancel)
+            .await?;
         let reused = built
             .as_object_mut()
             .and_then(|object| object.remove("reuse_messages"))
@@ -311,13 +348,12 @@ impl Session {
     }
 
     async fn generate(
-        self: &Arc<Self>,
+        &self,
         mut request: GenerateRequest,
         live: bool,
         turn_id: Option<TurnId>,
         cancel: &CancellationToken,
     ) -> OpResult<ChatMessage> {
-        static NEXT_STREAM: AtomicU32 = AtomicU32::new(1);
         let mut model = request
             .model
             .take()
@@ -337,7 +373,7 @@ impl Session {
         let (provider_name, name) = model
             .split_once('/')
             .ok_or_else(|| PluginError::new(format!("{model} is not written as provider/model")))?;
-        let provider = self.provider(provider_name).await?;
+        let provider = self.plugins.provider(provider_name).await?;
         let parent = turn_id
             .as_ref()
             .and_then(|turn_id| self.telemetry.turn_context(turn_id));
@@ -373,32 +409,27 @@ impl Session {
                 })
                 .map_err(PluginError::new)?;
         }
-        let stream = OpenStream {
-            session: self,
-            id: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
-        };
-        self.streams.lock().unwrap().insert(
-            stream.id,
-            Stream {
-                message,
-                live,
-                telemetry: ModelTelemetry {
-                    span,
-                    first_chunk_ms: None,
-                    response_id: None,
-                    metrics,
-                },
+        let stream = self.streams.open(Stream {
+            message,
+            live,
+            telemetry: ModelTelemetry {
+                span,
+                first_chunk_ms: None,
+                response_id: None,
+                metrics,
             },
-        );
+        });
         let result = if let Some(messages_json) = reused_messages_json {
             let args = serialized_stream_args(stream.id, name, &request, &messages_json)?;
-            self.invoke_serialized(&provider, "stream", args, cancel).await
+            self.plugins
+                .invoke_serialized(&provider, "stream", args, cancel)
+                .await
         } else {
             let args = json!({"stream_id": stream.id, "request": {
                 "model": name, "system": request.system, "messages": request.messages, "tools": request.tools,
                 "max_tokens": request.max_tokens, "effort": request.effort,
             }});
-            self.invoke(&provider, "stream", args, cancel).await
+            self.plugins.invoke(&provider, "stream", args, cancel).await
         };
         let stream = stream.take().ok_or_else(PluginError::aborted)?;
         let message = stream.message;
@@ -418,7 +449,7 @@ impl Session {
     /// Runs the hooks and builds the context. When the context reuses the messages of the session, returns
     /// them serialized, to be sent in place of `request.messages`.
     async fn prepare_request(
-        self: &Arc<Self>,
+        &self,
         model: &mut String,
         request: &mut GenerateRequest,
         turn_id: Option<&TurnId>,
@@ -426,6 +457,7 @@ impl Session {
     ) -> OpResult<Option<String>> {
         let mut reused_messages_json = None;
         let prepared = self
+            .plugins
             .run_hooks_lazy(
                 "model.prepare",
                 || json!({"tools": request.tools.clone()}),
@@ -454,6 +486,7 @@ impl Session {
             }
         }
         let patched = self
+            .plugins
             .run_hooks_lazy(
                 "model.before",
                 || {
@@ -571,7 +604,7 @@ fn push_json_field<T: Serialize>(
     Ok(())
 }
 
-fn finish_turn(telemetry: crate::telemetry::Span, outcome: &TurnOutcome, journal_error: Option<&str>) {
+fn finish_turn(telemetry: Span, outcome: &TurnOutcome, journal_error: Option<&str>) {
     let (kind, detail) = match outcome {
         TurnOutcome::Completed => ("completed", None),
         TurnOutcome::Cancelled => ("cancelled", None),

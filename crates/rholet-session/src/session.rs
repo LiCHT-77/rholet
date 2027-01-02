@@ -1,101 +1,87 @@
 use crate::{
-    exec::process::ExecProcess,
-    hub::Hub,
-    lane::EventLane,
-    mcp::handle::McpHandle,
-    telemetry::{Attributes, Span, Telemetry},
+    approvals::Approvals, elicitations::Elicitations, exec::Execs, hub::Hub, mcp::Mcp, plugins::Plugins,
+    prompts::Prompts, sessions::Connections, telemetry::Telemetry, tools::Tools, turn::Turns,
 };
-use rholet_client::{LocalBroker, Notification, RpcClient};
-use rholet_plugin::{PluginHost, PluginSpec, registry::Registry};
-use rholet_protocol::{
-    ApprovalId, CallId, ChatMessage, ElicitationAction, ElicitationId, ExecId, MessageId, TurnId,
-    method::ApprovalParams,
-};
+use rholet_client::LocalBroker;
+use rholet_plugin::HostOps;
 use rholet_store::{Config, Paths};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
-};
-use tokio::sync::{Notify, mpsc, oneshot};
+use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
 
+/// The parts of a session. Each part guards its own state and holds the parts it depends on.
 pub struct Session {
-    pub hub: Hub,
     pub paths: Paths,
-    pub broker: LocalBroker,
-    pub config: Mutex<Arc<Config>>,
-    pub specs: Mutex<BTreeMap<String, PluginSpec>>,
-    pub registry: Mutex<Registry>,
-    pub host: Mutex<Option<PluginHost>>,
-    pub loading: tokio::sync::Mutex<()>,
-    pub reload_lock: tokio::sync::RwLock<()>,
-    pub turn: Mutex<Option<ActiveTurn>>,
-    pub submissions: Mutex<(usize, usize, CancellationToken)>,
-    pub work: Notify,
-    pub approvals: Mutex<HashMap<ApprovalId, ApprovalSlot>>,
-    pub elicitations: Mutex<HashMap<ElicitationId, ElicitationSlot>>,
-    pub streams: Mutex<HashMap<u32, Stream>>,
-    pub outputs: Mutex<HashMap<CallId, String>>,
-    pub flushes: mpsc::UnboundedSender<CallId>,
-    pub connections: Mutex<HashMap<u32, Connection>>,
-    pub mcp: Mutex<HashMap<u32, McpHandle>>,
-    pub execs: Mutex<HashMap<ExecId, Arc<ExecProcess>>>,
-    pub event_lanes: Mutex<HashMap<String, Arc<EventLane>>>,
-    pub context_cover: Mutex<Option<(u32, MessageId)>>,
-    pub listening: Notify,
-    pub shutdown: CancellationToken,
+    pub hub: Arc<Hub>,
     pub telemetry: Telemetry,
-}
-
-#[derive(Clone)]
-pub struct ActiveTurn {
-    pub id: TurnId,
-    pub cancel: CancellationToken,
-}
-
-pub enum ApprovalSlot {
-    Waiting(oneshot::Sender<ApprovalParams>),
-    Answered(ApprovalParams),
-}
-
-pub enum ElicitationSlot {
-    Waiting(oneshot::Sender<ElicitationAction>),
-    Answered(ElicitationAction),
-}
-
-pub enum CommandResult {
-    Output(String),
-    Prompt(String),
-}
-
-pub struct Stream {
-    pub message: ChatMessage,
-    pub live: bool,
-    pub telemetry: ModelTelemetry,
-}
-
-pub struct ModelTelemetry {
-    pub span: Span,
-    pub first_chunk_ms: Option<f64>,
-    pub response_id: Option<String>,
-    pub metrics: Attributes,
-}
-
-pub struct Connection {
-    pub plugin: String,
-    pub rpc: RpcClient,
-    pub notifications: Arc<tokio::sync::Mutex<mpsc::Receiver<Notification>>>,
+    pub shutdown: CancellationToken,
+    pub approvals: Arc<Approvals>,
+    pub elicitations: Elicitations,
+    pub execs: Arc<Execs>,
+    pub connections: Arc<Connections>,
+    pub mcp: Arc<Mcp>,
+    pub plugins: Arc<Plugins>,
+    pub tools: Arc<Tools>,
+    pub turns: Arc<Turns>,
+    pub prompts: Prompts,
 }
 
 impl Session {
-    pub fn config(&self) -> Arc<Config> {
-        self.config.lock().unwrap().clone()
+    /// `ops` are the operations that plugins call, which reach back into this session.
+    pub fn new(
+        hub: Hub,
+        config: Config,
+        paths: Paths,
+        broker: LocalBroker,
+        telemetry: Telemetry,
+        ops: Weak<dyn HostOps>,
+    ) -> Self {
+        let hub = Arc::new(hub);
+        let shutdown = CancellationToken::new();
+        let approvals = Arc::new(Approvals::new(hub.clone(), shutdown.clone()));
+        let connections = Arc::new(Connections::new(hub.clone(), broker));
+        let mcp = Arc::new(Mcp::new(hub.clone(), paths.clone()));
+        let plugins = Arc::new(Plugins::new(
+            hub.clone(),
+            paths.clone(),
+            config,
+            connections.clone(),
+            mcp.clone(),
+            ops,
+            shutdown.clone(),
+        ));
+        let tools = Arc::new(Tools::new(
+            hub.clone(),
+            plugins.clone(),
+            approvals.clone(),
+            telemetry.clone(),
+        ));
+        let turns = Arc::new(Turns::new(
+            hub.clone(),
+            plugins.clone(),
+            tools.clone(),
+            telemetry.clone(),
+            shutdown.clone(),
+        ));
+        Self {
+            elicitations: Elicitations::new(hub.clone(), shutdown.clone()),
+            execs: Arc::new(Execs::new(hub.clone(), paths.clone())),
+            prompts: Prompts::new(hub.clone(), plugins.clone(), turns.clone(), shutdown.clone()),
+            paths,
+            hub,
+            telemetry,
+            shutdown,
+            approvals,
+            connections,
+            mcp,
+            plugins,
+            tools,
+            turns,
+        }
     }
 
-    pub async fn stop_children(&self) {
-        let id = self.hub.read(|s| s.meta.id.clone());
-        if let Err(e) = self.broker.stop_children(&id).await {
-            tracing::error!("cannot stop the sessions started by this one: {e:#}");
-        }
+    pub fn is_busy(&self) -> bool {
+        self.prompts.is_submitting()
+            || self.turns.current().is_some()
+            || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty())
     }
 }

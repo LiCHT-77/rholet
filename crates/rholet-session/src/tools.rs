@@ -1,7 +1,10 @@
 use crate::{
+    approvals::Approvals,
+    hub::Hub,
+    output::Outputs,
+    plugins::Plugins,
     schema,
-    session::Session,
-    telemetry::{ErrorStatus, SpanStatus, attrs, utf16_len},
+    telemetry::{ErrorStatus, Span, SpanStatus, Telemetry, attrs, utf16_len},
 };
 use rholet_plugin::{
     OpResult, PluginError,
@@ -83,9 +86,36 @@ fn message(status: ToolStatus, text: impl Into<String>) -> Finished {
     (status, vec![Block::Text { text: text.into() }])
 }
 
-impl Session {
-    pub fn tool_definitions(&self) -> Value {
-        let tools = self.registry.lock().unwrap().unique(Kind::Tool);
+pub struct Tools {
+    hub: Arc<Hub>,
+    plugins: Arc<Plugins>,
+    approvals: Arc<Approvals>,
+    outputs: Arc<Outputs>,
+    telemetry: Telemetry,
+}
+
+impl Tools {
+    pub fn new(
+        hub: Arc<Hub>,
+        plugins: Arc<Plugins>,
+        approvals: Arc<Approvals>,
+        telemetry: Telemetry,
+    ) -> Self {
+        Self {
+            outputs: Outputs::start(hub.clone()),
+            hub,
+            plugins,
+            approvals,
+            telemetry,
+        }
+    }
+
+    pub fn output(&self, call_id: CallId, text: &str) {
+        self.outputs.push(call_id, text);
+    }
+
+    pub fn definitions(&self) -> Value {
+        let tools = self.plugins.unique(Kind::Tool);
         tools
             .into_iter()
             .map(|tool| {
@@ -97,19 +127,17 @@ impl Session {
             .collect()
     }
 
-    pub async fn run_tool(
-        self: &Arc<Self>,
+    pub async fn run(
+        &self,
         mut call: ToolCall,
+        turn_id: Option<&TurnId>,
         cancel: &CancellationToken,
     ) -> OpResult<ToolResult> {
-        let turn_id = self.turn.lock().unwrap().as_ref().map(|turn| turn.id.clone());
-        let parent = turn_id
-            .as_ref()
-            .and_then(|turn_id| self.telemetry.turn_context(turn_id));
+        let parent = turn_id.and_then(|turn_id| self.telemetry.turn_context(turn_id));
         let telemetry = self
             .telemetry
             .start_child(parent, "rholet.tool", attrs(json!({"tool": call.name})));
-        let tool = self.registry.lock().unwrap().find(Kind::Tool, &call.name);
+        let tool = self.plugins.find(Kind::Tool, &call.name);
         let mut access = json!({"kind": "other"});
         let mut ready = Err(message(
             ToolStatus::Failed,
@@ -155,7 +183,7 @@ impl Session {
         } else {
             (status, content)
         };
-        let finished = self.finish_tool(&call.id, status, content.clone());
+        let finished = self.finish(&call.id, status, content.clone());
         finish_tool_telemetry(
             telemetry,
             status,
@@ -175,7 +203,7 @@ impl Session {
     }
 
     async fn prepare(
-        self: &Arc<Self>,
+        &self,
         tool: &Entry,
         call: &mut ToolCall,
         access: &mut Value,
@@ -183,6 +211,7 @@ impl Session {
     ) -> Result<(), Finished> {
         let payload = json!({"call_id": call.id, "name": call.name, "input": call.input});
         let mut patched = self
+            .plugins
             .run_hooks("tool.before", payload, cancel)
             .await
             .map_err(|reason| message(ToolStatus::Denied, format!("denied: {reason}")))?;
@@ -190,7 +219,10 @@ impl Session {
         schema::validate(&tool.offer.spec["parameters"], &call.input)
             .map_err(|e| message(ToolStatus::Failed, format!("invalid input: {e}")))?;
         if tool.offer.handlers.contains_key("permission") {
-            let described = self.invoke(tool, "permission", call.input.clone(), cancel).await;
+            let described = self
+                .plugins
+                .invoke(tool, "permission", call.input.clone(), cancel)
+                .await;
             let described = described.map_err(|e| message(ToolStatus::Failed, e.message))?;
             if described["kind"].is_string() {
                 *access = described;
@@ -198,27 +230,33 @@ impl Session {
         }
         let payload =
             || json!({"call_id": call.id, "name": call.name, "input": call.input, "access": access.clone()});
-        self.run_hooks_lazy("tool.access", payload, cancel)
+        self.plugins
+            .run_hooks_lazy("tool.access", payload, cancel)
             .await
             .map_err(|reason| message(ToolStatus::Denied, format!("denied: {reason}")))?;
         Ok(())
     }
 
     async fn permit(
-        self: &Arc<Self>,
+        &self,
         call: &ToolCall,
         title: &str,
         access: Value,
         cancel: &CancellationToken,
     ) -> Result<(), Finished> {
-        let policy = self.slot(Kind::Permissions, &self.config().slots.permissions);
+        let policy = self
+            .plugins
+            .slot(Kind::Permissions, &self.plugins.config().slots.permissions);
         let request = json!({"tool": call.name, "input": call.input, "access": access});
         let verdict = match &policy {
             None => Verdict::Ask {
                 reason: Some("no permission policy is active".into()),
             },
             Some(policy) => {
-                let verdict = self.invoke(policy, "decide", request.clone(), cancel).await;
+                let verdict = self
+                    .plugins
+                    .invoke(policy, "decide", request.clone(), cancel)
+                    .await;
                 verdict
                     .and_then(|v| Ok(serde_json::from_value(v)?))
                     .unwrap_or_else(|e| Verdict::Ask {
@@ -262,15 +300,16 @@ impl Session {
             })
             .map_err(|error| message(ToolStatus::Failed, error))?;
         let answer = self
-            .request_approval(approval, cancel)
+            .approvals
+            .request(approval, cancel)
             .await
             .map_err(|error| message(ToolStatus::Failed, error))?;
         let answer = answer.ok_or_else(|| message(ToolStatus::Cancelled, "cancelled by the user"))?;
         if let Some(policy) = policy.filter(|p| p.offer.handlers.contains_key("resolved")) {
             let mut resolved = request;
             resolved["decision"] = json!(answer.decision);
-            if let Err(e) = self.invoke(&policy, "resolved", resolved, cancel).await {
-                self.notify(
+            if let Err(e) = self.plugins.invoke(&policy, "resolved", resolved, cancel).await {
+                self.hub.notify(
                     &policy.plugin,
                     NoticeLevel::Warning,
                     format!("cannot remember the decision: {e}"),
@@ -283,12 +322,7 @@ impl Session {
         }
     }
 
-    async fn execute(
-        self: &Arc<Self>,
-        tool: &Entry,
-        call: &ToolCall,
-        cancel: &CancellationToken,
-    ) -> Finished {
+    async fn execute(&self, tool: &Entry, call: &ToolCall, cancel: &CancellationToken) -> Finished {
         if let Err(error) = self.hub.commit(Event::ToolStatusChanged {
             call_id: call.id.clone(),
             status: ToolStatus::Running,
@@ -296,7 +330,7 @@ impl Session {
             return message(ToolStatus::Failed, error);
         }
         let args = json!({"input": call.input, "call_id": call.id});
-        let output = self.invoke(tool, "run", args, cancel).await;
+        let output = self.plugins.invoke(tool, "run", args, cancel).await;
         let output = output.and_then(|value| match value {
             Value::Null => Ok(Output::Text(String::new())),
             value => serde_json::from_value(value).map_err(|_| {
@@ -322,6 +356,7 @@ impl Session {
             "call_id": call.id, "name": call.name, "input": call.input, "content": content, "is_error": is_error,
         });
         let mut patched = self
+            .plugins
             .run_hooks("tool.after", payload, cancel)
             .await
             .unwrap_or_default();
@@ -337,13 +372,8 @@ impl Session {
         )
     }
 
-    pub fn finish_tool(
-        &self,
-        call_id: &CallId,
-        status: ToolStatus,
-        content: Vec<Block>,
-    ) -> Result<bool, String> {
-        self.outputs.lock().unwrap().remove(call_id);
+    pub fn finish(&self, call_id: &CallId, status: ToolStatus, content: Vec<Block>) -> Result<bool, String> {
+        self.outputs.discard(call_id);
         self.hub.commit_if(|s| {
             let open = s.tool(call_id).is_some_and(|run| !run.status.is_finished());
             open.then(|| Event::ToolFinished {
@@ -450,13 +480,13 @@ impl Session {
             if !started {
                 let _ = self.hub.commit(Event::ToolStarted { run });
             }
-            let _ = self.finish_tool(&call_id, status, vec![Block::Text { text: reason.into() }]);
+            let _ = self.finish(&call_id, status, vec![Block::Text { text: reason.into() }]);
         }
     }
 }
 
 fn finish_tool_telemetry(
-    telemetry: crate::telemetry::Span,
+    telemetry: Span,
     status: ToolStatus,
     content: &[Block],
     journal_error: Option<&str>,

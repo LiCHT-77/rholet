@@ -2,22 +2,57 @@
 
 use crate::{
     args::{failed, parse, text},
-    session::{Connection, Session},
+    hub::Hub,
 };
-use rholet_client::{RpcClient, check_compatible_session};
+use rholet_client::{LocalBroker, Notification, RpcClient, check_compatible_session};
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
     ErrorObject,
     method::{CreateParams, notification},
 };
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
+use tokio::sync::mpsc;
 
-impl Session {
-    pub async fn call_sessions(&self, plugin: String, op: &str, args: Value) -> OpResult {
+struct Connection {
+    plugin: String,
+    rpc: RpcClient,
+    notifications: Arc<tokio::sync::Mutex<mpsc::Receiver<Notification>>>,
+}
+
+pub struct Connections {
+    hub: Arc<Hub>,
+    broker: LocalBroker,
+    open: Mutex<HashMap<u32, Connection>>,
+}
+
+impl Connections {
+    pub fn new(hub: Arc<Hub>, broker: LocalBroker) -> Self {
+        Self {
+            hub,
+            broker,
+            open: Default::default(),
+        }
+    }
+
+    pub async fn stop_children(&self) {
+        let id = self.hub.read(|s| s.meta.id.clone());
+        if let Err(e) = self.broker.stop_children(&id).await {
+            tracing::error!("cannot stop the sessions started by this one: {e:#}");
+        }
+    }
+
+    pub fn forget(&self, plugin: &str) {
+        self.open.lock().unwrap().retain(|_, c| c.plugin != plugin);
+    }
+
+    pub async fn call(&self, plugin: String, op: &str, args: Value) -> OpResult {
         match op {
             "list" => Ok(json!(self.broker.list().await.map_err(failed)?)),
             "create" => {
@@ -51,7 +86,7 @@ impl Session {
                 };
                 static NEXT: AtomicU32 = AtomicU32::new(1);
                 let rid = NEXT.fetch_add(1, Ordering::Relaxed);
-                self.connections.lock().unwrap().insert(rid, connection);
+                self.open.lock().unwrap().insert(rid, connection);
                 Ok(rid.into())
             }
             "call" => {
@@ -72,9 +107,9 @@ impl Session {
         }
     }
 
-    pub fn close_connection(&self, plugin: &str, args: &Value) {
+    pub fn close(&self, plugin: &str, args: &Value) {
         let rid = args["rid"].as_u64().unwrap_or_default() as u32;
-        let mut open = self.connections.lock().unwrap();
+        let mut open = self.open.lock().unwrap();
         if open.get(&rid).is_some_and(|c| c.plugin == plugin) {
             open.remove(&rid);
         }
@@ -82,7 +117,7 @@ impl Session {
 
     fn connection<T>(&self, plugin: &str, args: &Value, pick: impl Fn(&Connection) -> T) -> OpResult<T> {
         let rid = args["rid"].as_u64().unwrap_or_default() as u32;
-        let open = self.connections.lock().unwrap();
+        let open = self.open.lock().unwrap();
         let connection = open.get(&rid).filter(|c| c.plugin == plugin);
         connection
             .map(pick)

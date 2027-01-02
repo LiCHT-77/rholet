@@ -1,6 +1,6 @@
 use rholet_protocol::{
-    Event, EventEnvelope, HistoryPage, Message, MessageId, SessionState, SessionStatus, SessionSummary,
-    Snapshot,
+    Event, EventEnvelope, HistoryPage, Message, MessageId, Notice, NoticeId, NoticeLevel, SessionState,
+    SessionStatus, SessionSummary, Snapshot,
     method::{EventsPage, notification},
     now_ms,
 };
@@ -138,6 +138,19 @@ impl Hub {
             self.publish(inner, &envelope, None);
         }
         Ok(true)
+    }
+
+    pub fn notify(&self, source: &str, level: NoticeLevel, text: impl Into<String>) {
+        let notice = Notice {
+            id: NoticeId::generate(),
+            level,
+            source: source.into(),
+            text: text.into(),
+            created_at: now_ms(),
+        };
+        if let Err(error) = self.commit(Event::Notice { notice }) {
+            tracing::debug!("cannot record a notice: {error}");
+        }
     }
 
     fn publish(&self, inner: &mut Inner, envelope: &EventEnvelope, serialized: Option<&str>) {
@@ -454,7 +467,7 @@ impl Outbox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rholet_protocol::{Notice, NoticeLevel, SessionMeta, TurnOutcome};
+    use rholet_protocol::{SessionMeta, TurnOutcome};
 
     fn hub(dir: &std::path::Path) -> Hub {
         let meta = SessionMeta {

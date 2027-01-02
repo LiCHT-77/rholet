@@ -1,18 +1,26 @@
 use crate::{
-    lane::{EventLane, EventLanePush},
-    session::{CommandResult, Session},
-    settings::load_config,
+    hub::Hub,
+    lane::EventLanes,
+    mcp::Mcp,
+    sessions::Connections,
+    settings::{apply_config_defaults, load_config},
 };
 use rholet_plugin::{
-    Activate, Limits, OpResult, PluginError, PluginHost, PluginSpec, catalog,
-    registry::{Entry, Kind},
+    Activate, HostOps, Limits, OpResult, PluginError, PluginHost, PluginSpec, catalog,
+    registry::{Entry, Kind, Offer, Registry},
 };
 use rholet_protocol::{
-    ErrorObject, Event, Notice, NoticeId, NoticeLevel, PluginInfo, PluginState, RpcResult,
-    method::CommandInfo, now_ms,
+    ErrorObject, Event, NoticeLevel, PluginInfo, PluginState, RpcResult, method::CommandInfo,
 };
+use rholet_store::{Config, Paths};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::sync::{RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
 fn info(spec: &PluginSpec, state: PluginState) -> PluginInfo {
@@ -25,22 +33,109 @@ fn info(spec: &PluginSpec, state: PluginState) -> PluginInfo {
     }
 }
 
-fn lane_key(listener: &Entry) -> String {
-    format!("{}:{}:{}", listener.plugin, listener.offer.name, listener.id)
+pub enum CommandResult {
+    Output(String),
+    Prompt(String),
 }
 
-impl Session {
-    pub fn notify(&self, source: &str, level: NoticeLevel, text: impl Into<String>) {
-        let notice = Notice {
-            id: NoticeId::generate(),
-            level,
-            source: source.into(),
-            text: text.into(),
-            created_at: now_ms(),
-        };
-        if let Err(error) = self.hub.commit(Event::Notice { notice }) {
-            tracing::debug!("cannot record a notice: {error}");
+pub struct Plugins {
+    hub: Arc<Hub>,
+    paths: Paths,
+    connections: Arc<Connections>,
+    mcp: Arc<Mcp>,
+    ops: Weak<dyn HostOps>,
+    shutdown: CancellationToken,
+    config: Mutex<Arc<Config>>,
+    specs: Mutex<BTreeMap<String, PluginSpec>>,
+    registry: Mutex<Registry>,
+    host: Mutex<Option<PluginHost>>,
+    loading: tokio::sync::Mutex<()>,
+    reload_lock: RwLock<()>,
+    pub lanes: EventLanes,
+}
+
+impl Plugins {
+    pub fn new(
+        hub: Arc<Hub>,
+        paths: Paths,
+        config: Config,
+        connections: Arc<Connections>,
+        mcp: Arc<Mcp>,
+        ops: Weak<dyn HostOps>,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            hub,
+            paths,
+            connections,
+            mcp,
+            ops,
+            shutdown,
+            config: Mutex::new(Arc::new(config)),
+            specs: Default::default(),
+            registry: Default::default(),
+            host: Default::default(),
+            loading: Default::default(),
+            reload_lock: Default::default(),
+            lanes: Default::default(),
         }
+    }
+
+    pub fn config(&self) -> Arc<Config> {
+        self.config.lock().unwrap().clone()
+    }
+
+    /// Waits for a reload of the configuration to end, and keeps the next one waiting.
+    pub async fn hold_reload(&self) -> RwLockReadGuard<'_, ()> {
+        self.reload_lock.read().await
+    }
+
+    pub fn register(&self, plugin: &str, offer: Offer) -> OpResult<u32> {
+        let source = self.specs.lock().unwrap().get(plugin).map(|s| s.source);
+        let source = source.ok_or_else(|| PluginError::new("the plugin was removed"))?;
+        let kind = offer.kind;
+        let id = self.registry.lock().unwrap().add(plugin, source, offer);
+        if kind == Kind::Command {
+            let _ = self.hub.commit(Event::CommandsChanged);
+        }
+        Ok(id)
+    }
+
+    pub fn unregister(&self, plugin: &str, id: u32) {
+        let removed = self.registry.lock().unwrap().remove(plugin, id);
+        if let Some(entry) = removed {
+            self.lanes.close(&entry);
+            if entry.offer.kind == Kind::Command {
+                let _ = self.hub.commit(Event::CommandsChanged);
+            }
+        }
+    }
+
+    pub fn is_registered(&self, entry: &Entry) -> bool {
+        let registry = self.registry.lock().unwrap();
+        registry.all(entry.offer.kind).any(|e| e.id == entry.id)
+    }
+
+    pub fn find(&self, kind: Kind, name: &str) -> Option<Entry> {
+        self.registry.lock().unwrap().find(kind, name)
+    }
+
+    pub fn unique(&self, kind: Kind) -> Vec<Entry> {
+        self.registry.lock().unwrap().unique(kind)
+    }
+
+    pub fn rpc(&self, plugin: &str, method: &str) -> Option<Entry> {
+        self.registry.lock().unwrap().rpc(plugin, method)
+    }
+
+    pub fn listeners(&self, event: &str) -> Vec<Entry> {
+        self.registry
+            .lock()
+            .unwrap()
+            .all(Kind::Event)
+            .filter(|e| [event, "*"].contains(&&*e.offer.name))
+            .cloned()
+            .collect()
     }
 
     pub fn refresh_catalog(&self) -> anyhow::Result<()> {
@@ -49,12 +144,13 @@ impl Session {
         if let Some(dir) = untrusted {
             let text = format!("ignoring the project config in {dir}; run `rh trust {dir}` to use it");
             if !self.hub.read(|s| s.notices.iter().any(|n| n.text == text)) {
-                self.notify("config", NoticeLevel::Warning, text);
+                self.hub.notify("config", NoticeLevel::Warning, text);
             }
         }
         let (found, errors) = catalog::discover(&self.paths, &config);
         for (path, error) in errors {
-            self.notify("plugins", NoticeLevel::Error, format!("{path}: {error:#}"));
+            self.hub
+                .notify("plugins", NoticeLevel::Error, format!("{path}: {error:#}"));
         }
         let mut specs = self.specs.lock().unwrap();
         specs.clear();
@@ -108,7 +204,7 @@ impl Session {
             .collect()
     }
 
-    fn host(self: &Arc<Self>) -> OpResult<PluginHost> {
+    fn host(&self) -> OpResult<PluginHost> {
         if let Some(host) = self.host.lock().unwrap().as_ref() {
             return Ok(host.clone());
         }
@@ -118,7 +214,11 @@ impl Session {
             busy: Duration::from_secs(limits.js_busy_seconds),
         };
         let cwd = self.hub.read(|s| s.meta.cwd.clone());
-        let host = PluginHost::spawn(cwd.into(), limits, self.clone())?;
+        let ops = self
+            .ops
+            .upgrade()
+            .ok_or_else(|| PluginError::new("the session has ended"))?;
+        let host = PluginHost::spawn(cwd.into(), limits, ops)?;
         let mut current = self.host.lock().unwrap();
         if let Some(existing) = current.as_ref() {
             return Ok(existing.clone());
@@ -127,12 +227,12 @@ impl Session {
         Ok(host)
     }
 
-    pub async fn activate(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
+    pub async fn activate(&self, wanted: impl Fn(&PluginSpec) -> bool) {
         let _reload = self.reload_lock.read().await;
         self.activate_loads(wanted).await;
     }
 
-    async fn activate_loads(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
+    async fn activate_loads(&self, wanted: impl Fn(&PluginSpec) -> bool) {
         let missing = || {
             let mut specs = self.available();
             specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
@@ -145,7 +245,7 @@ impl Session {
         self.activate_locked(wanted).await;
     }
 
-    async fn activate_locked(self: &Arc<Self>, wanted: impl Fn(&PluginSpec) -> bool) {
+    async fn activate_locked(&self, wanted: impl Fn(&PluginSpec) -> bool) {
         let missing = || {
             let mut specs = self.available();
             specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
@@ -154,12 +254,12 @@ impl Session {
         futures_util::future::join_all(missing().into_iter().map(|spec| self.load(spec))).await;
     }
 
-    pub async fn activate_startup(self: &Arc<Self>) {
+    pub async fn activate_startup(&self) {
         self.activate(|spec| spec.manifest.activate == Activate::Startup)
             .await;
     }
 
-    pub async fn activate_for_turn(self: &Arc<Self>) {
+    pub async fn activate_for_turn(&self) {
         let slots = self.config().slots.clone();
         let slots = [slots.agent_loop, slots.context, slots.permissions];
         self.activate(|spec| {
@@ -168,7 +268,7 @@ impl Session {
         .await;
     }
 
-    async fn load(self: &Arc<Self>, spec: PluginSpec) {
+    async fn load(&self, spec: PluginSpec) {
         let name = spec.manifest.name.clone();
         let config = self
             .config()
@@ -197,7 +297,7 @@ impl Session {
             Ok(()) => self.set_plugin_state(&spec, PluginState::Active),
             Err(e) => {
                 self.forget(&name);
-                self.notify(
+                self.hub.notify(
                     &name,
                     NoticeLevel::Error,
                     format!("plugin {name} failed to load: {e}"),
@@ -212,70 +312,11 @@ impl Session {
         if removed.iter().any(|entry| entry.offer.kind == Kind::Command) {
             let _ = self.hub.commit(Event::CommandsChanged);
         }
-        self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
-        self.mcp.lock().unwrap().retain(|_, handle| handle.plugin != name);
+        self.connections.forget(name);
+        self.mcp.forget(name);
         for entry in removed {
-            self.close_event_lane(&entry);
+            self.lanes.close(&entry);
         }
-    }
-
-    pub fn close_event_lane(&self, listener: &Entry) {
-        if let Some(lane) = self.event_lanes.lock().unwrap().remove(&lane_key(listener)) {
-            lane.close();
-        }
-    }
-
-    fn is_registered(&self, listener: &Entry) -> bool {
-        let registry = self.registry.lock().unwrap();
-        registry.all(listener.offer.kind).any(|e| e.id == listener.id)
-    }
-
-    fn event_lane(self: &Arc<Self>, listener: &Entry) -> Arc<EventLane> {
-        const MAX_QUEUED_EVENTS: usize = 16;
-        let key = lane_key(listener);
-        let mut lanes = self.event_lanes.lock().unwrap();
-        if let Some(lane) = lanes.get(&key) {
-            return lane.clone();
-        }
-        let lane = Arc::new(EventLane::new(MAX_QUEUED_EVENTS));
-        lanes.insert(key, lane.clone());
-        drop(lanes);
-        let session = self.clone();
-        let listener = listener.clone();
-        let worker_lane = lane.clone();
-        tokio::spawn(async move {
-            while let Some(event) = worker_lane.next().await {
-                if !session.is_registered(&listener) {
-                    break;
-                }
-                if let Err(e) = session
-                    .invoke(&listener, "run", json!(event.clone()), &session.shutdown)
-                    .await
-                    && session.is_registered(&listener)
-                {
-                    tracing::warn!(
-                        plugin = listener.plugin,
-                        seq = event.seq,
-                        kind = event.event.kind(),
-                        "an event listener failed: {e}"
-                    );
-                    if event.event.is_durable() && event.event.kind() != "notice" {
-                        session.notify(
-                            &listener.plugin,
-                            rholet_protocol::NoticeLevel::Warning,
-                            format!(
-                                "the {} event listener missed {} at sequence {}: {e}; resynchronize by replaying session.events from the beginning",
-                                listener.offer.name,
-                                event.event.kind(),
-                                event.seq
-                            ),
-                        );
-                    }
-                }
-            }
-            session.close_event_lane(&listener);
-        });
-        lane
     }
 
     async fn unload(&self, name: &str) {
@@ -287,12 +328,7 @@ impl Session {
         }
     }
 
-    pub async fn reload_config(self: &Arc<Self>) -> RpcResult<()> {
-        let busy = || {
-            self.submissions.lock().unwrap().1 > 0
-                || self.turn.lock().unwrap().is_some()
-                || self.hub.read(|s| s.turn.is_some() || !s.queue.is_empty())
-        };
+    pub async fn reload(&self, busy: impl Fn() -> bool) -> RpcResult<()> {
         if busy() {
             return Err(ErrorObject::new(
                 ErrorObject::CONFLICT,
@@ -349,11 +385,11 @@ impl Session {
             spec.manifest.activate == Activate::Startup || was_active.contains(&spec.manifest.name)
         })
         .await;
-        self.apply_config_defaults().map_err(ErrorObject::internal)?;
+        apply_config_defaults(&self.hub, &self.config()).map_err(ErrorObject::internal)?;
         Ok(())
     }
 
-    pub async fn restart_plugin(self: &Arc<Self>, name: &str, enabled: bool) -> RpcResult<PluginInfo> {
+    pub async fn restart(&self, name: &str, enabled: bool) -> RpcResult<PluginInfo> {
         let _reload = self.reload_lock.read().await;
         {
             let _loading = self.loading.lock().await;
@@ -387,7 +423,7 @@ impl Session {
     }
 
     pub async fn invoke(
-        self: &Arc<Self>,
+        &self,
         entry: &Entry,
         handler: &str,
         args: Value,
@@ -398,7 +434,7 @@ impl Session {
     }
 
     pub async fn invoke_serialized(
-        self: &Arc<Self>,
+        &self,
         entry: &Entry,
         handler: &str,
         args: String,
@@ -419,7 +455,7 @@ impl Session {
     }
 
     pub async fn run_hooks(
-        self: &Arc<Self>,
+        &self,
         name: &str,
         payload: Value,
         cancel: &CancellationToken,
@@ -440,7 +476,7 @@ impl Session {
     }
 
     pub async fn run_hooks_tracking(
-        self: &Arc<Self>,
+        &self,
         name: &str,
         payload: Value,
         cancel: &CancellationToken,
@@ -454,7 +490,7 @@ impl Session {
     /// Runs hooks without evaluating `payload` when no hook is registered. Large model requests
     /// use this so the common hookless path does not clone the conversation only to discard it.
     pub async fn run_hooks_lazy(
-        self: &Arc<Self>,
+        &self,
         name: &str,
         payload: impl FnOnce() -> Value,
         cancel: &CancellationToken,
@@ -468,7 +504,7 @@ impl Session {
     }
 
     async fn run_hook_list(
-        self: &Arc<Self>,
+        &self,
         name: &str,
         mut payload: Value,
         hooks: Vec<Entry>,
@@ -489,7 +525,7 @@ impl Session {
                     return Err(format!("a {name} hook of {} failed: {e}", hook.plugin));
                 }
                 Err(e) if e.is_abort() => {}
-                Err(e) => self.notify(
+                Err(e) => self.hub.notify(
                     &hook.plugin,
                     NoticeLevel::Warning,
                     format!("the {name} hook failed: {e}"),
@@ -511,7 +547,7 @@ impl Session {
                 commands.insert(name.clone(), info);
             }
         }
-        for entry in self.registry.lock().unwrap().unique(Kind::Command) {
+        for entry in self.unique(Kind::Command) {
             let info = CommandInfo {
                 name: entry.offer.name.clone(),
                 description: entry.offer.spec["description"]
@@ -526,12 +562,12 @@ impl Session {
     }
 
     pub async fn run_command(
-        self: &Arc<Self>,
+        &self,
         name: &str,
         args: &str,
         cancel: &CancellationToken,
     ) -> RpcResult<CommandResult> {
-        let find = || self.registry.lock().unwrap().find(Kind::Command, name);
+        let find = || self.find(Kind::Command, name);
         if find().is_none() {
             self.activate(|spec| spec.manifest.commands.contains_key(name))
                 .await;
@@ -554,8 +590,8 @@ impl Session {
         }
     }
 
-    pub async fn provider(self: &Arc<Self>, id: &str) -> OpResult<Entry> {
-        let find = || self.registry.lock().unwrap().find(Kind::Provider, id);
+    pub async fn provider(&self, id: &str) -> OpResult<Entry> {
+        let find = || self.find(Kind::Provider, id);
         let declares = |spec: &PluginSpec| spec.manifest.providers.iter().any(|p| p == id);
         if find().is_none() {
             self.activate(declares).await;
@@ -566,9 +602,9 @@ impl Session {
         find().ok_or_else(|| PluginError::new(format!("no plugin provides the models of {id}")))
     }
 
-    pub async fn models(self: &Arc<Self>) -> Vec<String> {
+    pub async fn models(&self) -> Vec<String> {
         self.activate(|spec| !spec.manifest.providers.is_empty()).await;
-        let providers = self.registry.lock().unwrap().unique(Kind::Provider);
+        let providers = self.unique(Kind::Provider);
         let lists = providers
             .iter()
             .filter(|p| p.offer.handlers.contains_key("models"))
@@ -590,60 +626,5 @@ impl Session {
                 }
             });
         futures_util::future::join_all(lists).await.concat()
-    }
-
-    pub fn dispatch_events(self: &Arc<Self>) {
-        let Some(mut events) = self.hub.tap() else { return };
-        let session = self.clone();
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                let kind = event.event.kind();
-                let listeners: Vec<_> = {
-                    let registry = session.registry.lock().unwrap();
-                    registry
-                        .all(Kind::Event)
-                        .filter(|e| [kind, "*"].contains(&&*e.offer.name))
-                        .cloned()
-                        .collect()
-                };
-                for listener in listeners {
-                    let lane = session.event_lane(&listener);
-                    match lane.push((*event).clone()) {
-                        EventLanePush::Queued => lane
-                            .overflow_notified
-                            .store(false, std::sync::atomic::Ordering::Relaxed),
-                        EventLanePush::VolatileDropped => {
-                            tracing::debug!(
-                                plugin = listener.plugin,
-                                seq = event.seq,
-                                kind = event.event.kind(),
-                                "dropping a volatile event for a slow listener"
-                            );
-                        }
-                        EventLanePush::DurableOverflow(event) => {
-                            if event.event.kind() != "notice"
-                                && !lane
-                                    .overflow_notified
-                                    .swap(true, std::sync::atomic::Ordering::Relaxed)
-                            {
-                                session.notify(
-                                    &listener.plugin,
-                                    rholet_protocol::NoticeLevel::Warning,
-                                    format!(
-                                        "the {} event listener is too slow and missed {} at sequence {}; resynchronize by replaying session.events from the beginning",
-                                        listener.offer.name,
-                                        event.event.kind(),
-                                        event.seq
-                                    ),
-                                );
-                            }
-                        }
-                        EventLanePush::Closed => {
-                            tracing::warn!(plugin = listener.plugin, "cannot queue a plugin event");
-                        }
-                    }
-                }
-            }
-        });
     }
 }
