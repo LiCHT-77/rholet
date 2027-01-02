@@ -1,0 +1,84 @@
+{
+  "limits": {
+    "complexity": 15,
+    "fan_out": 15,
+    "propagation_cost": 0.21
+  },
+  "exempt": {
+    "crates/rholet-protocol/src/event.rs Event::kind": "Names each variant of Event, one arm each."
+  },
+  "complexity": {
+    "crates/rh/src/acp.rs forward_event": 24,
+    "crates/rh/src/acp.rs missed_events": 20,
+    "crates/rh/src/main.rs dispatch": 34,
+    "crates/rh/src/run.rs run": 40,
+    "crates/rholet-auth/src/plugin.rs discover_provider": 19,
+    "crates/rholet-plugin/src/ops/fs.rs run": 16,
+    "crates/rholet-protocol/src/elicitation.rs validate_property": 28,
+    "crates/rholet-protocol/src/elicitation.rs validate_value": 20,
+    "crates/rholet-protocol/src/event.rs SessionState::apply": 48,
+    "crates/rholet-session/src/codemode.rs api_answer": 17,
+    "crates/rholet-session/src/codemode.rs run_worker::{closure}": 28,
+    "crates/rholet-session/src/mcp.rs Session::call_mcp": 19,
+    "crates/rholet-session/src/ops.rs Session::call": 29,
+    "crates/rholet-session/src/ops.rs Session::call_sync": 29,
+    "crates/rholet-session/src/server.rs handle": 33,
+    "crates/rholet-session/src/turn.rs Session::generate": 22,
+    "crates/rholet-tui/src/app.rs App::key_in_elicitation": 27,
+    "crates/rholet-tui/src/app.rs App::on_key": 86,
+    "crates/rholet-tui/src/app.rs App::on_message": 29,
+    "crates/rholet-tui/src/app.rs App::on_overlay_key": 25,
+    "crates/rholet-tui/src/app.rs App::on_terminal": 18,
+    "crates/rholet-tui/src/form.rs Form::key": 63,
+    "crates/rholet-tui/src/markdown.rs Renderer::inline": 25,
+    "crates/rholet-tui/src/markdown.rs Renderer::table": 16,
+    "crates/rholet-tui/src/text.rs plain_with_tabs": 23,
+    "crates/rholet-tui/src/view.rs full_form_rows": 23,
+    "crates/rholet-tui/src/view.rs transcript_window": 19,
+    "plugins/anthropic/index.ts readStream": 18,
+    "plugins/chatgpt/index.ts readStream": 23,
+    "plugins/mcp/server.ts Server::request": 20,
+    "plugins/tools/index.ts {function}::run": 33
+  },
+  "fan_out": {
+    "crates/rh/src/main.rs": 18,
+    "crates/rholet-session/src/ops.rs": 18,
+    "crates/rholet-session/src/server.rs": 16,
+    "crates/rholet-session/src/session.rs": 19
+  },
+  "cycles": [
+    [
+      "crates/rh/src/account.rs",
+      "crates/rh/src/main.rs",
+      "crates/rh/src/plugin.rs",
+      "crates/rh/src/run.rs",
+      "crates/rh/src/sessions.rs"
+    ],
+    [
+      "crates/rholet-auth/src/lib.rs",
+      "crates/rholet-auth/src/login.rs",
+      "crates/rholet-auth/src/oauth.rs",
+      "crates/rholet-auth/src/plugin.rs"
+    ],
+    [
+      "crates/rholet-plugin/src/host.rs",
+      "crates/rholet-plugin/src/ops/fs.rs",
+      "crates/rholet-plugin/src/ops/http.rs",
+      "crates/rholet-plugin/src/ops/mod.rs",
+      "crates/rholet-plugin/src/ops/process.rs"
+    ],
+    [
+      "crates/rholet-protocol/src/lib.rs",
+      "crates/rholet-protocol/src/method.rs"
+    ],
+    [
+      "crates/rholet-session/src/exec.rs",
+      "crates/rholet-session/src/mcp.rs",
+      "crates/rholet-session/src/session.rs"
+    ],
+    [
+      "crates/rholet-tui/src/app.rs",
+      "crates/rholet-tui/src/view.rs"
+    ]
+  ]
+}
