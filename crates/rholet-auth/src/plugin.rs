@@ -1,9 +1,8 @@
-use crate::ProviderAuth;
+use crate::provider::ProviderAuth;
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
 use rholet_plugin::{
-    Activate, HostOps, Limits, PluginError, PluginHost, PluginSpec, catalog,
-    host::OpResult,
+    Activate, HostOps, Limits, OpResult, PluginError, PluginHost, PluginSpec, catalog,
     registry::{Kind, Offer, Registry},
 };
 use rholet_protocol::PluginSource;

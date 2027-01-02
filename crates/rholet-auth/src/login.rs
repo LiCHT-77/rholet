@@ -1,6 +1,6 @@
 use crate::{
-    OAuthProvider,
     oauth::Issuer,
+    provider::OAuthProvider,
     store::{Account, Registration, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +19,7 @@ const PORT: u16 = 1455;
 const CALLBACK: &str = "/auth/callback";
 const MAX_REQUEST: usize = 64 * 1024;
 
-pub(crate) enum Client {
+enum Client {
     New,
     Pending(String),
     Known(Account),
@@ -78,13 +78,38 @@ async fn respond(mut stream: TcpStream, status: &str, text: &str) {
     let _ = stream.shutdown().await;
 }
 
+impl OAuthProvider {
+    /// Starts a sign-in. `another` connects a new account instead of a known one.
+    pub async fn login(&self, issuer: Option<&str>, another: bool) -> Result<Login> {
+        let issuer = issuer.unwrap_or(&self.spec.issuer);
+        let host = {
+            let store = self.store.lock().await?;
+            store.save()?;
+            store.host.clone()
+        };
+        let static_client = self.spec.client_id.as_deref();
+        let same_client = |client_id: &str| static_client.is_none_or(|expected| expected == client_id);
+        let pending = host
+            .pending
+            .filter(|r| r.issuer == issuer && same_client(&r.client_id));
+        let account = host
+            .account
+            .filter(|a| a.issuer == issuer && same_client(&a.client_id));
+        let client = match (pending, account) {
+            _ if another => Client::New,
+            (Some(pending), _) => Client::Pending(pending.client_id),
+            (None, Some(account)) => Client::Known(account),
+            (None, None) => Client::New,
+        };
+        let issuer = Issuer::discover(issuer)
+            .await
+            .context("cannot reach the sign-in service")?;
+        Login::start(self.clone(), issuer, host.id, client).await
+    }
+}
+
 impl Login {
-    pub(crate) async fn start(
-        provider: OAuthProvider,
-        issuer: Issuer,
-        host_id: String,
-        client: Client,
-    ) -> Result<Self> {
+    async fn start(provider: OAuthProvider, issuer: Issuer, host_id: String, client: Client) -> Result<Self> {
         let listener = match TcpListener::bind(("127.0.0.1", PORT)).await {
             Ok(listener) => listener,
             Err(_) => TcpListener::bind("127.0.0.1:0")

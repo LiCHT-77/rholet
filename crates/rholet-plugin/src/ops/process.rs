@@ -1,5 +1,8 @@
-use super::{Resource, Resources, Rid, Utf8Stream, parse, resolve};
-use crate::host::{OpResult, PluginError};
+use super::{
+    resources::{Resources, Rid, parse, resolve},
+    utf8::Utf8Stream,
+};
+use crate::error::{OpResult, PluginError};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -121,7 +124,7 @@ impl Resources {
             .current_dir(
                 args.cwd
                     .as_deref()
-                    .map_or_else(|| self.0.cwd.clone(), |dir| resolve(&self.0.cwd, dir)),
+                    .map_or_else(|| self.cwd().to_owned(), |dir| resolve(self.cwd(), dir)),
             )
             .envs(&args.env)
             .stdin(if args.stdin { Stdio::piped() } else { Stdio::null() })
@@ -148,8 +151,12 @@ impl Resources {
             output: Mutex::new(output),
         };
         spawn_local(supervise(child, pid, exited, sender));
-        let rid = self.insert(Resource::Process(Rc::new(process)));
+        let rid = self.insert(process);
         Ok(json!({"rid": rid, "pid": pid.as_raw_nonzero()}))
+    }
+
+    fn process(&self, rid: u32) -> OpResult<Rc<Process>> {
+        self.get(rid, "the process handle is closed")
     }
 
     pub(super) async fn process_read(&self, args: Value) -> OpResult {

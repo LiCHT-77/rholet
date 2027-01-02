@@ -7,8 +7,7 @@ use futures_util::future::BoxFuture;
 use rholet_auth::ProviderAuth;
 use rholet_client::{RpcClient, check_compatible_session};
 use rholet_plugin::{
-    HostOps, PluginError,
-    host::OpResult,
+    HostOps, OpResult, PluginError,
     registry::{Kind, Offer},
 };
 use rholet_protocol::{

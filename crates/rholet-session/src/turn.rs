@@ -2,7 +2,7 @@ use crate::{
     session::{ActiveTurn, ModelTelemetry, Session, Stream},
     telemetry::{ErrorStatus, SpanStatus, attrs, bounded_error, utf16_len},
 };
-use rholet_plugin::{PluginError, host::OpResult, registry::Kind};
+use rholet_plugin::{OpResult, PluginError, registry::Kind};
 use rholet_protocol::{Block, ChatMessage, Event, MessageId, Role, ToolStatus, TurnId, TurnOutcome, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

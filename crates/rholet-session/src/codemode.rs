@@ -1,5 +1,5 @@
 use crate::{session::Session, tools::ToolCall};
-use rholet_plugin::{PluginError, host::OpResult};
+use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{Block, CallId};
 use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value as JsValue, context::EvalOptions};
 use serde::Deserialize;

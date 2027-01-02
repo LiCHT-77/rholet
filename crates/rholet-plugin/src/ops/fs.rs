@@ -1,5 +1,5 @@
-use super::{parse, resolve};
-use crate::host::{OpResult, PluginError};
+use super::resources::{parse, resolve};
+use crate::error::{OpResult, PluginError};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;

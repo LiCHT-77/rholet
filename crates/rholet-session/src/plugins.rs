@@ -1,7 +1,6 @@
 use crate::session::{CommandResult, EventLane, EventLanePush, Session};
 use rholet_plugin::{
-    Activate, Limits, PluginError, PluginHost, PluginSpec, catalog,
-    host::OpResult,
+    Activate, Limits, OpResult, PluginError, PluginHost, PluginSpec, catalog,
     registry::{Entry, Kind},
 };
 use rholet_protocol::{ErrorObject, Event, NoticeLevel, PluginInfo, PluginState, RpcResult};

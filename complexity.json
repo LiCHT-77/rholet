@@ -43,28 +43,11 @@
   },
   "fan_out": {
     "crates/rh/src/main.rs": 18,
-    "crates/rholet-session/src/ops.rs": 18,
+    "crates/rholet-session/src/ops.rs": 19,
     "crates/rholet-session/src/server.rs": 16,
     "crates/rholet-session/src/session.rs": 19
   },
   "cycles": [
-    [
-      "crates/rholet-auth/src/lib.rs",
-      "crates/rholet-auth/src/login.rs",
-      "crates/rholet-auth/src/oauth.rs",
-      "crates/rholet-auth/src/plugin.rs"
-    ],
-    [
-      "crates/rholet-plugin/src/host.rs",
-      "crates/rholet-plugin/src/ops/fs.rs",
-      "crates/rholet-plugin/src/ops/http.rs",
-      "crates/rholet-plugin/src/ops/mod.rs",
-      "crates/rholet-plugin/src/ops/process.rs"
-    ],
-    [
-      "crates/rholet-protocol/src/lib.rs",
-      "crates/rholet-protocol/src/method.rs"
-    ],
     [
       "crates/rholet-session/src/exec.rs",
       "crates/rholet-session/src/mcp.rs",

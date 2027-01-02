@@ -4,7 +4,7 @@ use crate::session::Session;
 use rholet_mcp::{
     AppCsp, AppHost, ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoint, ServerConfig, SignIn,
 };
-use rholet_plugin::{PluginError, host::OpResult};
+use rholet_plugin::{OpResult, PluginError};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{

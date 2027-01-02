@@ -1,5 +1,5 @@
 use crate::session::Session;
-use rholet_plugin::{PluginError, host::OpResult};
+use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
     Event, Exec, ExecId, ExecStatus,
     method::{ExecOutput, ExecReadParams, ExecWaitParams, ExecWaitReason, ExecWaitResult},

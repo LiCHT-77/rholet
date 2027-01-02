@@ -4,8 +4,7 @@ use crate::{
     telemetry::{ErrorStatus, SpanStatus, attrs, utf16_len},
 };
 use rholet_plugin::{
-    PluginError,
-    host::OpResult,
+    OpResult, PluginError,
     registry::{Entry, Kind},
 };
 use rholet_protocol::{
