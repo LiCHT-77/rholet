@@ -2,8 +2,8 @@ use crate::{
     connection::{Connection, Message},
     editor::Editor,
     form::{Form, FormKey},
+    row::Cache,
     text::CopyText,
-    view::Cache,
 };
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,

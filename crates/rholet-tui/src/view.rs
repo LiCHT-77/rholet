@@ -3,7 +3,8 @@ use crate::{
     form::{Control, Form},
     hyperlink::{begin_hyperlink_frame, hyperlink_marker, register_hyperlink},
     markdown::markdown_mapped,
-    text::{CopyText, MappedLine, TextLink, plain, wrap_mapped},
+    row::{Cache, Row},
+    text::{CopyText, TextLink, plain, wrap_mapped},
 };
 use ratatui::{
     Frame,
@@ -14,7 +15,7 @@ use ratatui::{
     widgets::{Block as Border, Clear, Paragraph},
 };
 use rholet_protocol::{
-    Approval, Block, CallId, ChatMessage, Elicitation, ElicitationMode, MessageId, Notice, NoticeLevel, Role,
+    Approval, Block, CallId, ChatMessage, Elicitation, ElicitationMode, Notice, NoticeLevel, Role,
     SessionState, SessionStatus, ToolRun, ToolStatus, TurnOutcome,
 };
 use std::{
@@ -51,32 +52,6 @@ const KEYS: [(&str, &str); 17] = [
     ("Ctrl+D, /suspend", "leave; the session goes on"),
     ("/quit", "stop the session and leave"),
 ];
-
-#[derive(Clone)]
-pub struct Row {
-    pub line: Line<'static>,
-    pub copy: Option<CopyText>,
-}
-
-impl From<MappedLine> for Row {
-    fn from(mapped: MappedLine) -> Self {
-        Self {
-            line: mapped.line,
-            copy: Some(mapped.copy),
-        }
-    }
-}
-
-impl From<Line<'static>> for Row {
-    fn from(line: Line<'static>) -> Self {
-        Self { line, copy: None }
-    }
-}
-
-#[derive(Default)]
-pub struct Cache {
-    messages: HashMap<MessageId, (u64, Vec<Row>)>,
-}
 
 type ToolIndex<'a> = HashMap<&'a str, &'a ToolRun>;
 

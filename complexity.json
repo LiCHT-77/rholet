@@ -36,10 +36,6 @@
       "crates/rholet-session/src/exec.rs",
       "crates/rholet-session/src/mcp.rs",
       "crates/rholet-session/src/session.rs"
-    ],
-    [
-      "crates/rholet-tui/src/app.rs",
-      "crates/rholet-tui/src/view.rs"
     ]
   ]
 }
