@@ -1,6 +1,9 @@
 //! Host operations of the MCP plugin.
 
+pub mod handle;
+
 use crate::session::Session;
+use handle::{McpHandle, McpResource};
 use rholet_mcp::{
     AppCsp, AppHost, ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoint, ServerConfig, SignIn,
 };
@@ -17,18 +20,6 @@ use std::{
 };
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
-
-#[derive(Clone)]
-pub enum McpResource {
-    Connection(Arc<Connection>),
-    SignIn(Arc<SignIn>),
-    Apps(Arc<AppHost>),
-}
-
-pub struct McpHandle {
-    pub plugin: String,
-    pub resource: McpResource,
-}
 
 #[derive(Deserialize)]
 struct Connect {

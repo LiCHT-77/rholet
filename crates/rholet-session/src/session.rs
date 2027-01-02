@@ -1,4 +1,4 @@
-use crate::{exec::ExecProcess, hub::Hub, mcp::McpHandle, telemetry::Span};
+use crate::{exec::process::ExecProcess, hub::Hub, mcp::handle::McpHandle, telemetry::Span};
 use anyhow::Result;
 use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::registry::Registry;
