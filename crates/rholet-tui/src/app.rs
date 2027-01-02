@@ -47,13 +47,8 @@ pub const APPROVAL_OPTIONS: [(&str, Decision); 3] = [
 
 fn copy_column(copy: &CopyText, visual_column: usize) -> usize {
     let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
-    if visual_column < copy.copied_prefix_width {
-        visual_column
-    } else if visual_column < copy.prefix_width {
-        copy.copied_prefix_width
-    } else {
-        visual_column.saturating_sub(generated_width)
-    }
+    let in_copied_prefix = visual_column.min(copy.copied_prefix_width);
+    in_copied_prefix.max(visual_column.saturating_sub(generated_width))
 }
 
 fn slice_copy(copy: &CopyText, from_column: usize, to_column: usize) -> String {
@@ -92,28 +87,34 @@ fn copy_command(program: &str, args: &[&str], text: &str) -> bool {
     written && child.wait().is_ok_and(|status| status.success())
 }
 
-enum CopyOutcome {
+#[cfg(target_os = "macos")]
+const CLIPBOARD_COMMANDS: &[(&str, &[&str])] = &[("pbcopy", &[])];
+#[cfg(target_os = "linux")]
+const CLIPBOARD_COMMANDS: &[(&str, &[&str])] = &[
+    ("wl-copy", &[]),
+    ("xclip", &["-selection", "clipboard"]),
+    ("xsel", &["--clipboard", "--input"]),
+];
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const CLIPBOARD_COMMANDS: &[(&str, &[&str])] = &[];
+
+pub enum CopyOutcome {
     Clipboard,
     TerminalUnconfirmed,
     Unavailable,
 }
 
-fn copy_to_clipboard(text: &str) -> CopyOutcome {
+fn send_to_terminal_clipboard(mut terminal: impl Write, text: &str) -> bool {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    let osc_sent = {
-        let mut stdout = std::io::stdout().lock();
-        write!(stdout, "\x1b]52;c;{}\x07", encoded).is_ok() && stdout.flush().is_ok()
-    };
+    write!(terminal, "\x1b]52;c;{encoded}\x07").is_ok() && terminal.flush().is_ok()
+}
 
-    #[cfg(target_os = "macos")]
-    let copied = copy_command("pbcopy", &[], text);
-    #[cfg(target_os = "linux")]
-    let copied = copy_command("wl-copy", &[], text)
-        || copy_command("xclip", &["-selection", "clipboard"], text)
-        || copy_command("xsel", &["--clipboard", "--input"], text);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let copied = false;
+fn copy_to_clipboard(text: &str) -> CopyOutcome {
+    let osc_sent = send_to_terminal_clipboard(std::io::stdout().lock(), text);
+    let copied = CLIPBOARD_COMMANDS
+        .iter()
+        .any(|(program, args)| copy_command(program, args, text));
 
     if copied {
         CopyOutcome::Clipboard
@@ -222,7 +223,6 @@ pub struct App {
     pub cache: Cache,
     pub copy_rows: Vec<Option<CopyText>>,
     pub selection: Option<Selection>,
-    selecting: bool,
     pub copy_status: Option<String>,
     pub approval_seen: Option<(rholet_protocol::ApprovalId, u64)>,
     pub approval_choice: usize,
@@ -234,6 +234,7 @@ pub struct App {
     pub form_incomplete: bool,
     pub elicitation_form: Option<Form>,
     pub open_browser: fn(&str) -> bool,
+    pub copy: fn(&str) -> CopyOutcome,
     creating_session: bool,
 }
 
@@ -265,7 +266,6 @@ impl App {
             cache: Cache::default(),
             copy_rows: Vec::new(),
             selection: None,
-            selecting: false,
             copy_status: None,
             approval_seen: None,
             approval_choice: 0,
@@ -277,6 +277,7 @@ impl App {
             form_incomplete: false,
             elicitation_form: None,
             open_browser: crate::open_browser,
+            copy: copy_to_clipboard,
             creating_session: false,
         }
     }
@@ -298,18 +299,11 @@ impl App {
         self.live.as_ref()?.0.state.approvals.first()
     }
 
-    fn pending_elicitation(&self) -> Option<&Elicitation> {
-        if !matches!(&self.link, Link::Up(_)) {
+    pub fn elicitation(&self) -> Option<&Elicitation> {
+        if self.approval().is_some() || !matches!(&self.link, Link::Up(_)) {
             return None;
         }
         self.live.as_ref()?.0.state.elicitations.first()
-    }
-
-    pub fn elicitation(&self) -> Option<&Elicitation> {
-        if self.approval().is_some() {
-            return None;
-        }
-        self.pending_elicitation()
     }
 
     fn say(&mut self, level: NoticeLevel, text: String) {
@@ -330,6 +324,7 @@ impl App {
 
     pub fn on_message(&mut self, message: Message) {
         match message {
+            Message::Snapshot(snapshot, _) if snapshot.state.meta.id != self.connection.session => {}
             Message::Snapshot(snapshot, rpc) => {
                 self.history_generation += 1;
                 self.has_history = snapshot.has_history;
@@ -362,23 +357,26 @@ impl App {
                             .into_iter()
                             .filter(|message| !known.contains(&message.id))
                             .collect();
-                        let added = messages.len();
-                        if added > 0 {
-                            let known_tools: std::collections::HashSet<_> =
-                                state.tools.iter().map(|run| run.call_id.clone()).collect();
-                            for run in page.tools {
-                                if !known_tools.contains(&run.call_id) {
-                                    state.tools.push(run);
-                                }
+                        let known_tools: std::collections::HashSet<_> =
+                            state.tools.iter().map(|run| run.call_id.clone()).collect();
+                        for run in page.tools {
+                            if !known_tools.contains(&run.call_id) {
+                                state.tools.push(run);
                             }
-                            let mut older = messages;
-                            older.extend(std::mem::take(&mut state.messages));
-                            state.messages = older;
-                            self.scroll += std::mem::take(&mut self.history_scroll_extra);
                         }
+                        let mut older = messages;
+                        older.extend(std::mem::take(&mut state.messages));
+                        state.messages = older;
+                        self.scroll += std::mem::take(&mut self.history_scroll_extra);
                         self.has_history = page.has_more;
                         self.history_before = page.next_before;
                     }
+                }
+            }
+            Message::HistoryFailed { generation, error } => {
+                if generation == self.history_generation {
+                    self.history_loading = false;
+                    self.say(NoticeLevel::Error, error);
                 }
             }
             Message::Disconnected(reason) => self.link = Link::Down(reason),
@@ -421,15 +419,16 @@ impl App {
             Message::Error(text) => self.say(NoticeLevel::Error, text),
         }
         let shown = self.approval().map(|a| a.id.clone());
+        if shown.is_none() {
+            self.approval_command_input = false;
+        }
         if self.approval_seen.as_ref().map(|(id, _)| id) != shown.as_ref() {
             self.approval_seen = shown.map(|id| (id, now_ms()));
             self.approval_choice = 0;
         }
-        let shown = self.pending_elicitation().cloned();
-        if self.elicitation_form.as_ref().map(|form| &form.id)
-            != shown.as_ref().map(|elicitation| &elicitation.id)
-        {
-            self.elicitation_form = shown.as_ref().map(Form::new);
+        let asked = self.live.as_ref().and_then(|l| l.0.state.elicitations.first());
+        if self.elicitation_form.as_ref().map(|form| &form.id) != asked.map(|elicitation| &elicitation.id) {
+            self.elicitation_form = asked.map(Form::new);
         }
     }
 
@@ -455,25 +454,22 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if self.overlay.is_none() && (mouse.row as usize) < self.height {
                         self.selection = Some(Selection::at(mouse.row as usize, mouse.column as usize));
-                        self.selecting = true;
                         self.copy_status = None;
                     } else {
                         self.selection = None;
-                        self.selecting = false;
                     }
                 }
-                MouseEventKind::Drag(MouseButton::Left) if self.selecting => {
+                MouseEventKind::Drag(MouseButton::Left) => {
                     let point = self.mouse_point(mouse.row, mouse.column);
                     if let Some(selection) = &mut self.selection {
                         selection.head = point;
                     }
                 }
-                MouseEventKind::Up(MouseButton::Left) if self.selecting => {
+                MouseEventKind::Up(MouseButton::Left) => {
                     let point = self.mouse_point(mouse.row, mouse.column);
                     if let Some(selection) = &mut self.selection {
                         selection.head = point;
                     }
-                    self.selecting = false;
                     self.finish_selection();
                 }
                 _ => {}
@@ -490,29 +486,21 @@ impl App {
     }
 
     fn finish_selection(&mut self) {
-        self.finish_selection_with(copy_to_clipboard);
-    }
-
-    fn finish_selection_with(&mut self, copy: impl FnOnce(&str) -> CopyOutcome) {
-        let Some(selection) = self.selection else { return };
-        if selection.anchor == selection.head {
-            self.selection = None;
-            return;
-        }
         let text = self.selected_text();
-        if text.is_empty() {
-            self.selection = None;
+        let Some(selection) = self.selection.take() else {
+            return;
+        };
+        if selection.anchor == selection.head || text.is_empty() {
             return;
         }
         let characters = text.chars().count();
-        self.copy_status = Some(match copy(&text) {
+        self.copy_status = Some(match (self.copy)(&text) {
             CopyOutcome::Clipboard => format!("copied {characters} characters"),
             CopyOutcome::TerminalUnconfirmed => {
                 format!("sent {characters} characters; terminal clipboard support is unknown")
             }
             CopyOutcome::Unavailable => "clipboard is unavailable".into(),
         });
-        self.selection = None;
     }
 
     pub fn selected_text(&self) -> String {
@@ -600,7 +588,17 @@ impl App {
     fn key_in_elicitation(&mut self, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')) {
-            self.quit = true;
+            let answer = self
+                .elicitation_form
+                .as_mut()
+                .filter(|_| self.form_interactive)
+                .and_then(Form::focused_text)
+                .filter(|editor| !editor.is_empty());
+            match answer {
+                None => self.quit = true,
+                Some(editor) if key.code == KeyCode::Char('c') => editor.clear(),
+                Some(editor) => editor.delete(),
+            }
             return;
         }
         if control && matches!(key.code, KeyCode::Char('o')) {
@@ -933,11 +931,10 @@ impl App {
                 self.switch(self.connection.session.clone());
             }
             KeyCode::Enter if newline => self.editor.insert("\n"),
-            KeyCode::Enter if suggesting => {
+            KeyCode::Enter => {
                 self.complete();
                 self.submit();
             }
-            KeyCode::Enter => self.submit(),
             KeyCode::Tab => self.complete(),
             KeyCode::BackTab => self.cycle_effort(),
             KeyCode::Esc if self.live.as_ref().is_some_and(|l| l.0.state.turn.is_some()) => {
@@ -1001,11 +998,9 @@ impl App {
     }
 
     fn move_suggestion(&mut self, direction: isize) {
-        let len = self.suggestions().len();
-        if len > 0 {
-            let current = self.selected_suggestion() as isize;
-            self.selected_suggestion = (current + direction).rem_euclid(len as isize) as usize;
-        }
+        let len = self.suggestions().len() as isize;
+        let current = self.selected_suggestion() as isize;
+        self.selected_suggestion = (current + direction).rem_euclid(len) as usize;
     }
 
     pub fn suggestions(&self) -> Vec<CommandInfo> {
@@ -1062,6 +1057,139 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::tests::{Fixture, message, required_text_event, session_list};
+    use rholet_client::Wire;
+    use serde_json::Value;
+
+    #[tokio::test]
+    async fn a_slow_command_list_of_the_previous_session_does_not_replace_the_current_one() {
+        let (connection, mut inbox) = Connection::detached();
+        let mut app = App::new(connection);
+        let state = Fixture::new(40, 12).await.app.live.unwrap().0;
+        let (near, mut previous) = Wire::pair();
+        app.on_message(Message::Snapshot(Box::new(state.clone()), RpcClient::new(near).0));
+        let asked: Value = serde_json::from_str(&previous.rx.recv().await.unwrap()).unwrap();
+        let (near, mut current) = Wire::pair();
+        app.on_message(Message::Snapshot(Box::new(state), RpcClient::new(near).0));
+        let reply = |id: &Value, name: &str| {
+            json!({"jsonrpc": "2.0", "id": id,
+                "result": [{"name": name, "description": "", "plugin": "p"}]})
+            .to_string()
+        };
+        let asked_now: Value = serde_json::from_str(&current.rx.recv().await.unwrap()).unwrap();
+        current.tx.send(reply(&asked_now["id"], "current")).await.unwrap();
+        app.on_message(inbox.recv().await.unwrap());
+        let _ = previous.tx.send(reply(&asked["id"], "previous")).await;
+        while previous.rx.recv().await.is_some() {}
+        while let Ok(message) = inbox.try_recv() {
+            app.on_message(message);
+        }
+        let names: Vec<_> = app.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["current"]);
+    }
+
+    fn approval_event(id: &str) -> Value {
+        json!({"type": "approval.requested", "approval": {
+            "id": id, "title": "write x", "detail": "+new", "created_at": 1}})
+    }
+
+    #[tokio::test]
+    async fn a_command_left_over_from_an_earlier_approval_does_not_capture_the_next_one() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(approval_event("a1"));
+        f.screen();
+        f.type_text("/sus");
+        f.event(json!({"type": "approval.resolved", "approval_id": "a1", "decision": "allow"}));
+        f.event(approval_event("a2"));
+        f.screen();
+        f.type_text("n");
+        assert_eq!(f.app.editor.text(), "/sus");
+        assert!(f.screen().contains("❯ 3. Deny"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn control_c_and_d_edit_a_form_answer_before_they_leave() {
+        let mut f = Fixture::new(60, 18).await;
+        f.event(required_text_event());
+        f.screen();
+        f.type_text("xyz");
+        f.key(KeyCode::Home, KeyModifiers::NONE);
+        f.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(!f.app.quit);
+        let form = f.app.elicitation_form.as_mut().unwrap();
+        assert_eq!(form.focused_text().unwrap().text(), "yz");
+        f.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!f.app.quit);
+        f.type_text("z");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(f.request().await["params"]["content"], json!({"api_key": "z"}));
+    }
+
+    #[tokio::test]
+    async fn older_history_can_be_requested_again_after_it_failed() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(message("2", "user", json!([{"type": "text", "text": "hello"}])));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        let request = f.request().await;
+        assert_eq!(request["method"], "session.history");
+        let error = json!({"jsonrpc": "2.0", "id": request["id"],
+            "error": {"code": -32603, "message": "cannot read the journal"}});
+        f.server.tx.send(error.to_string()).await.unwrap();
+        let failed = f._inbox.recv().await.unwrap();
+        f.app.on_message(failed);
+        assert!(f.screen().contains("cannot read the journal"), "{}", f.screen());
+        nothing_was_requested(&mut f).await;
+
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(f.request().await["method"], "session.history");
+    }
+
+    #[tokio::test]
+    async fn a_form_keeps_its_answers_when_the_connection_comes_back() {
+        let mut f = Fixture::new(60, 18).await;
+        f.event(required_text_event());
+        f.screen();
+        f.type_text("half an answer");
+        let snapshot = snapshot_of(&f, "s");
+        f.app.on_message(Message::Disconnected("gone".into()));
+        assert!(!f.screen().contains("half an answer"));
+        let (near, _server) = Wire::pair();
+        f.app
+            .on_message(Message::Snapshot(snapshot, RpcClient::new(near).0));
+        assert!(f.screen().contains("half an answer"), "{}", f.screen());
+    }
+
+    fn snapshot_of(f: &Fixture, session: &str) -> Box<rholet_protocol::Snapshot> {
+        let mut snapshot = f.app.live.as_ref().unwrap().0.clone();
+        snapshot.state.meta.id = session.into();
+        Box::new(snapshot)
+    }
+
+    #[tokio::test]
+    async fn a_late_snapshot_of_the_previous_session_does_not_come_back_after_switching() {
+        let mut f = Fixture::new(60, 14).await;
+        f.event(message(
+            "1",
+            "user",
+            json!([{"type": "text", "text": "old question"}]),
+        ));
+        let late = snapshot_of(&f, "s");
+        let Link::Up(rpc) = &f.app.link else {
+            panic!("connected")
+        };
+        let rpc = rpc.clone();
+        f.app.switch("other".into());
+        f.app.on_message(Message::Snapshot(late, rpc));
+        assert!(!f.screen().contains("old question"), "{}", f.screen());
+        f.type_text("for the other session");
+        f.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(f.app.editor.text(), "for the other session");
+    }
 
     #[test]
     fn effort_rotation_covers_every_level_and_restarts_after_max_or_default() {
@@ -1119,7 +1247,6 @@ mod tests {
             prefix_width: 0,
             copied_prefix_width: 0,
             continuation: false,
-            continues_below: false,
             leading: String::new(),
             text: "copy me".into(),
             links: Vec::new(),
@@ -1128,10 +1255,693 @@ mod tests {
             anchor: (0, 0),
             head: (0, 6),
         });
-        app.finish_selection_with(|text| {
+        app.copy = |text| {
             assert_eq!(text, "copy me");
             CopyOutcome::Clipboard
-        });
+        };
+        app.finish_selection();
         assert_eq!(app.selection, None);
+    }
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
+
+    async fn nothing_was_requested(f: &mut Fixture) {
+        f.app.call("marker", json!({}));
+        assert_eq!(f.request().await["method"], "marker");
+    }
+
+    async fn reply(f: &mut Fixture, request: &Value, result: Value) {
+        let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+        f.server.tx.send(reply.to_string()).await.unwrap();
+        let message = f._inbox.recv().await.unwrap();
+        f.app.on_message(message);
+    }
+
+    fn text_message(id: &str, text: &str) -> Value {
+        message(id, "assistant", json!([{"type": "text", "text": text}]))
+    }
+
+    fn long_output(f: &mut Fixture) {
+        let call = json!([{"type": "tool_call", "id": "c", "name": "ls", "input": {}}]);
+        f.event(message("m", "assistant", call));
+        let run = json!({"call_id": "c", "name": "ls", "input": {}, "title": "ls", "status": "running"});
+        f.event(json!({"type": "tool.started", "run": run}));
+        let content = json!([{"type": "text", "text": "1\n2\n3\n4\n5\n6\n7\n8\n9"}]);
+        f.event(json!({"type": "tool.finished", "call_id": "c", "status": "completed", "content": content}));
+    }
+
+    #[tokio::test]
+    async fn control_keys_edit_the_input() {
+        let mut f = Fixture::new(60, 14).await;
+        f.type_text("one two");
+        let steps: [(&str, &str, &str); 11] = [
+            ("a", "x", "xone two"),
+            ("e", "y", "xone twoy"),
+            ("bd", "", "xone two"),
+            ("h", "", "xone tw"),
+            ("bbf", "-", "xone t-w"),
+            ("k", "", "xone t-"),
+            ("w", "", "xone "),
+            ("j", "z", "xone \nz"),
+            ("u", "", "xone \n"),
+            ("o", "", "xone \n"),
+            ("c", "", ""),
+        ];
+        for (keys, typed, expected) in steps {
+            keys.chars().for_each(|c| f.key(KeyCode::Char(c), CONTROL));
+            f.type_text(typed);
+            assert_eq!(f.app.editor.text(), expected, "after Ctrl+{keys}");
+            assert!(!f.app.quit);
+        }
+        f.key(KeyCode::Char('c'), CONTROL);
+        assert!(f.app.quit);
+    }
+
+    #[tokio::test]
+    async fn plain_letters_are_typed_and_control_d_leaves_an_empty_input() {
+        for word in ["c", "doc", "rust"] {
+            let mut f = Fixture::new(60, 14).await;
+            f.type_text(word);
+            assert_eq!(f.app.editor.text(), word);
+            assert!(!f.app.quit);
+        }
+        let mut f = Fixture::new(60, 14).await;
+        f.key(KeyCode::Char('d'), CONTROL);
+        assert!(f.app.quit);
+    }
+
+    #[tokio::test]
+    async fn navigation_keys_move_through_the_input() {
+        let mut f = Fixture::new(60, 14).await;
+        f.type_text("ab");
+        f.key(KeyCode::Enter, KeyModifiers::SHIFT);
+        f.type_text("cd");
+        let steps: [(&[KeyCode], &str, &str); 6] = [
+            (&[KeyCode::Home], "1", "ab\n1cd"),
+            (&[KeyCode::End], "2", "ab\n1cd2"),
+            (&[KeyCode::Left, KeyCode::Delete], "", "ab\n1cd"),
+            (&[KeyCode::Up], "3", "ab3\n1cd"),
+            (&[KeyCode::Down], "4", "ab3\n1cd4"),
+            (
+                &[KeyCode::Backspace, KeyCode::Left, KeyCode::Right],
+                "5",
+                "ab3\n1cd5",
+            ),
+        ];
+        for (keys, typed, expected) in steps {
+            keys.iter().for_each(|key| f.key(*key, NONE));
+            f.type_text(typed);
+            assert_eq!(f.app.editor.text(), expected, "after {keys:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_released_key_is_not_typed_again() {
+        let mut f = Fixture::new(60, 14).await;
+        f.type_text("a");
+        f.app.on_terminal(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            NONE,
+            KeyEventKind::Release,
+        )));
+        assert_eq!(f.app.editor.text(), "a");
+    }
+
+    #[tokio::test]
+    async fn control_o_shows_and_hides_the_full_tool_output() {
+        let mut f = Fixture::new(60, 20).await;
+        long_output(&mut f);
+        assert!(f.screen().contains("3 more lines (Ctrl+O)"));
+        f.key(KeyCode::Char('o'), CONTROL);
+        assert!(!f.screen().contains("more lines"));
+        f.key(KeyCode::Char('o'), CONTROL);
+        assert!(f.screen().contains("3 more lines (Ctrl+O)"));
+    }
+
+    #[tokio::test]
+    async fn escape_cancels_only_a_running_turn() {
+        let mut f = Fixture::new(60, 14).await;
+        f.key(KeyCode::Esc, NONE);
+        nothing_was_requested(&mut f).await;
+        f.event(json!({"type": "turn.started", "turn_id": "t"}));
+        f.key(KeyCode::Esc, NONE);
+        assert_eq!(f.request().await["method"], "session.cancel");
+    }
+
+    #[tokio::test]
+    async fn the_spinner_turns_only_while_a_turn_runs() {
+        let mut f = Fixture::new(60, 14).await;
+        assert!(!f.app.is_busy());
+        f.event(json!({"type": "turn.started", "turn_id": "t"}));
+        assert!(f.app.is_busy());
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let screen = f.screen();
+            let status = screen.lines().last().unwrap();
+            frames.push(status.split(" working").next().unwrap().to_owned());
+            f.app.tick();
+        }
+        assert!(frames[0] != frames[1] && frames[1] != frames[2] && frames[0] != frames[2]);
+        f.event(json!({"type": "turn.finished", "turn_id": "t", "outcome": {"type": "completed"}}));
+        assert!(!f.app.is_busy());
+    }
+
+    #[tokio::test]
+    async fn r_restarts_a_stopped_session_only_when_nothing_is_typed() {
+        let mut f = Fixture::new(60, 14).await;
+        f.app.on_message(Message::Stopped);
+        f.type_text("x");
+        f.type_text("r");
+        assert_eq!(f.app.editor.text(), "xr");
+        assert!(matches!(f.app.link, Link::Stopped));
+        f.app.editor.clear();
+        f.type_text("r");
+        assert_eq!(f.app.editor.text(), "");
+        assert!(matches!(f.app.link, Link::Down(_)));
+    }
+
+    #[tokio::test]
+    async fn own_commands_and_shortcuts_do_not_reach_the_model() {
+        let mut f = Fixture::new(60, 14).await;
+        f.type_text("/keys");
+        f.key(KeyCode::Enter, NONE);
+        assert!(f.screen().contains(" Keys "));
+        f.key(KeyCode::Esc, NONE);
+        f.key(KeyCode::F(1), NONE);
+        assert!(f.screen().contains(" Keys "));
+        f.key(KeyCode::Esc, NONE);
+
+        f.type_text("/sessions");
+        f.key(KeyCode::Enter, NONE);
+        nothing_was_requested(&mut f).await;
+        let listed = f._inbox.recv().await.unwrap();
+        assert!(matches!(listed, Message::Sessions(_) | Message::Error(_)));
+        f.key(KeyCode::Char('s'), CONTROL);
+        nothing_was_requested(&mut f).await;
+        let listed = f._inbox.recv().await.unwrap();
+        assert!(matches!(listed, Message::Sessions(_) | Message::Error(_)));
+
+        f.event(json!({"type": "session.updated", "model": "p/m"}));
+        f.type_text("/new");
+        f.key(KeyCode::Enter, NONE);
+        nothing_was_requested(&mut f).await;
+        match f._inbox.recv().await.unwrap() {
+            Message::CreateFailed(error) => assert!(error.contains("/work"), "{error}"),
+            _ => panic!("the working directory does not exist"),
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_more_of_a_command_selects_its_first_suggestion_again() {
+        let mut f = Fixture::new(60, 14).await;
+        f.type_text("/");
+        f.key(KeyCode::Down, NONE);
+        f.key(KeyCode::Down, NONE);
+        assert_eq!(f.app.selected_suggestion(), 2);
+        f.type_text("s");
+        assert!(f.screen().contains("→ /sessions"), "{}", f.screen());
+        f.key(KeyCode::Down, NONE);
+        assert!(f.screen().contains("→ /suspend"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn pasted_text_goes_where_the_user_is_typing() {
+        let mut f = Fixture::new(60, 18).await;
+        f.app.on_terminal(Event::Paste("/s".into()));
+        assert_eq!(f.app.editor.text(), "/s");
+        assert!(f.screen().contains("→ /sessions"));
+        f.app.editor.clear();
+
+        f.app.open_models();
+        f.app.on_terminal(Event::Paste("gpt\r\n".into()));
+        assert!(f.screen().contains("filter: gpt "), "{}", f.screen());
+        f.key(KeyCode::Esc, NONE);
+
+        f.event(approval_event("a1"));
+        f.app.on_terminal(Event::Paste("y".into()));
+        assert_eq!(f.app.editor.text(), "");
+        f.event(json!({"type": "approval.resolved", "approval_id": "a1", "decision": "allow"}));
+
+        f.event(required_text_event());
+        f.screen();
+        f.app.on_terminal(Event::Paste("pasted key".into()));
+        assert_eq!(f.app.editor.text(), "");
+        assert!(f.screen().contains("pasted key"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn each_approval_key_selects_its_own_choice() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(approval_event("a1"));
+        let steps = [
+            (KeyCode::Char('n'), "❯ 3. Deny"),
+            (KeyCode::Char('y'), "❯ 1. Allow once"),
+            (KeyCode::Char('a'), "❯ 2. Always allow"),
+            (KeyCode::Char('3'), "❯ 3. Deny"),
+            (KeyCode::Char('1'), "❯ 1. Allow once"),
+            (KeyCode::Char('N'), "❯ 3. Deny"),
+            (KeyCode::Char('4'), "❯ 3. Deny"),
+            (KeyCode::Char('0'), "❯ 3. Deny"),
+            (KeyCode::Char('x'), "❯ 3. Deny"),
+            (KeyCode::Up, "❯ 2. Always allow"),
+            (KeyCode::Left, "❯ 1. Allow once"),
+            (KeyCode::Up, "❯ 3. Deny"),
+            (KeyCode::Right, "❯ 1. Allow once"),
+        ];
+        for (key, selected) in steps {
+            f.key(key, NONE);
+            assert!(f.screen().contains(selected), "after {key:?}\n{}", f.screen());
+        }
+        nothing_was_requested(&mut f).await;
+    }
+
+    #[tokio::test]
+    async fn only_a_plain_enter_on_a_visible_and_seen_approval_answers_it() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(approval_event("a1"));
+        f.screen();
+        f.app.approval_seen.as_mut().unwrap().1 = now_ms() + 60_000;
+        f.key(KeyCode::Enter, NONE);
+        nothing_was_requested(&mut f).await;
+
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, KeyModifiers::ALT);
+        nothing_was_requested(&mut f).await;
+        f.key(KeyCode::Enter, NONE);
+        assert_eq!(f.request().await["method"], "approval.respond");
+
+        let mut f = Fixture::new(40, 3).await;
+        f.event(approval_event("a1"));
+        f.screen();
+        f.app.approval_seen.as_mut().unwrap().1 = 0;
+        f.key(KeyCode::Enter, NONE);
+        nothing_was_requested(&mut f).await;
+    }
+
+    #[tokio::test]
+    async fn a_command_can_be_corrected_and_dropped_during_an_approval() {
+        let mut f = Fixture::new(60, 20).await;
+        f.event(json!({"type": "turn.started", "turn_id": "t"}));
+        f.event(approval_event("a1"));
+        f.screen();
+        f.type_text("/sy");
+        f.key(KeyCode::Backspace, NONE);
+        assert_eq!(f.app.editor.text(), "/s");
+        f.key(KeyCode::Esc, NONE);
+        assert_eq!(f.app.editor.text(), "");
+        nothing_was_requested(&mut f).await;
+        f.key(KeyCode::Esc, NONE);
+        assert_eq!(f.request().await["method"], "session.cancel");
+    }
+
+    #[tokio::test]
+    async fn an_approval_leaves_an_earlier_draft_alone() {
+        let mut f = Fixture::new(60, 20).await;
+        f.type_text("draft");
+        f.event(approval_event("a1"));
+        f.screen();
+        f.type_text("/x");
+        f.key(KeyCode::Backspace, NONE);
+        f.key(KeyCode::Char('c'), CONTROL);
+        f.key(KeyCode::Char('d'), CONTROL);
+        f.key(KeyCode::Esc, NONE);
+        assert_eq!(f.app.editor.text(), "draft");
+        assert!(!f.app.quit);
+        nothing_was_requested(&mut f).await;
+    }
+
+    #[tokio::test]
+    async fn an_approval_can_be_read_and_left_with_the_usual_keys() {
+        for key in ['c', 'd'] {
+            let mut f = Fixture::new(60, 20).await;
+            f.event(approval_event("a1"));
+            f.type_text(&key.to_string());
+            assert!(!f.app.quit);
+            f.key(KeyCode::Char(key), CONTROL);
+            assert!(f.app.quit);
+        }
+        let mut f = Fixture::new(60, 24).await;
+        long_output(&mut f);
+        f.event(approval_event("a1"));
+        f.type_text("o");
+        assert!(f.screen().contains("3 more lines (Ctrl+O)"), "{}", f.screen());
+        f.key(KeyCode::Char('o'), CONTROL);
+        assert!(!f.screen().contains("more lines"));
+        f.key(KeyCode::F(1), NONE);
+        assert!(f.screen().contains(" Keys "));
+        f.key(KeyCode::Esc, NONE);
+        f.event(text_message("2", &["line"; 60].join("\n\n")));
+        let bottom = f.screen();
+        f.key(KeyCode::PageUp, NONE);
+        assert!(f.screen() != bottom);
+        f.key(KeyCode::PageDown, NONE);
+        assert_eq!(f.screen(), bottom);
+    }
+
+    #[tokio::test]
+    async fn a_form_can_be_read_with_the_usual_keys() {
+        let mut f = Fixture::new(60, 24).await;
+        long_output(&mut f);
+        f.event(required_text_event());
+        assert!(f.screen().contains("3 more lines (Ctrl+O)"), "{}", f.screen());
+        f.key(KeyCode::Char('o'), CONTROL);
+        assert!(!f.screen().contains("more lines"));
+        f.key(KeyCode::F(1), NONE);
+        assert!(f.screen().contains(" Keys "));
+        f.key(KeyCode::Esc, NONE);
+        f.event(text_message("2", &["line"; 60].join("\n\n")));
+        let bottom = f.screen();
+        f.key(KeyCode::PageUp, NONE);
+        assert!(f.screen() != bottom);
+        f.key(KeyCode::PageDown, NONE);
+        assert_eq!(f.screen(), bottom);
+        nothing_was_requested(&mut f).await;
+    }
+
+    #[tokio::test]
+    async fn a_form_without_room_only_lets_the_turn_be_cancelled() {
+        let mut f = Fixture::new(40, 3).await;
+        f.event(required_text_event());
+        f.screen();
+        assert!(!f.app.form_interactive);
+        f.key(KeyCode::Esc, NONE);
+        nothing_was_requested(&mut f).await;
+        f.event(json!({"type": "turn.started", "turn_id": "t"}));
+        f.key(KeyCode::Enter, NONE);
+        nothing_was_requested(&mut f).await;
+        f.key(KeyCode::Esc, NONE);
+        assert_eq!(f.request().await["method"], "session.cancel");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_cut_off_cannot_be_confirmed_as_opened_by_hand() {
+        let mut f = Fixture::new(30, 10).await;
+        let url = format!("https://mcp.example.com/{}", "a".repeat(900));
+        f.event(json!({"type": "elicitation.requested", "elicitation": {
+            "id": "e", "message": "Enter your key", "url": url, "created_at": 1}}));
+        f.screen();
+        f.key(KeyCode::Right, NONE);
+        f.key(KeyCode::Enter, NONE);
+        nothing_was_requested(&mut f).await;
+        assert!(f.screen().contains("Address hidden"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn help_stays_open_while_it_is_scrolled() {
+        let mut f = Fixture::new(60, 10).await;
+        f.key(KeyCode::F(1), NONE);
+        let top = f.screen();
+        assert!(top.contains("new line"), "{top}");
+        f.key(KeyCode::Down, NONE);
+        f.key(KeyCode::Down, NONE);
+        assert!(!f.screen().contains("new line"));
+        f.key(KeyCode::Up, NONE);
+        f.key(KeyCode::Up, NONE);
+        assert_eq!(f.screen(), top);
+        f.type_text("q");
+        assert!(!f.screen().contains(" Keys "));
+        assert_eq!(f.app.editor.text(), "");
+    }
+
+    async fn model_picker() -> Fixture {
+        let mut f = Fixture::new(60, 14).await;
+        f.app.open_models();
+        let request = f.request().await;
+        reply(&mut f, &request, json!(["a/one", "p/m", "z/two"])).await;
+        f
+    }
+
+    #[tokio::test]
+    async fn the_model_picker_starts_at_the_current_model_and_stays_in_the_list() {
+        let (up, down) = (KeyCode::Up, KeyCode::Down);
+        let steps: [(&[KeyCode], &str); 4] = [
+            (&[], "p/m"),
+            (&[down, down, down], "z/two"),
+            (&[up, up, up], "a/one"),
+            (&[down, down, up], "p/m"),
+        ];
+        for (keys, chosen) in steps {
+            let mut f = model_picker().await;
+            keys.iter().for_each(|key| f.key(*key, NONE));
+            f.key(KeyCode::Enter, NONE);
+            assert_eq!(f.request().await["params"], json!({"model": chosen}), "{keys:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_model_filter_is_edited_and_closed_like_an_input() {
+        let mut f = model_picker().await;
+        f.type_text("cu");
+        f.key(KeyCode::Char('x'), CONTROL);
+        assert!(f.screen().contains("filter: cu "), "{}", f.screen());
+        f.key(KeyCode::Backspace, NONE);
+        assert!(f.screen().contains("filter: c "), "{}", f.screen());
+        f.key(KeyCode::Char('u'), CONTROL);
+        assert!(f.screen().contains("filter: type to filter"), "{}", f.screen());
+        f.key(KeyCode::Char('c'), CONTROL);
+        assert!(!f.screen().contains(" Models ") && !f.app.quit);
+
+        let mut f = model_picker().await;
+        f.key(KeyCode::Esc, NONE);
+        assert!(!f.screen().contains(" Models "));
+        nothing_was_requested(&mut f).await;
+    }
+
+    #[tokio::test]
+    async fn the_session_list_opens_the_selected_session() {
+        let list = || Message::Sessions(session_list(&["idle", "idle", "idle"]));
+        let (up, down) = (KeyCode::Up, KeyCode::Down);
+        let steps: [(&[KeyCode], &str); 4] = [
+            (&[up], "s0"),
+            (&[down], "s1"),
+            (&[down, down, down], "s2"),
+            (&[down, down, up], "s1"),
+        ];
+        for (keys, chosen) in steps {
+            let mut f = Fixture::new(60, 14).await;
+            f.app.on_message(list());
+            keys.iter().for_each(|key| f.key(*key, NONE));
+            f.type_text("c");
+            assert!(f.screen().contains(" Sessions "));
+            f.key(KeyCode::Enter, NONE);
+            assert!(!f.screen().contains(" Sessions "));
+            assert_eq!(f.app.connection.session.as_str(), chosen, "{keys:?}");
+        }
+        for (key, modifiers) in [(KeyCode::Esc, NONE), (KeyCode::Char('c'), CONTROL)] {
+            let mut f = Fixture::new(60, 14).await;
+            f.app.on_message(list());
+            f.key(key, modifiers);
+            assert!(!f.screen().contains(" Sessions ") && !f.app.quit);
+            assert_eq!(f.app.connection.session.as_str(), "s");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_of_history_brings_its_tool_output() {
+        let mut f = Fixture::new(60, 14).await;
+        f.event(text_message("2", "newer"));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.key(KeyCode::PageUp, NONE);
+        f.screen();
+        f.screen();
+        let request = f.request().await;
+        assert_eq!(request["method"], "session.history");
+        nothing_was_requested(&mut f).await;
+        let page = json!({
+            "messages": [{"id": "1", "role": "assistant", "created_at": 0,
+                "blocks": [{"type": "tool_call", "id": "old", "name": "ls", "input": {}}]}],
+            "tools": [{"call_id": "old", "name": "ls", "input": {}, "title": "ls old", "status": "completed",
+                "content": [{"type": "text", "text": "old output"}]}],
+            "has_more": false
+        });
+        reply(&mut f, &request, page).await;
+        let screen = f.screen();
+        assert!(
+            screen.contains("ls old") && screen.contains("old output"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_of_history_from_before_a_reconnect_is_ignored() {
+        let mut f = Fixture::new(60, 14).await;
+        f.event(text_message("2", "newer"));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.key(KeyCode::PageUp, NONE);
+        f.screen();
+        let request = f.request().await;
+        let snapshot = snapshot_of(&f, "s");
+        let (near, _server) = Wire::pair();
+        f.app
+            .on_message(Message::Snapshot(snapshot, RpcClient::new(near).0));
+        let page = json!({"tools": [], "has_more": false, "messages": [{"id": "1", "role": "user",
+            "created_at": 0, "blocks": [{"type": "text", "text": "stale page"}]}]});
+        reply(&mut f, &request, page).await;
+        assert!(!f.screen().contains("stale page"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn history_is_not_loaded_after_scrolling_back_to_the_end() {
+        let mut f = Fixture::new(60, 14).await;
+        f.event(text_message("2", "short"));
+        f.app.has_history = true;
+        f.app.history_before = Some("2".into());
+        f.key(KeyCode::PageUp, NONE);
+        f.key(KeyCode::PageDown, NONE);
+        f.screen();
+        nothing_was_requested(&mut f).await;
+    }
+
+    fn mouse(f: &mut Fixture, kind: MouseEventKind, row: u16, column: u16) {
+        f.app.on_terminal(Event::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: NONE,
+        }));
+    }
+
+    const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+    const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+    const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+    #[tokio::test]
+    async fn dragging_copies_from_the_first_to_the_last_cell() {
+        static COPIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut f = Fixture::new(60, 10).await;
+        f.app.copy = |text| {
+            COPIED.lock().unwrap().push(text.to_owned());
+            CopyOutcome::Clipboard
+        };
+        f.event(text_message("1", "first\nsecond"));
+        f.screen();
+
+        mouse(&mut f, DOWN, 0, 2);
+        mouse(&mut f, DRAG, 1, 1);
+        assert_eq!(f.app.selected_text(), "rst\nse");
+        mouse(&mut f, UP, 1, 2);
+        assert_eq!(COPIED.lock().unwrap().split_off(0), ["rst\nsec"]);
+        assert!(f.screen().contains("copied 7 characters"));
+
+        mouse(&mut f, DOWN, 0, 0);
+        assert!(!f.screen().contains("copied"));
+        mouse(&mut f, UP, 500, 500);
+        assert_eq!(COPIED.lock().unwrap().split_off(0), ["first\nsecond"]);
+
+        mouse(&mut f, DOWN, 1, 3);
+        mouse(&mut f, UP, 1, 3);
+        let below = f.app.height as u16;
+        mouse(&mut f, DOWN, below, 0);
+        mouse(&mut f, UP, 0, 4);
+        mouse(&mut f, DOWN, below + 1, 0);
+        mouse(&mut f, UP, 0, 4);
+        f.key(KeyCode::F(1), NONE);
+        mouse(&mut f, DOWN, 0, 0);
+        mouse(&mut f, UP, 0, 4);
+        assert_eq!(COPIED.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_may_have_failed_is_not_reported_as_done() {
+        type Copier = fn(&str) -> CopyOutcome;
+        let outcomes: [(Copier, &str); 2] = [
+            (
+                |_| CopyOutcome::TerminalUnconfirmed,
+                "sent 5 characters; terminal clipboard support is unknown",
+            ),
+            (|_| CopyOutcome::Unavailable, "clipboard is unavailable"),
+        ];
+        for (copy, status) in outcomes {
+            let mut f = Fixture::new(100, 10).await;
+            f.app.copy = copy;
+            f.event(text_message("1", "hello"));
+            f.screen();
+            mouse(&mut f, DOWN, 0, 0);
+            mouse(&mut f, UP, 0, 4);
+            assert!(f.screen().contains(status), "{}", f.screen());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wheel_scrolls_the_conversation() {
+        let mut f = Fixture::new(20, 8).await;
+        let text = (0..20).map(|i| format!("- n{i}")).collect::<Vec<_>>().join("\n");
+        f.event(text_message("1", &text));
+        assert!(f.screen().starts_with("• n16\n"));
+        mouse(&mut f, MouseEventKind::ScrollUp, 0, 0);
+        assert!(f.screen().starts_with("• n13\n"), "{}", f.screen());
+        mouse(&mut f, MouseEventKind::ScrollDown, 0, 0);
+        assert!(f.screen().starts_with("• n16\n"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn a_drag_over_a_generated_prefix_copies_only_the_text_beside_it() {
+        let (connection, _inbox) = Connection::detached();
+        let mut app = App::new(connection);
+        app.copy_rows = vec![Some(CopyText {
+            prefix_width: 4,
+            copied_prefix_width: 2,
+            continuation: false,
+            leading: String::new(),
+            text: "  code".into(),
+            links: Vec::new(),
+        })];
+        let mut copied = |from: usize, to: usize| {
+            app.selection = Some(Selection {
+                anchor: (0, from),
+                head: (0, to),
+            });
+            app.selected_text()
+        };
+        assert_eq!(copied(0, 7), "  code");
+        assert_eq!(copied(1, 4), " c");
+        assert_eq!(copied(2, 5), "co");
+        assert_eq!(copied(3, 5), "co");
+        assert_eq!(copied(5, 7), "ode");
+        assert_eq!(copied(2, 3), "");
+    }
+
+    #[test]
+    fn a_clipboard_command_counts_only_when_it_took_the_text() {
+        let file = std::env::temp_dir().join(format!("rholet-copy-{}", std::process::id()));
+        let path = file.to_str().unwrap();
+        assert!(copy_command("sh", &["-c", "cat > \"$0\"", path], "日本 text"));
+        let copied = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(copied, "日本 text");
+        assert!(!copy_command("sh", &["-c", "cat > /dev/null; exit 1"], "text"));
+        assert!(!copy_command("/missing/rholet-copy-test", &[], "text"));
+    }
+
+    #[test]
+    fn the_terminal_clipboard_sequence_must_be_written_out() {
+        struct Terminal {
+            written: Vec<u8>,
+            flushes: bool,
+        }
+        impl Write for &mut Terminal {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.written.extend(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.flushes {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                }
+            }
+        }
+        for flushes in [true, false] {
+            let mut terminal = Terminal {
+                written: Vec::new(),
+                flushes,
+            };
+            assert_eq!(send_to_terminal_clipboard(&mut terminal, "copy me"), flushes);
+            assert_eq!(terminal.written, b"\x1b]52;c;Y29weSBtZQ==\x07");
+        }
     }
 }

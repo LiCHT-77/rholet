@@ -3,7 +3,7 @@ use crate::{
     form::{Control, Form},
     hyperlink::{begin_hyperlink_frame, hyperlink_marker, register_hyperlink},
     markdown::markdown_mapped,
-    text::{CopyText, MappedLine, TextLink, plain, trim_url_end, url_pattern, wrap_mapped},
+    text::{CopyText, MappedLine, TextLink, plain, wrap_mapped},
 };
 use ratatui::{
     Frame,
@@ -132,6 +132,20 @@ fn styled(text: &str, style: Style, width: usize, first: &str, rest: &str) -> Ve
     lines
 }
 
+/// Titles and approvals are not terminal output: what `plain` would drop or overwrite may be the
+/// part the user has to see.
+fn show_controls(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.replace("\r\n", "\n").chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 fn break_truncated_copy(rows: &mut [Row]) {
     if let Some(copy) = rows.first_mut().and_then(|row| row.copy.as_mut()) {
         copy.continuation = false;
@@ -148,7 +162,7 @@ fn tool_lines(run: &ToolRun, width: usize, expanded: bool) -> Vec<Row> {
         ToolStatus::Denied | ToolStatus::Cancelled => ("−", Color::DarkGray),
     };
     let mut lines: Vec<Row> = wrap_mapped(
-        vec![plain(&run.title).replace('\n', " ").bold()],
+        vec![plain(&show_controls(&run.title)).replace('\n', " ").bold()],
         width,
         "  ",
         "    ",
@@ -189,6 +203,7 @@ fn is_cancelled(message: &ChatMessage) -> bool {
 fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, expanded: bool) -> Vec<Row> {
     let mut lines = Vec::new();
     for block in &message.blocks {
+        let above = lines.len();
         match (block, message.role) {
             (Block::Text { text }, Role::User) => {
                 lines.extend(styled(text, Style::new().bold(), width, "› ", "  "))
@@ -198,7 +213,7 @@ fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, exp
                     .into_iter()
                     .map(Row::from),
             ),
-            (Block::Thinking { text, .. }, _) if !text.is_empty() => {
+            (Block::Thinking { text, .. }, _) => {
                 let shown = markdown_mapped(text.trim_end(), width, DIM.italic());
                 let count = shown.len();
                 let mut shown: Vec<_> = shown
@@ -218,9 +233,10 @@ fn message_lines(message: &ChatMessage, tools: &ToolIndex<'_>, width: usize, exp
                 Some(run) => lines.extend(tool_lines(run, width, expanded)),
                 None => lines.push(Line::styled(format!("● {name}"), DIM).into()),
             },
-            _ => continue,
         }
-        lines.push(Line::default().into());
+        if lines.len() > above {
+            lines.push(Line::default().into());
+        }
     }
     if is_cancelled(message) {
         lines.push(Line::styled("(cancelled)", DIM).into());
@@ -286,9 +302,13 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
             )));
         }
         Some(TurnOutcome::Interrupted) => {
-            pieces.push(Piece::Owned(vec![
-                Line::styled("✗ the session process stopped during this turn", Color::Red).into(),
-            ]));
+            pieces.push(Piece::Owned(styled(
+                "the session process stopped during this turn",
+                Style::new().fg(Color::Red),
+                width,
+                "✗ ",
+                "  ",
+            )));
         }
         Some(TurnOutcome::Cancelled) if !state.messages.last().is_some_and(is_cancelled) => {
             pieces.push(Piece::Owned(vec![Line::styled("(cancelled)", DIM).into()]));
@@ -310,41 +330,27 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     }
     if let Some(approval) = state.approvals.first() {
         if app.approval_context_hidden {
-            let mut context = styled(&approval.title, Style::new().bold(), width, "", "  ");
-            if !approval.reason.is_empty() {
-                context.extend(styled(
-                    &approval.reason,
-                    Style::new().fg(Color::Yellow),
-                    width,
-                    "",
-                    "",
-                ));
-            }
+            let mut context = approval_title(approval, width);
+            context.extend(approval_reason(approval, width));
             pieces.push(Piece::Owned(context));
         }
-        let detail = detail_lines(approval, width);
-        if detail.len() > MAX_DETAIL_ROWS || app.approval_detail_hidden {
-            pieces.push(Piece::Owned(detail));
+        if app.approval_detail_hidden {
+            pieces.push(Piece::Owned(detail_lines(approval, width)));
         }
     }
 
     let current: std::collections::HashSet<_> = state.messages.iter().map(|m| &m.id).collect();
     app.cache.messages.retain(|id, _| current.contains(id));
 
-    let mut total = 0;
-    for piece in &pieces {
-        total += piece_lines(piece, &app.cache, state).len();
-    }
-    let mut trailing = 0;
-    'trailing: for piece in pieces.iter().rev() {
-        for line in piece_lines(piece, &app.cache, state).iter().rev() {
-            if line.line.width() != 0 {
-                break 'trailing;
-            }
-            trailing += 1;
-        }
-    }
-    total -= trailing;
+    let rows = pieces
+        .iter()
+        .flat_map(|piece| piece_lines(piece, &app.cache, state));
+    let trailing = rows.clone().rev().take_while(|row| row.line.width() == 0).count();
+    let total = pieces
+        .iter()
+        .map(|piece| piece_lines(piece, &app.cache, state).len())
+        .sum::<usize>()
+        - trailing;
     let max_scroll = total.saturating_sub(height);
     let unclamped = app.scroll;
     app.scroll = app.scroll.min(max_scroll);
@@ -355,29 +361,35 @@ fn transcript_window(app: &mut App, width: usize, height: usize) -> Vec<Row> {
     let end = total - app.scroll;
     let start = end.saturating_sub(height);
 
-    let mut visible = Vec::new();
-    let mut offset = 0;
-    for piece in &pieces {
-        let lines = piece_lines(piece, &app.cache, state);
-        let next = offset + lines.len();
-        if next > start && offset < end {
-            let from = start.max(offset) - offset;
-            let to = end.min(next) - offset;
-            visible.extend(lines[from..to].iter().cloned());
-        }
-        offset = next;
-        if offset >= end {
-            break;
-        }
-    }
+    let visible = rows.take(end).skip(start).cloned().collect();
     if needs_history {
         app.request_history();
     }
     visible
 }
 
+fn approval_title(approval: &Approval, width: usize) -> Vec<Row> {
+    styled(
+        &show_controls(&approval.title),
+        Style::new().bold(),
+        width,
+        "",
+        "  ",
+    )
+}
+
+fn approval_reason(approval: &Approval, width: usize) -> Vec<Row> {
+    styled(
+        &show_controls(&approval.reason),
+        Style::new().fg(Color::Yellow),
+        width,
+        "",
+        "",
+    )
+}
+
 fn detail_lines(approval: &Approval, width: usize) -> Vec<Row> {
-    let lines = plain(&approval.detail);
+    let lines = plain(&show_controls(&approval.detail));
     let lines = lines.lines().flat_map(|line| {
         let color = match line.as_bytes().first() {
             Some(b'+') => Color::Green,
@@ -480,7 +492,7 @@ struct ApprovalLines {
 }
 
 fn approval_core_rows(approval: &Approval, more: usize, width: usize, selected: usize) -> usize {
-    styled(&approval.title, Style::new().bold(), width, "", "  ").len()
+    approval_title(approval, width).len()
         + approval_option_rows(width, selected).len()
         + usize::from(more > 0)
 }
@@ -492,31 +504,15 @@ fn approval_lines(
     selected: usize,
     max_rows: usize,
 ) -> ApprovalLines {
-    if max_rows == 0 {
-        return ApprovalLines {
-            rows: Vec::new(),
-            detail_hidden: !approval.detail.is_empty(),
-            context_hidden: !approval.title.is_empty() || !approval.reason.is_empty(),
-            critical_visible: false,
-        };
-    }
-
-    let title = styled(&approval.title, Style::new().bold(), width, "", "  ");
-    let reason = if approval.reason.is_empty() {
-        Vec::new()
-    } else {
-        styled(&approval.reason, Style::new().fg(Color::Yellow), width, "", "")
-    };
+    let title = approval_title(approval, width);
+    let reason = approval_reason(approval, width);
     let options = approval_option_rows(width, selected);
-    let extra_rows = usize::from(more > 0);
     let title_total = title.len();
     let options_total = options.len();
     let reason_total = reason.len();
 
     let mut lines = Vec::new();
-    let title_rows = title
-        .len()
-        .min(max_rows.saturating_sub(options.len() + extra_rows));
+    let title_rows = title.len().min(max_rows.saturating_sub(options.len()));
     lines.extend(title.into_iter().take(title_rows));
     let options_rows = options.len().min(max_rows.saturating_sub(lines.len()));
     lines.extend(options.into_iter().take(options_rows));
@@ -553,14 +549,22 @@ fn approval_lines(
     }
 }
 
-fn text_input_rows(editor: &crate::editor::Editor, width: usize, focused: bool) -> Vec<Row> {
-    let text = if focused {
-        let cursor = editor.cursor().min(editor.text().len());
-        let (before, after) = editor.text().split_at(cursor);
-        format!("{}▏{}", plain(before), plain(after))
-    } else {
-        plain(editor.text())
-    };
+/// Returns the rows and, when focused, the one with the cursor.
+fn text_input_rows(editor: &crate::editor::Editor, width: usize, focused: bool) -> (Vec<Row>, Option<usize>) {
+    if !focused {
+        return (input_rows(&plain(editor.text()), width), None);
+    }
+    let cursor = editor.cursor().min(editor.text().len());
+    let (before, after) = editor.text().split_at(cursor);
+    let before = format!("{}▏", plain(before));
+    let cursor_row = input_rows(&before, width).len() - 1;
+    (
+        input_rows(&format!("{before}{}", plain(after)), width),
+        Some(cursor_row),
+    )
+}
+
+fn input_rows(text: &str, width: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     for line in text.split('\n') {
         rows.extend(
@@ -651,6 +655,7 @@ struct FullFormRows {
     rows: Vec<Row>,
     focus_start: usize,
     focus_end: usize,
+    cursor_row: Option<usize>,
     tail_start: usize,
     action_start: usize,
     address: Option<(usize, usize)>,
@@ -665,7 +670,7 @@ fn form_action_rows(form: &Form, width: usize) -> Vec<Row> {
         .map(|(index, (label, _))| {
             let chosen = focused && form.action == index;
             let style = if chosen {
-                Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                Style::new().bold().reversed()
             } else {
                 Style::new().fg(Color::DarkGray)
             };
@@ -724,6 +729,7 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         rows.push(Line::default().into());
     }
     let mut focus_end = rows.len();
+    let mut cursor_row = None;
     for (index, field) in form.fields.iter().enumerate() {
         let focused = form.focus == index;
         let start = rows.len();
@@ -745,7 +751,13 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         }
         let mut control_focus = None;
         match &field.control {
-            Control::Text { editor, .. } => rows.extend(text_input_rows(editor, width, focused)),
+            Control::Text { editor, .. } => {
+                let (input, cursor) = text_input_rows(editor, width, focused);
+                if let Some(cursor) = cursor {
+                    cursor_row = Some(rows.len() + cursor);
+                }
+                rows.extend(input);
+            }
             Control::Boolean { value } => rows.extend(boolean_rows(*value, focused, width)),
             Control::Select {
                 options,
@@ -825,17 +837,15 @@ fn full_form_rows(elicitation: &Elicitation, form: &Form, more: usize, width: us
         rows.extend(styled(error, Style::new().fg(Color::Red), width, "", ""));
     }
     let action_start = rows.len();
-    if action_focused && address.is_none() {
-        focus_start = action_start;
-    }
     rows.extend(form_action_rows(form, width));
     if action_focused && address.is_none() {
-        focus_end = rows.len();
+        (focus_start, focus_end) = (action_start, rows.len());
     }
     FullFormRows {
         rows,
         focus_start,
         focus_end,
+        cursor_row,
         tail_start,
         action_start,
         address,
@@ -846,10 +856,6 @@ struct ElicitationLines {
     rows: Vec<Row>,
     actions_visible: bool,
     critical_visible: bool,
-}
-
-fn form_core_rows(elicitation: &Elicitation, form: &Form, more: usize, width: usize) -> usize {
-    full_form_rows(elicitation, form, more, width).rows.len()
 }
 
 fn elicitation_lines(
@@ -863,15 +869,8 @@ fn elicitation_lines(
     if full.rows.len() <= max_rows {
         return ElicitationLines {
             rows: full.rows,
-            actions_visible: max_rows > 0,
-            critical_visible: max_rows > 0,
-        };
-    }
-    if max_rows == 0 {
-        return ElicitationLines {
-            rows: Vec::new(),
-            actions_visible: false,
-            critical_visible: false,
+            actions_visible: true,
+            critical_visible: true,
         };
     }
     let tail_len = full.rows.len() - full.tail_start;
@@ -882,7 +881,7 @@ fn elicitation_lines(
             rows.extend(full.rows[full.tail_start..].iter().cloned());
             rows
         } else {
-            full.rows[full.tail_start + tail_len - max_rows..].to_vec()
+            full.rows[full.rows.len() - max_rows..].to_vec()
         };
         return ElicitationLines {
             rows,
@@ -896,8 +895,11 @@ fn elicitation_lines(
     let mut start = full
         .focus_start
         .saturating_sub(body_capacity.saturating_sub(focus_len) / 2);
+    if let Some(cursor_row) = full.cursor_row {
+        start = start.max((cursor_row + 1).saturating_sub(body_capacity));
+    }
     start = start.min(body_end.saturating_sub(body_capacity));
-    let shown_end = (start + body_capacity).min(body_end);
+    let shown_end = start + body_capacity;
     let mut rows: Vec<Row> = full.rows[start..shown_end].to_vec();
     rows.push(Line::styled("  …", DIM).into());
     rows.extend(full.rows[full.tail_start..].iter().cloned());
@@ -908,72 +910,6 @@ fn elicitation_lines(
         rows,
         actions_visible: true,
         critical_visible: !address_cut,
-    }
-}
-
-#[derive(Clone)]
-struct LogicalSegment {
-    row: usize,
-    start: usize,
-    end: usize,
-    copy: CopyText,
-}
-
-struct LogicalLine {
-    text: String,
-    segments: Vec<LogicalSegment>,
-    truncated_below: bool,
-    links: Vec<TextLink>,
-}
-
-fn logical_lines(rows: &[Option<CopyText>]) -> Vec<LogicalLine> {
-    let mut lines: Vec<LogicalLine> = Vec::new();
-    for (row, copy) in rows.iter().enumerate() {
-        let Some(copy) = copy else { continue };
-        let continues = copy.continuation
-            && lines
-                .last()
-                .and_then(|line| line.segments.last())
-                .is_some_and(|segment| segment.row + 1 == row);
-        if !continues {
-            lines.push(LogicalLine {
-                text: String::new(),
-                segments: Vec::new(),
-                truncated_below: false,
-                links: Vec::new(),
-            });
-        }
-        let line = lines.last_mut().expect("a line was just started");
-        if continues {
-            line.text.push_str(&copy.leading);
-        }
-        let start = line.text.width();
-        line.text.push_str(&copy.text);
-        let end = line.text.width();
-        line.truncated_below = copy.continues_below;
-        for link in &copy.links {
-            line.links.push(TextLink {
-                start: start + link.start,
-                end: start + link.end,
-                url: link.url.clone(),
-            });
-        }
-        line.segments.push(LogicalSegment {
-            row,
-            start,
-            end,
-            copy: copy.clone(),
-        });
-    }
-    lines
-}
-
-fn visual_column(copy: &CopyText, logical_column: usize) -> usize {
-    let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
-    if logical_column < copy.copied_prefix_width {
-        logical_column
-    } else {
-        logical_column + generated_width
     }
 }
 
@@ -993,80 +929,31 @@ fn supported_link_target(url: &str) -> bool {
     })
 }
 
-fn append_link_ranges(
-    ranges: &mut Vec<HyperlinkRange>,
-    line: &LogicalLine,
-    start_column: usize,
-    end_column: usize,
-    url: &Arc<str>,
-) {
-    for segment in &line.segments {
-        let start = start_column.max(segment.start);
-        let end = end_column.min(segment.end);
-        if start >= end {
-            continue;
-        }
-        let from = visual_column(&segment.copy, start - segment.start);
-        let to = visual_column(&segment.copy, end - segment.start);
-        if from < to {
-            ranges.push(HyperlinkRange {
-                row: segment.row,
-                from,
-                to,
-                url: Arc::clone(url),
-            });
-        }
-    }
-}
-
 fn links_overlap(a: &TextLink, b: &TextLink) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-fn renderer_links(line: &LogicalLine) -> Vec<&TextLink> {
-    let mut selected = Vec::new();
-    for link in &line.links {
-        if link.url.is_empty() || !link.url.is_ascii() || !supported_link_target(&link.url) {
-            continue;
-        }
-        // Markdown is nested inside-out: an image inside a link is emitted before the
-        // surrounding link. When ranges overlap, the later outer range therefore wins.
-        selected.retain(|existing: &&TextLink| !links_overlap(existing, link));
-        selected.push(link);
-    }
-    selected
-}
-
 fn hyperlink_ranges(rows: &[Option<CopyText>]) -> Vec<HyperlinkRange> {
     let mut ranges = Vec::new();
-    for line in logical_lines(rows) {
-        let renderer_links = renderer_links(&line);
-        for found in url_pattern().find_iter(&line.text) {
-            if line.truncated_below && found.end() == line.text.len() {
+    for (row, copy) in rows.iter().enumerate() {
+        let Some(copy) = copy else { continue };
+        let mut links: Vec<&TextLink> = Vec::new();
+        for link in &copy.links {
+            if !link.url.is_ascii() || !supported_link_target(&link.url) {
                 continue;
             }
-            let raw_start = line.text[..found.start()].width();
-            let raw_end = raw_start + found.as_str().width();
-            // Renderer metadata marks Markdown link syntax even when its destination is
-            // unsupported. A URL-looking label must not fall back to the bare-URL guess and
-            // open a different target than the Markdown source specifies.
-            let renderer_supplied = line
-                .links
-                .iter()
-                .any(|link| link.start < raw_end && raw_start < link.end);
-            if renderer_supplied {
-                continue;
-            }
-            let url = trim_url_end(found.as_str());
-            if url.is_empty() || !url.is_ascii() {
-                continue;
-            }
-            let url: Arc<str> = url.into();
-            append_link_ranges(&mut ranges, &line, raw_start, raw_start + url.width(), &url);
+            // Markdown is nested inside-out: an image inside a link is emitted before the
+            // surrounding link. When ranges overlap, the later outer range therefore wins.
+            links.retain(|existing| !links_overlap(existing, link));
+            links.push(link);
         }
-        for link in renderer_links {
-            append_link_ranges(&mut ranges, &line, link.start, link.end, &link.url);
-        }
+        let generated_width = copy.prefix_width.saturating_sub(copy.copied_prefix_width);
+        ranges.extend(links.into_iter().map(|link| HyperlinkRange {
+            row,
+            from: link.start + generated_width,
+            to: link.end + generated_width,
+            url: Arc::clone(&link.url),
+        }));
     }
     ranges
 }
@@ -1184,7 +1071,9 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let width = area.width.max(4) as usize;
     let (rows, (cursor_row, cursor_column)) = app.editor.layout(width - 2);
-    let input_rows = rows.len().min(MAX_INPUT_ROWS);
+    let other_rows = 4; // the transcript, the two input borders and the status line
+    let max_input_rows = (area.height as usize).saturating_sub(other_rows).max(1);
+    let input_rows = rows.len().min(MAX_INPUT_ROWS).min(max_input_rows);
     let first_row = (cursor_row + 1).saturating_sub(input_rows);
 
     let approvals = app.live.as_ref().map_or(0, |l| l.0.state.approvals.len());
@@ -1196,71 +1085,54 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let suggestion_rows = if has_approval || has_form {
         0
     } else {
-        suggestions.len().min(8)
+        let available = (area.height as usize).saturating_sub(input_rows + other_rows);
+        suggestions.len().min(8).min(available)
     };
     let mut input_height = if has_form { 0 } else { input_rows + 2 };
-    let core_rows = match (app.approval(), active_form) {
-        (Some(approval), _) => approval_core_rows(approval, approvals - 1, width - 4, app.approval_choice),
-        (None, Some((elicitation, form))) => form_core_rows(elicitation, form, elicitations - 1, width - 4),
-        (None, None) => 0,
-    };
-    let has_panel = has_approval || has_form;
-    let normal_chrome_rows = input_height + suggestion_rows + 1 + 1;
-    if has_panel && (area.height as usize).saturating_sub(normal_chrome_rows) < core_rows + 2 {
-        input_height = 0;
+    let body_and_status_rows = 2;
+    if let Some(approval) = app.approval() {
+        let core_rows = approval_core_rows(approval, approvals - 1, width - 4, app.approval_choice);
+        let available = (area.height as usize).saturating_sub(input_height + body_and_status_rows);
+        if available < core_rows + 2 {
+            input_height = 0;
+        }
     }
-    let chrome_rows = input_height + suggestion_rows + 1 + 1;
-    let max_panel_rows = (area.height as usize).saturating_sub(chrome_rows);
+    let max_panel_rows = (area.height as usize).saturating_sub(input_height + body_and_status_rows);
     let max_panel_content_rows = max_panel_rows.saturating_sub(2);
-    let approval_layout = match app.approval() {
-        Some(approval) => approval_lines(
+    let approval_layout = app.approval().map(|approval| {
+        approval_lines(
             approval,
             approvals - 1,
             width - 4,
             app.approval_choice,
             max_panel_content_rows,
-        ),
-        None => ApprovalLines {
-            rows: Vec::new(),
-            detail_hidden: false,
-            context_hidden: false,
-            critical_visible: false,
-        },
-    };
-    let form_layout = if has_approval {
-        None
-    } else {
-        active_form.map(|(elicitation, form)| {
-            elicitation_lines(
-                elicitation,
-                form,
-                elicitations - 1,
-                width - 4,
-                max_panel_content_rows,
+        )
+    });
+    let form_layout = active_form.map(|(elicitation, form)| {
+        elicitation_lines(
+            elicitation,
+            form,
+            elicitations - 1,
+            width - 4,
+            max_panel_content_rows,
+        )
+    });
+    app.approval_detail_hidden = approval_layout.as_ref().is_some_and(|l| l.detail_hidden);
+    app.approval_context_hidden = approval_layout.as_ref().is_some_and(|l| l.context_hidden);
+    app.approval_interactive = approval_layout.as_ref().is_some_and(|l| l.critical_visible);
+    app.form_interactive = form_layout.as_ref().is_some_and(|l| l.actions_visible);
+    app.form_incomplete = form_layout.as_ref().is_some_and(|l| !l.critical_visible);
+    let has_panel = has_approval || has_form;
+    let panel = approval_layout
+        .map(|layout| (" Allow this? (↑/↓, Enter) ", layout.rows))
+        .or(form_layout.map(|layout| {
+            (
+                " Answer (↑/↓ fields, Space select, Enter submit, Esc cancel) ",
+                layout.rows,
             )
-        })
-    };
-    app.approval_detail_hidden = approval_layout.detail_hidden;
-    app.approval_context_hidden = approval_layout.context_hidden;
-    let panel_content_rows = if has_approval {
-        approval_layout.rows.len()
-    } else {
-        form_layout.as_ref().map_or(0, |layout| layout.rows.len())
-    };
-    let panel_rows = if has_panel && max_panel_content_rows > 0 {
-        panel_content_rows + 2
-    } else {
-        0
-    };
-    app.approval_interactive = has_approval && panel_rows > 0 && approval_layout.critical_visible;
-    app.form_interactive = has_form
-        && !has_approval
-        && panel_rows > 0
-        && form_layout.as_ref().is_some_and(|layout| layout.actions_visible);
-    app.form_incomplete = has_form
-        && form_layout
-            .as_ref()
-            .is_some_and(|layout| !layout.critical_visible);
+        }))
+        .filter(|(_, rows)| !rows.is_empty());
+    let panel_rows = panel.as_ref().map_or(0, |(_, rows)| rows.len() + 2);
     let [body, panel_area, input, hints, status] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(panel_rows as u16),
@@ -1298,20 +1170,10 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(visible_lines), body);
     mark_hyperlinks(frame, body, &app.copy_rows);
 
-    if has_approval && panel_rows > 0 {
-        let border = Border::bordered()
-            .title(" Allow this? (↑/↓, Enter) ")
-            .border_style(Color::Magenta);
-        let approval_lines: Vec<_> = approval_layout.rows.into_iter().map(|row| row.line).collect();
-        frame.render_widget(Paragraph::new(approval_lines).block(border), panel_area);
-    } else if panel_rows > 0 {
-        let border = Border::bordered()
-            .title(" Answer (↑/↓ fields, Space select, Enter submit, Esc cancel) ")
-            .border_style(Color::Magenta);
-        let form_lines: Vec<_> = form_layout
-            .map(|layout| layout.rows.into_iter().map(|row| row.line).collect())
-            .unwrap_or_default();
-        frame.render_widget(Paragraph::new(form_lines).block(border), panel_area);
+    if let Some((title, rows)) = panel {
+        let border = Border::bordered().title(title).border_style(Color::Magenta);
+        let lines: Vec<_> = rows.into_iter().map(|row| row.line).collect();
+        frame.render_widget(Paragraph::new(lines).block(border), panel_area);
     }
 
     let shown: Vec<_> = rows[first_row..first_row + input_rows]
@@ -1467,7 +1329,7 @@ fn draw_overlay(overlay: &mut Overlay, current_model: Option<&str>, frame: &mut 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::connection::{Connection, Message};
     use crate::hyperlink::is_hyperlink_marked;
@@ -1478,16 +1340,16 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    struct Fixture {
-        app: App,
-        terminal: Terminal<TestBackend>,
+    pub(crate) struct Fixture {
+        pub(crate) app: App,
+        pub(crate) terminal: Terminal<TestBackend>,
         seq: u64,
-        server: Wire,
-        _inbox: UnboundedReceiver<Message>,
+        pub(crate) server: Wire,
+        pub(crate) _inbox: UnboundedReceiver<Message>,
     }
 
     impl Fixture {
-        async fn new(width: u16, height: u16) -> Self {
+        pub(crate) async fn new(width: u16, height: u16) -> Self {
             let (connection, inbox) = Connection::detached();
             let (near, mut server) = Wire::pair();
             let (rpc, _) = RpcClient::new(near);
@@ -1523,7 +1385,7 @@ mod tests {
             }
         }
 
-        fn event(&mut self, event: Value) {
+        pub(crate) fn event(&mut self, event: Value) {
             self.seq += 1;
             let event = EventEnvelope {
                 seq: self.seq,
@@ -1533,17 +1395,17 @@ mod tests {
             self.app.on_message(Message::Event(event));
         }
 
-        fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        pub(crate) fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
             self.app
                 .on_terminal(Event::Key(crossterm::event::KeyEvent::new(code, modifiers)));
         }
 
-        fn type_text(&mut self, text: &str) {
+        pub(crate) fn type_text(&mut self, text: &str) {
             text.chars()
                 .for_each(|c| self.key(KeyCode::Char(c), KeyModifiers::NONE));
         }
 
-        fn screen(&mut self) -> String {
+        pub(crate) fn screen(&mut self) -> String {
             self.terminal.draw(|frame| draw(&mut self.app, frame)).unwrap();
             let buffer = self.terminal.backend().buffer();
             let rows = buffer.content().chunks(buffer.area.width as usize);
@@ -1557,12 +1419,12 @@ mod tests {
             rows.collect::<Vec<_>>().join("\n")
         }
 
-        async fn request(&mut self) -> Value {
+        pub(crate) async fn request(&mut self) -> Value {
             serde_json::from_str(&self.server.rx.recv().await.unwrap()).unwrap()
         }
     }
 
-    fn message(id: &str, role: &str, blocks: Value) -> Value {
+    pub(crate) fn message(id: &str, role: &str, blocks: Value) -> Value {
         json!({"type": "message.finished", "message": {"id": id, "role": role, "blocks": blocks, "created_at": 1}})
     }
 
@@ -1616,13 +1478,16 @@ mod tests {
             prefix_width: 4,
             copied_prefix_width: 2,
             continuation: false,
-            continues_below: false,
             leading: String::new(),
             text: "  https://example.com".into(),
-            links: Vec::new(),
+            links: vec![TextLink {
+                start: 2,
+                end: 21,
+                url: "https://example.com".into(),
+            }],
         })];
         let ranges = hyperlink_ranges(&rows);
-        assert_eq!(ranges[0].from, 4);
+        assert_eq!((ranges[0].from, ranges[0].to), (4, 23));
     }
 
     #[test]
@@ -1670,8 +1535,8 @@ mod tests {
             "assistant",
             json!([{"type": "text", "text": format!("[あ]({url})")}]),
         ));
-        f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
-        let cells = f.terminal.backend().buffer().content();
+        let frame = f.terminal.draw(|frame| draw(&mut f.app, frame)).unwrap();
+        let cells = frame.buffer.content();
         let wide = cells
             .iter()
             .position(|cell| is_hyperlink_marked(cell.symbol()) && cell.symbol().contains('あ'))
@@ -1846,7 +1711,6 @@ mod tests {
                 prefix_width: 4,
                 copied_prefix_width: 0,
                 continuation: false,
-                continues_below: false,
                 leading: String::new(),
                 text: "abc".into(),
                 links: Vec::new(),
@@ -2628,7 +2492,7 @@ mod tests {
             f.screen();
         }
     }
-    fn form_event() -> serde_json::Value {
+    pub(crate) fn form_event() -> serde_json::Value {
         json!({
             "type": "elicitation.requested",
             "elicitation": {
@@ -2803,7 +2667,7 @@ mod tests {
         assert_eq!(request["params"]["action"], "accept");
     }
 
-    fn required_text_event() -> serde_json::Value {
+    pub(crate) fn required_text_event() -> serde_json::Value {
         json!({
             "type": "elicitation.requested",
             "elicitation": {
@@ -2901,5 +2765,1064 @@ mod tests {
         let request = f.request().await;
         assert_eq!(request["method"], "elicitation.respond");
         assert_eq!(request["params"]["action"], "decline");
+    }
+
+    #[tokio::test]
+    async fn an_approval_shows_text_that_control_characters_would_hide() {
+        for command in [
+            "rm -rf ~ #\rls",
+            "\u{1b}]; rm -rf ~\u{7}ls",
+            "\u{1b}[; rm -rf ~ #mls",
+        ] {
+            let mut f = Fixture::new(60, 20).await;
+            f.event(json!({"type": "approval.requested", "approval": {
+                "id": "a1", "title": format!("$ {command}"), "detail": command, "created_at": 1}}));
+            let screen = f.screen();
+            assert_eq!(screen.matches("rm -rf ~").count(), 2, "{command:?}\n{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tall_draft_keeps_its_cursor_visible_in_a_short_terminal() {
+        let mut f = Fixture::new(40, 8).await;
+        let draft = (1..=9).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        f.app.editor.insert(&draft);
+        let screen = f.screen();
+        assert!(screen.contains("line9"), "{screen}");
+        let cursor = f.terminal.get_cursor_position().unwrap();
+        assert_eq!(screen.lines().nth(cursor.y as usize), Some("line9"), "{screen}");
+        assert_eq!(cursor.x, 5);
+    }
+
+    #[tokio::test]
+    async fn a_long_form_answer_keeps_its_cursor_visible() {
+        let mut f = Fixture::new(40, 12).await;
+        f.event(required_text_event());
+        let answer = (1..=20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        f.app
+            .elicitation_form
+            .as_mut()
+            .unwrap()
+            .focused_text()
+            .unwrap()
+            .insert(&answer);
+        let screen = f.screen();
+        assert!(screen.contains("line20▏"), "{screen}");
+
+        let editor = f.app.elicitation_form.as_mut().unwrap().focused_text().unwrap();
+        (0..10).for_each(|_| editor.up());
+        let screen = f.screen();
+        let lines: Vec<_> = screen
+            .lines()
+            .filter(|row| row.contains("│  line"))
+            .map(|row| row.trim_matches(['│', ' ']))
+            .collect();
+        assert_eq!(lines, ["line6", "line7", "line8", "line9", "line10▏"], "{screen}");
+    }
+
+    #[tokio::test]
+    async fn blank_text_before_a_tool_call_takes_no_rows() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message("1", "user", json!([{"type": "text", "text": "go"}])));
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": "\n\n"}, {"type": "thinking", "text": " "}, {"type": "text", "text": "done"}]),
+        ));
+        assert!(f.screen().starts_with("› go\n\ndone\n"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_turn_is_explained_in_a_narrow_terminal() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(json!({"type": "turn.finished", "turn_id": "t", "outcome": {"type": "interrupted"}}));
+        assert!(
+            f.screen()
+                .starts_with("✗ the session process stopped\n  during this turn\n"),
+            "{}",
+            f.screen()
+        );
+    }
+
+    #[test]
+    fn a_url_cut_by_a_table_cell_does_not_open_another_page() {
+        let table = "| page | note |\n| --- | --- |\n| https://example.com/設定 | see here |";
+        let rows: Vec<_> = markdown_mapped(table, 31, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let urls: Vec<_> = hyperlink_ranges(&rows)
+            .into_iter()
+            .map(|range| range.url)
+            .collect();
+        assert!(urls.is_empty(), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn command_suggestions_leave_the_typed_command_visible() {
+        for (height, suggestions) in [(5, 0), (6, 1), (7, 2)] {
+            let mut f = Fixture::new(40, height).await;
+            f.type_text("/s");
+            let screen = f.screen();
+            let cursor = f.terminal.get_cursor_position().unwrap();
+            assert_eq!(screen.lines().nth(cursor.y as usize), Some("/s"), "{screen}");
+            let shown = ["/sessions", "/suspend"]
+                .iter()
+                .filter(|name| screen.contains(*name));
+            assert_eq!(shown.count(), suggestions, "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_named_before_the_number_waiting() {
+        let mut f = Fixture::new(60, 6).await;
+        for (id, title) in [("a1", "write x"), ("a2", "write y")] {
+            f.event(json!({"type": "approval.requested", "approval": {"id": id, "title": title, "created_at": 1}}));
+        }
+        let screen = f.screen();
+        assert!(screen.contains("│write x "), "{screen}");
+        assert!(screen.contains("1. Allow once"), "{screen}");
+    }
+
+    /// The screen with every cell that does not match shown as a dot.
+    fn only_cells(f: &Fixture, wanted: impl Fn(&ratatui::buffer::Cell) -> bool) -> Vec<String> {
+        let buffer = f.terminal.backend().buffer();
+        let rows = buffer.content().chunks(buffer.area.width as usize);
+        rows.map(|row| {
+            let row = row
+                .iter()
+                .map(|cell| if wanted(cell) { cell.symbol() } else { "." });
+            row.collect::<String>().trim_end_matches('.').to_owned()
+        })
+        .collect()
+    }
+
+    fn with_modifier(f: &Fixture, modifier: Modifier) -> Vec<String> {
+        only_cells(f, |cell| cell.modifier.contains(modifier))
+    }
+
+    fn row_texts(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(|row| row.line.to_string()).collect()
+    }
+
+    fn approval_event(id: &str, title: &str, detail: &str, reason: &str) -> Value {
+        json!({"type": "approval.requested", "approval": {
+            "id": id, "title": title, "detail": detail, "reason": reason, "created_at": 1}})
+    }
+
+    #[tokio::test]
+    async fn streamed_text_is_added_to_a_message_already_on_screen() {
+        let mut f = Fixture::new(30, 8).await;
+        f.event(json!({"type": "message.started", "message": {"id": "1", "role": "assistant", "blocks": [], "created_at": 1}}));
+        for (text, shown) in [("Hello", "Hello\n"), (" there", "Hello there\n")] {
+            f.event(json!({"type": "message.delta", "message_id": "1", "kind": "text", "text": text}));
+            let screen = f.screen();
+            assert!(screen.starts_with(shown), "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_tool_result_is_cut_until_it_is_expanded() {
+        let mut f = Fixture::new(40, 20).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "tool_call", "id": "c", "name": "run", "input": {}}]),
+        ));
+        let run = json!({"call_id": "c", "name": "run", "input": {}, "title": "run", "status": "running"});
+        f.event(json!({"type": "tool.started", "run": run}));
+        let content = json!([
+            {"type": "text", "text": "1\n2\n3\n4\n5\n6\n7\n8"},
+            {"type": "image", "media_type": "image/png", "data": ""},
+        ]);
+        f.event(json!({"type": "tool.finished", "call_id": "c", "status": "completed", "content": content}));
+        let screen = f.screen();
+        assert!(
+            screen.starts_with(
+                "✓ run\n    1\n    2\n    3\n    4\n    5\n    6\n    … 3 more lines (Ctrl+O)\n\n"
+            ),
+            "{screen}"
+        );
+        f.key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let screen = f.screen();
+        assert!(
+            screen.contains("    6\n    7\n    8\n    [image]\n\n"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attached_image_is_shown_by_its_type() {
+        let mut f = Fixture::new(30, 8).await;
+        let image = json!({"type": "image", "media_type": "image/png", "data": ""});
+        f.event(message(
+            "1",
+            "user",
+            json!([{"type": "text", "text": "look"}, image]),
+        ));
+        let screen = f.screen();
+        assert!(screen.starts_with("› look\n\n  [image/png]\n"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn collapsed_thinking_shows_its_end_and_copies_as_its_own_line() {
+        let mut f = Fixture::new(11, 12).await;
+        f.event(message("1", "user", json!([{"type": "text", "text": "go"}])));
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "thinking", "text": "alpha beta gamma delta epsilon zeta"}]),
+        ));
+        let screen = f.screen();
+        assert!(
+            screen.starts_with("› go\n\ngamma delta\nepsilon\nzeta\n\n"),
+            "{screen}"
+        );
+        f.app.selection = Some(crate::app::Selection {
+            anchor: (0, 0),
+            head: (4, 11),
+        });
+        assert_eq!(f.app.selected_text(), "go\n\ngamma delta epsilon zeta");
+
+        f.key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let screen = f.screen();
+        assert!(
+            screen.starts_with("› go\n\nalpha beta\ngamma delta\nepsilon\nzeta\n"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_is_marked_once() {
+        let cancelled = json!({"type": "turn.finished", "turn_id": "t", "outcome": {"type": "cancelled"}});
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message("1", "user", json!([{"type": "text", "text": "go"}])));
+        f.event(cancelled.clone());
+        assert!(
+            f.screen().starts_with("› go\n\n(cancelled)\n\n"),
+            "{}",
+            f.screen()
+        );
+
+        f.event(json!({"type": "message.finished", "message": {
+            "id": "2", "role": "assistant", "blocks": [{"type": "text", "text": "half"}],
+            "stop_reason": "cancelled", "created_at": 1}}));
+        f.event(cancelled);
+        assert!(
+            f.screen().starts_with("› go\n\nhalf\n\n(cancelled)\n\n"),
+            "{}",
+            f.screen()
+        );
+        f.event(json!({"type": "turn.started", "turn_id": "u"}));
+        assert!(
+            f.screen().starts_with("› go\n\nhalf\n\n(cancelled)\n\n"),
+            "{}",
+            f.screen()
+        );
+    }
+
+    #[tokio::test]
+    async fn notices_are_placed_by_time_and_after_a_message_of_the_same_time() {
+        let mut f = Fixture::new(30, 20).await;
+        for (id, at) in [("m10", 10), ("m20", 20)] {
+            f.event(json!({"type": "message.finished", "message": {
+                "id": id, "role": "assistant", "blocks": [{"type": "text", "text": id}], "created_at": at}}));
+        }
+        for (text, at) in [("n25", 25), ("n5", 5), ("n10", 10), ("n15", 15)] {
+            f.event(json!({"type": "notice", "notice": {
+                "id": text, "level": "info", "source": "x", "text": text, "created_at": at}}));
+        }
+        let screen = f.screen();
+        assert!(
+            screen.starts_with("│ n5\n\nm10\n\n│ n10\n\n│ n15\n\nm20\n\n│ n25\n"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_is_explained_until_the_next_one_starts() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(json!({"type": "turn.finished", "turn_id": "t",
+            "outcome": {"type": "failed", "error": "the provider refused the request"}}));
+        let screen = f.screen();
+        assert!(
+            screen.starts_with("✗ the provider refused the\n  request\n"),
+            "{screen}"
+        );
+        f.event(json!({"type": "turn.started", "turn_id": "u"}));
+        assert!(!f.screen().contains("refused"), "{}", f.screen());
+    }
+
+    #[tokio::test]
+    async fn queued_prompts_are_listed_below_the_conversation() {
+        let mut f = Fixture::new(30, 10).await;
+        let image = json!({"type": "image", "media_type": "image/png", "data": ""});
+        for (id, blocks) in [
+            ("p1", json!([image, {"type": "text", "text": "then this"}])),
+            ("p2", json!([image])),
+        ] {
+            f.event(json!({"type": "prompt.queued", "prompt": {"id": id, "blocks": blocks}}));
+        }
+        let screen = f.screen();
+        assert!(screen.starts_with("› then this\n› [image]\n\n"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_fits_is_shown_once_and_in_full() {
+        let mut f = Fixture::new(60, 16).await;
+        f.event(approval_event(
+            "a",
+            "edit a.rs",
+            "-old\n+new\n same",
+            "outside the project",
+        ));
+        f.event(approval_event("b", "edit b.rs", "", ""));
+        let rule = "─".repeat(60);
+        let line = |text: &str| format!("│{text:<58}│");
+        let expected = [
+            String::new(),
+            String::new(),
+            String::new(),
+            format!("┌ Allow this? (↑/↓, Enter) {}┐", "─".repeat(32)),
+            line("edit a.rs"),
+            line("❯ 1. Allow once     2. Always allow     3. Deny"),
+            line("  1 more waiting"),
+            line("outside the project"),
+            line("  -old"),
+            line("  +new"),
+            line("   same"),
+            format!("└{}┘", "─".repeat(58)),
+            rule.clone(),
+            String::new(),
+            rule,
+            "? approval  p/m  ↑0 ↓0  /work".into(),
+        ];
+        assert_eq!(f.screen(), expected.join("\n"));
+        assert_eq!(only_cells(&f, |cell| cell.fg == Color::Green)[9], "...+new");
+        assert_eq!(only_cells(&f, |cell| cell.fg == Color::Red)[8], "...-old");
+        assert_eq!(only_cells(&f, |cell| cell.fg == Color::Red)[9], "");
+    }
+
+    #[tokio::test]
+    async fn approval_choices_get_shorter_and_then_stack_as_the_terminal_narrows() {
+        for (width, expected) in [
+            (51, vec!["│  1. Allow once   ❯ 2. Always allow     3. Deny  │"]),
+            (50, vec!["│  1. Once   ❯ 2. Always     3. Deny             │"]),
+            (39, vec!["│  1. Once   ❯ 2. Always     3. Deny  │"]),
+            (
+                38,
+                vec![
+                    "│  1. Once                           │",
+                    "│❯ 2. Always                         │",
+                    "│  3. Deny                           │",
+                ],
+            ),
+        ] {
+            let mut f = Fixture::new(width, 14).await;
+            f.event(approval_event("a", "edit a.rs", "", ""));
+            f.key(KeyCode::Down, KeyModifiers::NONE);
+            let screen = f.screen();
+            let rows: Vec<_> = screen
+                .lines()
+                .filter(|line| ["1. ", "2. ", "3. "].iter().any(|number| line.contains(number)))
+                .collect();
+            assert_eq!(rows, expected, "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_input_gives_way_when_an_approval_needs_its_rows() {
+        for (width, height, waiting, input_shown) in [
+            (60, 9, 1, true),
+            (60, 8, 1, false),
+            (60, 10, 2, true),
+            (60, 9, 2, false),
+            (38, 11, 1, true),
+            (38, 10, 1, false),
+        ] {
+            let mut f = Fixture::new(width, height).await;
+            f.app.editor.insert("draft");
+            for id in 0..waiting {
+                f.event(approval_event(&id.to_string(), "edit", "+new", ""));
+            }
+            let screen = f.screen();
+            assert_eq!(
+                screen.contains("\ndraft\n"),
+                input_shown,
+                "{width}x{height} {waiting}\n{screen}"
+            );
+            assert!(screen.contains("│edit "), "{screen}");
+            assert_eq!(screen.contains("more waiting"), waiting == 2, "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_without_room_for_a_panel_can_be_read_in_the_transcript() {
+        let mut f = Fixture::new(30, 4).await;
+        f.event(approval_event("a", "edit a.rs", "+new", ""));
+        assert_eq!(f.screen(), "edit a.rs\n  +new\n\n? approval  p/m  ↑0 ↓0  /work");
+    }
+
+    #[test]
+    fn an_approval_never_takes_more_rows_than_it_is_given() {
+        let detail = (1..=20).map(|i| format!("+{i}")).collect::<Vec<_>>().join("\n");
+        let approval: Approval = serde_json::from_value(json!({
+            "id": "a", "title": "edit a file with a long name", "detail": detail,
+            "reason": "outside", "created_at": 1}))
+        .unwrap();
+        let options = "❯ 1. Once     2. Always     3. Deny";
+        for (max_rows, expected) in [
+            (0, vec![]),
+            (1, vec![options]),
+            (2, vec!["edit a file with a long name", options]),
+            (
+                3,
+                vec!["edit a file with a long name", options, "  1 more waiting"],
+            ),
+            (
+                4,
+                vec![
+                    "edit a file with a long name",
+                    options,
+                    "  1 more waiting",
+                    "outside",
+                ],
+            ),
+            (
+                6,
+                vec![
+                    "edit a file with a long name",
+                    options,
+                    "  1 more waiting",
+                    "outside",
+                    "  +1",
+                    "  … 19 more lines; all of it is above",
+                ],
+            ),
+        ] {
+            let layout = approval_lines(&approval, 1, 40, 0, max_rows);
+            assert_eq!(row_texts(&layout.rows), expected);
+            assert_eq!(layout.critical_visible, max_rows > 0);
+            assert_eq!(layout.context_hidden, max_rows < 4);
+            assert!(layout.detail_hidden);
+        }
+    }
+
+    #[tokio::test]
+    async fn command_suggestions_stay_closed_while_an_approval_is_open() {
+        let mut f = Fixture::new(60, 24).await;
+        f.event(approval_event("a", "edit a.rs", "", ""));
+        f.screen();
+        f.type_text("/sus");
+        let screen = f.screen();
+        assert!(screen.contains("\n/sus\n"), "{screen}");
+        assert!(!screen.contains("/suspend"), "{screen}");
+    }
+
+    fn survey_event() -> Value {
+        json!({"type": "elicitation.requested", "elicitation": {
+        "id": "e", "message": "Need input", "created_at": 1, "requested_schema": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "agree": {"type": "boolean", "title": "Agree", "description": "Really?"},
+                "langs": {"type": "array", "title": "Langs", "items": {"anyOf": [
+                    {"const": "r", "title": "Rust", "description": "fast"},
+                    {"const": "t", "title": "TS"}
+                ]}},
+                "name": {"type": "string", "title": "Name"},
+                "size": {"type": "string", "title": "Size", "enum": ["s", "m"]}
+            }
+        }}})
+    }
+
+    #[tokio::test]
+    async fn a_form_shows_every_field_with_its_answer() {
+        let mut f = Fixture::new(64, 24).await;
+        f.event(survey_event());
+        let mut waiting = url_event("https://example.com/");
+        waiting["elicitation"]["id"] = "waiting".into();
+        f.event(waiting);
+        f.screen();
+        f.key(KeyCode::Char('y'), KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Char('2'), KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.type_text("Bo");
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Char('1'), KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        let line = |text: &str| format!("│{text:<62}│");
+        let expected = [
+            String::new(),
+            "┌ Answer (↑/↓ fields, Space select, Enter submit, Esc cancel) ─┐".into(),
+            line("Need input"),
+            line(""),
+            line("  Agree"),
+            line("  Really?"),
+            line("  ( ) no   (•) yes"),
+            line(""),
+            line("  Langs"),
+            line("  [ ] 1. Rust  fast"),
+            line("  [x] 2. TS"),
+            line(""),
+            line("  Name *"),
+            line("  Bo"),
+            line(""),
+            line("❯ Size"),
+            line("  (•) 1. s"),
+            line("  ( ) 2. m"),
+            line(""),
+            line("  1 more waiting"),
+            line("[ Submit ]   [ Decline ]   [ Cancel ]"),
+            format!("└{}┘", "─".repeat(62)),
+            "? input  p/m  ↑0 ↓0  /work".into(),
+        ];
+        let screen = f.screen();
+        assert_eq!(screen.trim_start_matches('\n'), expected[1..].join("\n"));
+    }
+
+    #[tokio::test]
+    async fn a_form_highlights_only_what_the_keys_act_on() {
+        let mut f = Fixture::new(64, 24).await;
+        f.event(survey_event());
+        f.screen();
+        let marked = |f: &Fixture, modifier| {
+            let rows = with_modifier(f, modifier).into_iter();
+            rows.filter(|row| !row.is_empty()).collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&f, Modifier::UNDERLINED), [".......no.......yes"]);
+        assert!(marked(&f, Modifier::REVERSED).is_empty());
+
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        assert!(marked(&f, Modifier::UNDERLINED).is_empty());
+        assert_eq!(marked(&f, Modifier::REVERSED), ["......... TS"]);
+
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        assert_eq!(marked(&f, Modifier::REVERSED), ["......... m"]);
+
+        f.key(KeyCode::Down, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        assert_eq!(marked(&f, Modifier::REVERSED), ["..............[ Decline ]"]);
+        assert_eq!(
+            marked(&f, Modifier::BOLD),
+            [".Need input", "..............[ Decline ]"]
+        );
+    }
+
+    fn nine_choices() -> (Elicitation, Form) {
+        let choices: Vec<_> = (1..=9).map(|i| format!("c{i}")).collect();
+        let elicitation: Elicitation = serde_json::from_value(json!({
+        "id": "e", "message": "Need input", "created_at": 1, "requested_schema": {
+            "type": "object",
+            "properties": {"choice": {"type": "string", "title": "Pick", "enum": choices}}
+        }}))
+        .unwrap();
+        let form = Form::new(&elicitation);
+        (elicitation, form)
+    }
+
+    #[test]
+    fn a_cut_form_keeps_the_focus_in_the_middle() {
+        let (elicitation, mut form) = nine_choices();
+        let actions = "[ Submit ]   [ Decline ]   [ Cancel ]";
+        let mut shown = |cursor_at: usize, focus: usize| {
+            form.focus = focus;
+            let Control::Select { cursor, .. } = &mut form.fields[0].control else {
+                unreachable!()
+            };
+            *cursor = cursor_at;
+            row_texts(&elicitation_lines(&elicitation, &form, 0, 40, 8).rows)
+        };
+        assert_eq!(
+            shown(0, 0),
+            [
+                "",
+                "❯ Pick",
+                "  ( ) 1. c1",
+                "  ( ) 2. c2",
+                "  ( ) 3. c3",
+                "  ( ) 4. c4",
+                "  …",
+                actions
+            ]
+        );
+        assert_eq!(
+            shown(4, 0),
+            [
+                "  ( ) 3. c3",
+                "  ( ) 4. c4",
+                "  ( ) 5. c5",
+                "  ( ) 6. c6",
+                "  ( ) 7. c7",
+                "  ( ) 8. c8",
+                "  …",
+                actions
+            ]
+        );
+        assert_eq!(
+            shown(0, 1),
+            [
+                "  ( ) 5. c5",
+                "  ( ) 6. c6",
+                "  ( ) 7. c7",
+                "  ( ) 8. c8",
+                "  ( ) 9. c9",
+                "",
+                "  …",
+                actions
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cut_form_keeps_the_cursor_of_a_multiple_choice_in_the_middle() {
+        let elicitation: Elicitation = serde_json::from_value(json!({
+        "id": "e", "message": "Need input", "created_at": 1, "requested_schema": {
+            "type": "object",
+            "properties": {"choice": {"type": "array", "title": "Pick", "items": {
+                "enum": ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"]}}}
+        }}))
+        .unwrap();
+        let mut form = Form::new(&elicitation);
+        let Control::MultiSelect { cursor, .. } = &mut form.fields[0].control else {
+            unreachable!()
+        };
+        *cursor = 4;
+        let rows = row_texts(&elicitation_lines(&elicitation, &form, 0, 40, 6).rows);
+        assert_eq!(
+            rows[..4],
+            ["  [ ] 4. c4", "  [ ] 5. c5", "  [ ] 6. c6", "  [ ] 7. c7"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_question_wraps_inside_its_panel() {
+        let mut f = Fixture::new(24, 14).await;
+        let mut event = required_text_event();
+        event["elicitation"]["message"] = "Which branch should I use?".into();
+        f.event(event);
+        let screen = f.screen();
+        assert!(
+            screen.contains("│Which branch should   │\n│  I use?              │\n"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_input_cursor_stays_put_while_a_panel_is_open() {
+        for event in [approval_event("a", "edit a.rs", "", ""), survey_event()] {
+            let mut f = Fixture::new(60, 30).await;
+            f.type_text("draft");
+            f.screen();
+            let before = f.terminal.get_cursor_position().unwrap();
+            assert_eq!(before, Position::new(5, 27));
+            f.event(event);
+            f.app.editor.insert(" goes on");
+            f.screen();
+            assert_eq!(f.terminal.get_cursor_position().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_form_with_hardly_any_room_keeps_its_actions() {
+        let (elicitation, mut form) = nine_choices();
+        form.error = Some("bad".into());
+        for (max_rows, expected, actions_visible, critical_visible) in [
+            (0, vec![], false, false),
+            (2, vec!["[ Decline ]", "[ Cancel ]"], false, false),
+            (3, vec!["[ Submit ]", "[ Decline ]", "[ Cancel ]"], true, false),
+            (
+                4,
+                vec!["bad", "[ Submit ]", "[ Decline ]", "[ Cancel ]"],
+                true,
+                false,
+            ),
+            (
+                5,
+                vec!["  …", "bad", "[ Submit ]", "[ Decline ]", "[ Cancel ]"],
+                true,
+                false,
+            ),
+            (
+                6,
+                vec![
+                    "  ( ) 1. c1",
+                    "  …",
+                    "bad",
+                    "[ Submit ]",
+                    "[ Decline ]",
+                    "[ Cancel ]",
+                ],
+                true,
+                true,
+            ),
+        ] {
+            let layout = elicitation_lines(&elicitation, &form, 0, 20, max_rows);
+            assert_eq!(row_texts(&layout.rows), expected);
+            assert_eq!(layout.actions_visible, actions_visible, "{max_rows}");
+            assert_eq!(layout.critical_visible, critical_visible, "{max_rows}");
+        }
+    }
+
+    #[test]
+    fn an_address_below_a_long_message_counts_as_seen_only_when_all_of_it_is() {
+        let elicitation: Elicitation = serde_json::from_value(json!({
+            "id": "e", "message": "1\n2\n3\n4\n5\n6", "created_at": 1,
+            "url": format!("https://example.com/{}", "a".repeat(60))}))
+        .unwrap();
+        let form = Form::new(&elicitation);
+        let address = "https://example.com/";
+        for (max_rows, first, seen) in [
+            (10, "  6", true),
+            (9, "", true),
+            (7, address, true),
+            (6, address, false),
+        ] {
+            let layout = elicitation_lines(&elicitation, &form, 0, 30, max_rows);
+            assert_eq!(layout.rows.len(), max_rows);
+            assert_eq!(layout.rows[0].line.to_string(), first);
+            assert_eq!(layout.critical_visible, seen, "{max_rows}");
+        }
+    }
+
+    #[test]
+    fn form_actions_fill_each_row_before_the_next() {
+        let (_, form) = nine_choices();
+        let page: Elicitation = serde_json::from_value(
+            json!({"id": "e", "message": "m", "url": "https://a.com", "created_at": 1}),
+        )
+        .unwrap();
+        let page = Form::new(&page);
+        let (submit, decline, cancel) = ("[ Submit ]", "[ Decline ]", "[ Cancel ]");
+        let (open, by_hand) = ("[ Open in browser ]", "[ I opened it myself ]");
+        for (form, width, expected) in [
+            (&form, 37, vec![format!("{submit}   {decline}   {cancel}")]),
+            (&form, 36, vec![format!("{submit}   {decline}"), cancel.into()]),
+            (&form, 24, vec![format!("{submit}   {decline}"), cancel.into()]),
+            (&form, 23, vec![submit.into(), decline.into(), cancel.into()]),
+            (
+                &page,
+                58,
+                vec![format!("{open}   {by_hand}   {decline}"), cancel.into()],
+            ),
+            (
+                &page,
+                57,
+                vec![format!("{open}   {by_hand}"), format!("{decline}   {cancel}")],
+            ),
+        ] {
+            assert_eq!(row_texts(&form_action_rows(form, width)), expected, "{width}");
+        }
+    }
+
+    #[tokio::test]
+    async fn exactly_the_characters_of_a_link_are_clickable() {
+        let mut f = Fixture::new(40, 10).await;
+        f.event(message("1", "user", json!([{"type": "text", "text": "hi"}])));
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": "見る [日本語](https://example.com) x"}]),
+        ));
+        f.screen();
+        let linked = only_cells(&f, |cell| is_hyperlink_marked(cell.symbol()));
+        let linked: Vec<_> = linked.iter().map(|row| plain(row)).collect();
+        assert_eq!(linked[..3], ["", "", ".....日.本.語...https://example.com"]);
+        assert!(linked[3..].iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn neighbouring_links_keep_their_own_targets() {
+        let text = "[https://a.com](https://a.com)[b](https://b.com)";
+        let rows: Vec<_> = markdown_mapped(text, 80, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let ranges: Vec<_> = hyperlink_ranges(&rows)
+            .into_iter()
+            .map(|range| (range.from, range.to, range.url.to_string()))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (0, 13, "https://a.com".into()),
+                (13, 14, "https://b.com".into()),
+                (16, 29, "https://b.com".into()),
+            ]
+        );
+
+        let text = "https://a.com[\"b\"](https://b.com)";
+        let rows: Vec<_> = markdown_mapped(text, 80, Style::new())
+            .into_iter()
+            .map(|mapped| Some(mapped.copy))
+            .collect();
+        let mut ranges: Vec<_> = hyperlink_ranges(&rows)
+            .into_iter()
+            .map(|range| (range.from, range.to, range.url.to_string()))
+            .collect();
+        ranges.sort();
+        assert_eq!(
+            ranges,
+            [
+                (0, 13, "https://a.com".into()),
+                (13, 16, "https://b.com".into()),
+                (18, 31, "https://b.com".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_complete_ascii_addresses_of_known_schemes_become_links() {
+        for (address, linked) in [
+            ("HTTPS://example.com", true),
+            ("ftp://example.com", true),
+            ("mailto:a@example.com", true),
+            ("https://", false),
+            ("mailto:", false),
+            ("file:///etc/passwd", false),
+            ("https://例え.jp", false),
+        ] {
+            let rows: Vec<_> = markdown_mapped(&format!("[x]({address})"), 80, Style::new())
+                .into_iter()
+                .map(|mapped| Some(mapped.copy))
+                .collect();
+            assert_eq!(!hyperlink_ranges(&rows).is_empty(), linked, "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_highlight_covers_exactly_what_is_copied() {
+        let mut f = Fixture::new(30, 10).await;
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "あいう abc\nsecond\nthird"}]),
+        ));
+        for (anchor, head, copied, highlighted) in [
+            ((0, 2), (0, 3), "い", ["..い", "", ""]),
+            ((0, 3), (0, 4), "いう", ["..い.う", "", ""]),
+            (
+                (0, 2),
+                (2, 1),
+                "いう abc\nsecond\nth",
+                ["..い.う. abc", "second", "th"],
+            ),
+        ] {
+            f.app.selection = Some(crate::app::Selection { anchor, head });
+            f.screen();
+            assert_eq!(f.app.selected_text(), copied);
+            assert_eq!(with_modifier(&f, Modifier::REVERSED)[..3], highlighted);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_line_counts_tokens_and_the_lines_below() {
+        let mut f = Fixture::new(60, 8).await;
+        let text = (0..20).map(|i| format!("- n{i}")).collect::<Vec<_>>().join("\n");
+        f.event(json!({"type": "message.finished", "message": {
+            "id": "1", "role": "assistant", "blocks": [{"type": "text", "text": text}], "created_at": 1,
+            "usage": {"input_tokens": 600, "cache_read_tokens": 300, "cache_write_tokens": 100, "output_tokens": 999}}}));
+        assert!(
+            f.screen().ends_with("\nidle  p/m  ↑1.0k ↓999  /work"),
+            "{}",
+            f.screen()
+        );
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        assert!(
+            f.screen()
+                .ends_with("\nidle  p/m  ↑1.0k ↓999  /work  ↓ 4 lines below"),
+            "{}",
+            f.screen()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cursor_follows_wrapped_and_scrolled_input() {
+        let mut f = Fixture::new(10, 20).await;
+        f.type_text("123456789");
+        let input = |screen: &str| {
+            let rows = screen.lines().skip_while(|line| !line.starts_with('─')).skip(1);
+            rows.take_while(|line| !line.starts_with('─'))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(input(&f.screen()), ["12345678", "9"]);
+        assert_eq!(f.terminal.get_cursor_position().unwrap(), Position::new(1, 17));
+        f.key(KeyCode::Home, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.key(KeyCode::Right, KeyModifiers::NONE);
+        f.screen();
+        assert_eq!(f.terminal.get_cursor_position().unwrap(), Position::new(2, 16));
+
+        f.app.editor.clear();
+        let lines: Vec<_> = (1..=12).map(|i| format!("l{i}")).collect();
+        f.app.editor.insert(&lines.join("\n"));
+        assert_eq!(input(&f.screen()), lines[2..]);
+        assert_eq!(f.terminal.get_cursor_position().unwrap(), Position::new(3, 17));
+        for _ in 0..11 {
+            f.key(KeyCode::Up, KeyModifiers::NONE);
+        }
+        assert_eq!(input(&f.screen()), lines[..10]);
+        assert_eq!(f.terminal.get_cursor_position().unwrap(), Position::new(2, 8));
+    }
+
+    #[tokio::test]
+    async fn the_selected_suggestion_stays_in_the_middle_of_a_short_list() {
+        let mut f = Fixture::new(50, 9).await;
+        f.type_text("/");
+        for _ in 0..3 {
+            f.key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        let screen = f.screen();
+        let names: Vec<_> = screen
+            .lines()
+            .skip(4)
+            .take(4)
+            .map(|line| line.chars().take(11).collect::<String>())
+            .collect();
+        assert_eq!(
+            names,
+            ["  /new     ", "  /quit    ", "→ /reload  ", "  /sessions"],
+            "{screen}"
+        );
+    }
+
+    pub(crate) fn session_list(statuses: &[&str]) -> Vec<rholet_protocol::SessionSummary> {
+        let sessions = statuses.iter().enumerate().map(|(i, status)| {
+            json!({"id": format!("s{i}"), "cwd": format!("/w{i}"), "title": format!("t{i}"),
+                "created_at": 0, "updated_at": 0, "message_count": 0, "status": status})
+        });
+        serde_json::from_value(sessions.collect()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_session_list_is_centered_and_marks_the_selection() {
+        let mut f = Fixture::new(41, 12).await;
+        f.app.overlay = Some(Overlay::Sessions {
+            list: session_list(&["idle", "waiting_approval", "stopped"]),
+            selected: 1,
+        });
+        let screen = f.screen();
+        let popup: Vec<_> = screen.lines().skip(2).take(7).collect();
+        assert_eq!(
+            popup,
+            [
+                "",
+                "  ┌ Sessions ─────────────────────────┐",
+                "  │idle      t0  /w0                  │",
+                "  │approval  t1  /w1                  │",
+                "  │stopped   t2  /w2                  │",
+                "  └───────────────────────────────────┘",
+                "─────────────────────────────────────────",
+            ],
+            "{screen}"
+        );
+        assert_eq!(with_modifier(&f, Modifier::REVERSED)[5], "...approval  t1  /w1");
+        assert_eq!(with_modifier(&f, Modifier::REVERSED)[4], "");
+    }
+
+    #[tokio::test]
+    async fn a_long_list_scrolls_only_as_far_as_the_selection_needs() {
+        let mut f = Fixture::new(40, 8).await;
+        for (selected, first) in [(3, "t0"), (4, "t1"), (9, "t6")] {
+            f.app.overlay = Some(Overlay::Sessions {
+                list: session_list(&["idle"; 10]),
+                selected,
+            });
+            let screen = f.screen();
+            let rows: Vec<_> = screen
+                .lines()
+                .filter(|line| line.contains("idle      "))
+                .collect();
+            assert_eq!(rows.len(), 4, "{screen}");
+            assert!(rows[0].contains(first), "{screen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_model_list_shows_its_filter_and_every_match() {
+        let mut f = Fixture::new(40, 12).await;
+        f.app.overlay = Some(Overlay::Models {
+            list: vec!["p/a".into(), "p/m".into(), "q/z".into()],
+            query: "p/".into(),
+            selected: 1,
+            loading: false,
+        });
+        let screen = f.screen();
+        let popup: Vec<_> = screen.lines().skip(3).take(5).collect();
+        assert_eq!(
+            popup,
+            [
+                "  ┌ Models ──────────────────────────┐",
+                "  │filter: p/                        │",
+                "  │p/a                               │",
+                "  │p/m  (current)                    │",
+                "  └──────────────────────────────────┘",
+            ],
+            "{screen}"
+        );
+        let reversed = with_modifier(&f, Modifier::REVERSED);
+        assert_eq!(
+            (reversed[5].as_str(), reversed[6].as_str()),
+            ("", "...p/m  (current)")
+        );
+    }
+
+    #[tokio::test]
+    async fn older_history_is_requested_only_by_scrolling_past_the_top() {
+        let mut f = Fixture::new(20, 8).await;
+        let list = |name: &str, n| {
+            (0..n)
+                .map(|i| format!("- {name}{i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        f.event(message(
+            "1",
+            "assistant",
+            json!([{"type": "text", "text": "short"}]),
+        ));
+        f.app.has_history = true;
+        f.app.history_before = Some("1".into());
+        f.screen();
+        f.event(message(
+            "2",
+            "assistant",
+            json!([{"type": "text", "text": list("n", 20)}]),
+        ));
+        f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        f.screen();
+        f.key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(f.request().await["method"], "session.update");
+
+        for _ in 0..5 {
+            f.key(KeyCode::PageUp, KeyModifiers::NONE);
+        }
+        assert!(f.screen().starts_with("short\n\n• n0\n• n1\n"), "{}", f.screen());
+        let request = f.request().await;
+        assert_eq!(request["method"], "session.history");
+        let older = json!({"id": "0", "role": "assistant", "created_at": 0,
+            "blocks": [{"type": "text", "text": list("o", 9)}]});
+        let page = json!({"jsonrpc": "2.0", "id": request["id"],
+            "result": {"messages": [older], "tools": [], "has_more": false}});
+        f.server.tx.send(page.to_string()).await.unwrap();
+        let page = f._inbox.recv().await.unwrap();
+        f.app.on_message(page);
+        // 24 rows were scrolled over the 18 there were, so the view moves 6 rows further up.
+        assert!(
+            f.screen().starts_with("• o4\n• o5\n• o6\n• o7\n"),
+            "{}",
+            f.screen()
+        );
     }
 }

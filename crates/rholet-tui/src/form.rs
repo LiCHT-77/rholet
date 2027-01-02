@@ -315,7 +315,7 @@ impl Form {
                     }
                     FormKey::Handled
                 }
-                KeyCode::Char(c) if !control => {
+                KeyCode::Char(c) => {
                     editor.insert(c.encode_utf8(&mut [0; 4]));
                     FormKey::Handled
                 }
@@ -345,6 +345,7 @@ impl Form {
                 }
                 _ => FormKey::Ignored,
             },
+            _ if control && matches!(key.code, KeyCode::Char(_)) => FormKey::Ignored,
             Control::Boolean { value } => match key.code {
                 KeyCode::Enter if key.modifiers.is_empty() => FormKey::Submit,
                 KeyCode::Left | KeyCode::Char('h') => {
@@ -493,8 +494,12 @@ impl Form {
             }
         }
         let value = Value::Object(content);
-        validate_content(requested_schema, &value)
-            .map_err(|error| error.replace("content.", "").replace("content: ", ""))?;
+        validate_content(requested_schema, &value).map_err(|error| {
+            let field = error
+                .strip_prefix("content.")
+                .or_else(|| error.strip_prefix("content: "));
+            field.unwrap_or(&error).to_owned()
+        })?;
         let Value::Object(content) = value else {
             unreachable!("content is built as an object")
         };
@@ -512,4 +517,261 @@ fn editor_with_default(object: &Map<String, Value>) -> Editor {
         }
     }
     editor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn form(properties: Value) -> Form {
+        form_requiring(properties, json!([]))
+    }
+
+    fn form_requiring(properties: Value, required: Value) -> Form {
+        Form::new(&Elicitation {
+            id: "e".into(),
+            call_id: None,
+            message: "Need input".into(),
+            mode: ElicitationMode::Form {
+                requested_schema: json!({"type": "object", "properties": properties, "required": required}),
+            },
+            created_at: 0,
+        })
+    }
+
+    fn press(form: &mut Form, code: KeyCode) -> FormKey {
+        form.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn press_control(form: &mut Form, c: char) -> FormKey {
+        form.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn type_text(form: &mut Form, text: &str) {
+        for c in text.chars() {
+            press(form, KeyCode::Char(c));
+        }
+    }
+
+    fn content(form: &Form) -> Value {
+        serde_json::to_value(form.submission().unwrap()).unwrap()["content"].clone()
+    }
+
+    #[test]
+    fn control_keys_do_not_answer_a_choice() {
+        for property in [
+            json!({"type": "boolean"}),
+            json!({"type": "string", "enum": ["x", "y"]}),
+            json!({"type": "array", "items": {"type": "string", "enum": ["x", "y"]}}),
+        ] {
+            let mut form = form(json!({"a": property}));
+            for c in ['h', 'l', 'y', 'n', ' ', '1'] {
+                assert!(matches!(press_control(&mut form, c), FormKey::Ignored), "{c}");
+            }
+            assert_eq!(content(&form), json!({}), "{property}");
+        }
+    }
+
+    #[test]
+    fn validation_errors_name_the_field() {
+        for key in ["content", "page_content", "note"] {
+            let mut form = form(json!({key: {"type": "string", "minLength": 3}}));
+            type_text(&mut form, "ab");
+            assert_eq!(
+                form.submission().unwrap_err(),
+                format!("{key}: must have at least 3 characters")
+            );
+        }
+        let form = form_requiring(json!({"note": {"type": "string"}}), json!(["note"]));
+        assert_eq!(form.submission().unwrap_err(), "note is required");
+    }
+
+    #[test]
+    fn a_text_field_edits_like_the_main_input() {
+        let mut form = form(json!({"a": {"type": "string"}}));
+        type_text(&mut form, "abcdef");
+        let mut after = |codes: &[KeyCode], text: &str| {
+            for code in codes {
+                assert!(matches!(press(&mut form, *code), FormKey::Handled));
+            }
+            type_text(&mut form, text);
+            content(&form)["a"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(
+            after(&[KeyCode::Left, KeyCode::Left, KeyCode::Backspace], ""),
+            "abcef"
+        );
+        assert_eq!(after(&[KeyCode::Delete], ""), "abcf");
+        assert_eq!(after(&[KeyCode::Home], "<"), "<abcf");
+        assert_eq!(after(&[KeyCode::Right], "|"), "<a|bcf");
+        assert_eq!(after(&[KeyCode::End], ">"), "<a|bcf>");
+    }
+
+    #[test]
+    fn a_text_field_knows_the_control_keys_of_the_main_input() {
+        let mut form = form(json!({"a": {"type": "string"}}));
+        type_text(&mut form, "one two three");
+        let mut after = |keys: &str, text: &str| {
+            for c in keys.chars() {
+                assert!(matches!(press_control(&mut form, c), FormKey::Handled), "{c}");
+            }
+            type_text(&mut form, text);
+            content(&form)["a"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(after("w", ""), "one two ");
+        assert_eq!(after("a", "<"), "<one two ");
+        assert_eq!(after("fd", ""), "<oe two ");
+        assert_eq!(after("bh", ""), "oe two ");
+        assert_eq!(after("e", ">"), "oe two >");
+        assert_eq!(after("bbk", "!"), "oe two!");
+        assert_eq!(after("bu", ""), "!");
+        assert!(matches!(press_control(&mut form, 'x'), FormKey::Ignored));
+        assert_eq!(content(&form), json!({"a": "!"}));
+    }
+
+    #[test]
+    fn only_a_plain_enter_submits() {
+        for property in [
+            json!({"type": "string"}),
+            json!({"type": "boolean"}),
+            json!({"type": "string", "enum": ["x"]}),
+            json!({"type": "array", "items": {"type": "string", "enum": ["x"]}}),
+        ] {
+            let mut form = form(json!({"a": property}));
+            let newline = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+            assert!(matches!(form.key(newline), FormKey::Ignored), "{property}");
+            assert!(
+                matches!(press(&mut form, KeyCode::Enter), FormKey::Submit),
+                "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_yes_or_no_field_follows_its_keys() {
+        let mut form = form(json!({"a": {"type": "boolean"}}));
+        assert_eq!(content(&form), json!({}));
+        for (code, answer) in [
+            (KeyCode::Char(' '), true),
+            (KeyCode::Char(' '), false),
+            (KeyCode::Char('y'), true),
+            (KeyCode::Char('n'), false),
+            (KeyCode::Char('l'), true),
+            (KeyCode::Char('h'), false),
+            (KeyCode::Right, true),
+            (KeyCode::Left, false),
+        ] {
+            assert!(matches!(press(&mut form, code), FormKey::Handled), "{code}");
+            assert_eq!(content(&form), json!({"a": answer}), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_single_choice_is_picked_with_arrows_or_digits() {
+        let options = json!([
+            {"const": "x", "title": "X"},
+            {"const": "y", "title": "Y"},
+            {"const": "z", "title": "Z"}
+        ]);
+        let mut form = form(json!({"a": {"type": "string", "oneOf": options, "default": "y"}}));
+        assert_eq!(content(&form), json!({"a": "y"}));
+        let mut after = |keys: &[KeyCode]| {
+            for code in keys {
+                assert!(matches!(press(&mut form, *code), FormKey::Handled), "{code}");
+            }
+            content(&form)
+        };
+        let space = KeyCode::Char(' ');
+        assert_eq!(after(&[space]), json!({}));
+        assert_eq!(after(&[KeyCode::Left, KeyCode::Left, space]), json!({"a": "x"}));
+        assert_eq!(after(&[KeyCode::Right, space]), json!({"a": "y"}));
+        assert_eq!(after(&[KeyCode::Right, KeyCode::Right, space]), json!({"a": "z"}));
+        assert_eq!(after(&[KeyCode::Char('1')]), json!({"a": "x"}));
+        assert_eq!(after(&[KeyCode::Char('3')]), json!({"a": "z"}));
+        assert_eq!(after(&[KeyCode::Char('4')]), json!({"a": "z"}));
+        for c in ['0', 'q'] {
+            assert!(matches!(press(&mut form, KeyCode::Char(c)), FormKey::Ignored));
+        }
+    }
+
+    #[test]
+    fn several_choices_are_toggled_with_arrows_or_digits() {
+        let options = json!([
+            {"const": "x", "title": "X"},
+            {"const": "y", "title": "Y"},
+            {"const": "z", "title": "Z"}
+        ]);
+        let property = json!({"type": "array", "items": {"anyOf": options}, "default": ["y"]});
+        let mut form = form_requiring(json!({"a": property}), json!(["a"]));
+        assert_eq!(content(&form), json!({"a": ["y"]}));
+        let mut after = |keys: &[KeyCode]| {
+            for code in keys {
+                assert!(matches!(press(&mut form, *code), FormKey::Handled), "{code}");
+            }
+            content(&form)
+        };
+        let space = KeyCode::Char(' ');
+        assert_eq!(after(&[space]), json!({"a": ["x", "y"]}));
+        assert_eq!(after(&[KeyCode::Right, space]), json!({"a": ["x"]}));
+        assert_eq!(
+            after(&[KeyCode::Right, KeyCode::Right, space]),
+            json!({"a": ["x", "z"]})
+        );
+        assert_eq!(after(&[KeyCode::Left, space]), json!({"a": ["x", "y", "z"]}));
+        assert_eq!(after(&[KeyCode::Char('1')]), json!({"a": ["y", "z"]}));
+        assert_eq!(after(&[KeyCode::Char('3')]), json!({"a": ["y"]}));
+        assert_eq!(after(&[KeyCode::Char('4')]), json!({"a": ["y"]}));
+        for c in ['0', 'q'] {
+            assert!(matches!(press(&mut form, KeyCode::Char(c)), FormKey::Ignored));
+        }
+        press(&mut form, KeyCode::Char('2'));
+        assert_eq!(form.submission().unwrap_err(), "a is required");
+    }
+
+    #[test]
+    fn focus_goes_around_the_fields_and_the_actions() {
+        let mut form = form(json!({"a": {"type": "string"}, "b": {"type": "string"}}));
+        let mut focus = |code| {
+            press(&mut form, code);
+            form.focus
+        };
+        assert_eq!(focus(KeyCode::Up), 2);
+        assert_eq!(focus(KeyCode::BackTab), 1);
+        assert_eq!(focus(KeyCode::Tab), 2);
+        assert_eq!(focus(KeyCode::Down), 0);
+        assert_eq!(focus(KeyCode::BackTab), 2);
+
+        assert!(matches!(press(&mut form, KeyCode::Enter), FormKey::Submit));
+        press(&mut form, KeyCode::Right);
+        assert!(matches!(press(&mut form, KeyCode::Enter), FormKey::Decline));
+        for _ in 0..3 {
+            press(&mut form, KeyCode::Right);
+        }
+        assert!(matches!(press(&mut form, KeyCode::Enter), FormKey::Cancel));
+        press(&mut form, KeyCode::Left);
+        assert!(matches!(press(&mut form, KeyCode::Enter), FormKey::Decline));
+        assert!(matches!(press(&mut form, KeyCode::Esc), FormKey::Cancel));
+    }
+
+    #[test]
+    fn defaults_are_filled_in_and_numbers_are_checked() {
+        let mut form = form(json!({
+            "count": {"type": "integer", "title": "Count", "default": 3},
+            "name": {"type": "string", "default": "rex"},
+            "ratio": {"type": "number", "title": "Ratio", "default": 1.5}
+        }));
+        assert_eq!(content(&form), json!({"count": 3, "name": "rex", "ratio": 1.5}));
+
+        type_text(&mut form, ".5");
+        assert_eq!(form.submission().unwrap_err(), "Count must be an integer");
+        press_control(&mut form, 'u');
+        press(&mut form, KeyCode::Up);
+        press(&mut form, KeyCode::Up);
+        type_text(&mut form, "x");
+        assert_eq!(form.submission().unwrap_err(), "Ratio must be a number");
+        press(&mut form, KeyCode::Backspace);
+        type_text(&mut form, "25 ");
+        assert_eq!(content(&form), json!({"name": "rex", "ratio": 1.525}));
+    }
 }

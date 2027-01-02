@@ -1,18 +1,28 @@
 use base64::Engine;
 use rholet_protocol::{SessionState, SessionStatus, Snapshot, ToolStatus, TurnOutcome};
-use std::io::Write;
+use std::io::{Stdout, Write};
 
 const APP: &str = "rholet";
 const MAX_MESSAGE_BYTES: usize = 2048;
 
 /// Reports the agent state to terminals that implement the Program Status Protocol (OSC 7501).
-pub struct ProgramStatus {
+pub struct ProgramStatus<W = Stdout> {
     reported: Option<String>,
+    output: W,
 }
 
 impl ProgramStatus {
     pub fn new() -> Self {
-        Self { reported: None }
+        Self::with_output(std::io::stdout())
+    }
+}
+
+impl<W: Write> ProgramStatus<W> {
+    fn with_output(output: W) -> Self {
+        Self {
+            reported: None,
+            output,
+        }
     }
 
     pub fn report(&mut self, snapshot: &Snapshot) {
@@ -27,14 +37,19 @@ impl ProgramStatus {
         if self.reported.as_ref() == Some(&body) {
             return;
         }
-        self.reported = Some(body.clone());
-        write_sequence(&sequence(&body));
+        self.write(&sequence(&body));
+        self.reported = Some(body);
     }
 
     pub fn clear(&mut self) {
         if self.reported.take().is_some() {
-            write_sequence(&sequence("state=clear"));
+            self.write(&sequence("state=clear"));
         }
+    }
+
+    fn write(&mut self, sequence: &str) {
+        let _ = self.output.write_all(sequence.as_bytes());
+        let _ = self.output.flush();
     }
 }
 
@@ -42,12 +57,6 @@ fn sequence(body: &str) -> String {
     // BEL is a valid ST for OSC 7501. It also avoids old Konsole versions losing
     // the two-byte ST once a long OSC fills their fixed token buffer.
     format!("\x1b]7501;{body}\x07")
-}
-
-fn write_sequence(sequence: &str) {
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(sequence.as_bytes());
-    let _ = stdout.flush();
 }
 
 fn report_body(snapshot: &Snapshot) -> String {
@@ -275,5 +284,37 @@ mod tests {
         assert!(long.len() > 512);
         assert!(long.ends_with('\x07'));
         assert!(!long.ends_with("\x1b\\"));
+    }
+
+    #[test]
+    fn a_state_is_reported_once_and_cleared_once() {
+        let mut status = ProgramStatus::with_output(Vec::new());
+        let mut written = |act: &dyn Fn(&mut ProgramStatus<Vec<u8>>)| {
+            act(&mut status);
+            String::from_utf8(std::mem::take(&mut status.output)).unwrap()
+        };
+        let idle = snapshot(SessionStatus::Idle);
+        assert_eq!(written(&|s| s.clear()), "");
+        assert_eq!(
+            written(&|s| s.report(&idle)),
+            "\x1b]7501;state=idle:app=rholet\x07"
+        );
+        assert_eq!(written(&|s| s.report(&idle)), "");
+        assert_eq!(
+            written(&|s| s.report_stopped()),
+            "\x1b]7501;state=idle:app=rholet:msg=c2Vzc2lvbiBzdG9wcGVk\x07"
+        );
+        assert_eq!(written(&|s| s.clear()), "\x1b]7501;state=clear\x07");
+        assert_eq!(written(&|s| s.clear()), "");
+        assert_eq!(
+            written(&|s| s.report(&idle)),
+            "\x1b]7501;state=idle:app=rholet\x07"
+        );
+    }
+
+    #[test]
+    fn a_message_may_use_every_allowed_byte() {
+        assert_eq!(single_line("abcd", 4), "abcd");
+        assert_eq!(single_line("abcde", 4), "abcd");
     }
 }

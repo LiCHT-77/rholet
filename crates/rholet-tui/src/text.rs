@@ -27,6 +27,7 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
                         }
                     }
                 }
+                Some(' '..='/') => while chars.next().is_some_and(|c| (' '..='/').contains(&c)) {},
                 _ => {}
             },
             '\r' if chars.peek() == Some(&'\n') => {}
@@ -83,7 +84,7 @@ pub(crate) fn trim_url_end(mut url: &str) -> &str {
             || (url.ends_with(']') && url.matches(']').count() > url.matches('[').count())
             || (url.ends_with('}') && url.matches('}').count() > url.matches('{').count());
         if !trailing {
-            return url;
+            return if url_pattern().is_match(url) { url } else { "" };
         }
         url = &url[..url.len() - 1];
     }
@@ -128,8 +129,6 @@ pub struct CopyText {
     pub copied_prefix_width: usize,
     /// Whether this row continues a logical line from the row above.
     pub continuation: bool,
-    /// Whether the logical line continues on the next rendered row.
-    pub continues_below: bool,
     pub leading: String,
     pub text: String,
     /// Renderer-supplied links, as display columns within `text`.
@@ -187,7 +186,6 @@ fn flush_wrapped(
             prefix_width,
             copied_prefix_width: copy.copied_prefix_width,
             continuation: copy.continuation,
-            continues_below: true,
             leading: std::mem::take(&mut copy.leading),
             text: std::mem::take(&mut copy.text),
             links: row_links,
@@ -304,7 +302,6 @@ pub fn wrap_mapped_with_copy_prefix_and_links(
             prefix_width,
             copied_prefix_width: copy.copied_prefix_width,
             continuation: copy.continuation,
-            continues_below: false,
             leading: copy.leading,
             text: copy.text,
             links: row_links,
@@ -463,5 +460,106 @@ mod tests {
             }
             assert_eq!(reconstructed, text);
         }
+    }
+
+    #[test]
+    fn character_set_selections_leave_no_letters_behind() {
+        assert_eq!(plain("\x1b(B\x1b[mdone\x1b(0\x1b)A."), "done.");
+    }
+
+    #[test]
+    fn a_scheme_without_an_address_is_not_a_link() {
+        let line = "an https://... or mailto:. address, as in https://a.b.";
+        let lines = wrap_mapped(vec![Span::raw(line)], 80, "", "");
+        assert_eq!(
+            lines[0].copy.links,
+            [TextLink {
+                start: 42,
+                end: 53,
+                url: "https://a.b".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn titles_and_other_terminal_commands_are_removed_whole() {
+        assert_eq!(plain("\x1b]0;a\\b\x1b\\c\x1b]0;\\x\x07d"), "cd");
+    }
+
+    #[test]
+    fn every_tab_on_a_line_reaches_its_own_stop() {
+        assert_eq!(plain_with_tab_stops("a\tbc\td\n\te"), "a   bc  d\n    e");
+    }
+
+    fn links(text: &str, width: usize, supplied: &[TextLink]) -> Vec<(String, String)> {
+        wrap_mapped_with_copy_prefix_and_links(vec![Span::raw(text.to_owned())], width, "", "", "", supplied)
+            .iter()
+            .flat_map(|line| &line.copy.links)
+            .map(|link| (format!("{}..{}", link.start, link.end), link.url.to_string()))
+            .collect()
+    }
+
+    fn link(start: usize, end: usize, url: &str) -> TextLink {
+        TextLink {
+            start,
+            end,
+            url: url.into(),
+        }
+    }
+
+    #[test]
+    fn bare_links_end_before_the_brackets_around_them() {
+        for (text, url) in [
+            ("(https://a.b/x)", "https://a.b/x"),
+            ("[https://a.b/x].", "https://a.b/x"),
+            ("{https://a.b/x},", "https://a.b/x"),
+            ("https://a.b/x[1]", "https://a.b/x[1]"),
+            ("https://a.b/{id}", "https://a.b/{id}"),
+            ("[https://a.b/x[1]]", "https://a.b/x[1]"),
+            ("{https://a.b/{id}}", "https://a.b/{id}"),
+        ] {
+            let found: Vec<_> = links(text, 80, &[]).into_iter().map(|link| link.1).collect();
+            assert_eq!(found, [url], "{text}");
+        }
+        assert!(links("https://a.b/日本", 80, &[]).is_empty());
+    }
+
+    #[test]
+    fn bare_links_are_found_next_to_supplied_ones_but_not_inside_them() {
+        let text = "docshttps://a.b\"more\"";
+        let supplied = [link(0, 4, "x:docs"), link(15, 21, "x:more")];
+        assert_eq!(
+            links(text, 80, &supplied),
+            [
+                ("0..4".into(), "x:docs".into()),
+                ("15..21".into(), "x:more".into()),
+                ("4..15".into(), "https://a.b".into()),
+            ]
+        );
+        assert_eq!(
+            links(text, 80, &[link(14, 21, "x:more")]),
+            [("14..21".into(), "x:more".into())]
+        );
+    }
+
+    #[test]
+    fn links_keep_their_columns_when_a_space_is_dropped_at_a_wrap() {
+        assert_eq!(
+            links(
+                "aaaa bbbb cccc",
+                4,
+                &[link(0, 4, "x:a"), link(5, 9, "x:b"), link(10, 14, "x:c")]
+            ),
+            [
+                ("0..4".into(), "x:a".into()),
+                ("0..4".into(), "x:b".into()),
+                ("0..4".into(), "x:c".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wide_character_fits_however_narrow_the_terminal_is() {
+        assert_eq!(text(&wrap(vec![Span::raw("日本")], 1, "", "")), ["日", "本"]);
     }
 }
