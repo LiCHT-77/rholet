@@ -1,6 +1,10 @@
 use ratatui::text::{Line, Span};
 use regex::Regex;
-use std::sync::{Arc, OnceLock};
+use std::{
+    iter::Peekable,
+    str::Chars,
+    sync::{Arc, OnceLock},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -13,23 +17,28 @@ pub fn plain_with_tab_stops(text: &str) -> String {
     plain_with_tabs(text, |column| 4 - column % 4)
 }
 
-fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
+/// Skips what belongs to the escape sequence whose `\x1b` was just read.
+fn skip_escape_sequence(chars: &mut Peekable<Chars<'_>>) {
+    match chars.next() {
+        Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+        Some(']') => {
+            while let Some(c) = chars.next() {
+                if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                    break;
+                }
+            }
+        }
+        Some(' '..='/') => while chars.next().is_some_and(|c| (' '..='/').contains(&c)) {},
+        _ => {}
+    }
+}
+
+fn strip_controls(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\x1b' => match chars.next() {
-                Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
-                Some(']') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
-                            break;
-                        }
-                    }
-                }
-                Some(' '..='/') => while chars.next().is_some_and(|c| (' '..='/').contains(&c)) {},
-                _ => {}
-            },
+            '\x1b' => skip_escape_sequence(&mut chars),
             '\r' if chars.peek() == Some(&'\n') => {}
             // What follows overwrites the line, as progress bars do.
             '\r' => {
@@ -41,7 +50,11 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
             c => plain.push(c),
         }
     }
+    plain
+}
 
+fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
+    let plain = strip_controls(text);
     if !plain.contains('\t') {
         return crate::hyperlink::strip_internal_markers(plain);
     }

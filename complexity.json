@@ -25,7 +25,6 @@
     "crates/rholet-tui/src/form.rs Form::key": 63,
     "crates/rholet-tui/src/markdown.rs Renderer::inline": 25,
     "crates/rholet-tui/src/markdown.rs Renderer::table": 16,
-    "crates/rholet-tui/src/text.rs plain_with_tabs": 23,
     "crates/rholet-tui/src/view.rs full_form_rows": 23,
     "crates/rholet-tui/src/view.rs transcript_window": 19,
     "plugins/anthropic/index.ts readStream": 18,
