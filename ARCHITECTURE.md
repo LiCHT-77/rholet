@@ -22,7 +22,7 @@ fn stop(hub: &hub::Hub, process: &process::ExecProcess) { /* ... */ }
 - クレートルート(`lib.rs`、`main.rs`)には、モジュールの宣言、公開 API、`fn main` だけを置く。ルートは子を `use` なしで参照できるので、処理を書くと依存が見えなくなる。
 - 単体テストは、ファイルの末尾の `mod tests` に置く。
 
-`plugins` の TypeScript は、同じディレクトリのモジュールを `from "./module"` で import する。
+`plugins` の TypeScript は、同じディレクトリのモジュールを 行末の `from "./module";` で import する。`./` や `../` で始まる文字列をほかの形で書くと違反になる。
 
 ## 型
 
@@ -71,7 +71,7 @@ fn stop(hub: &hub::Hub, process: &process::ExecProcess) { /* ... */ }
 
 - import していない型の値を、フィールドや戻り値から受け取って使う依存。`session.hub.commit(...)` は、`hub` を import しなくても書ける。
 - トレイトの実装を通した依存。`Session` は `HostOps` として `Plugins` に渡るが、`Plugins` は `Session` を知らない。
-- マクロの展開結果、TypeScript の動的な `import()`、実行時に名前で選ぶプラグインの操作。
+- マクロの展開結果、TypeScript の、パスを計算して渡す `import()`、実行時に名前で選ぶプラグインの操作。
 
 行を読むだけなので、次の限界もある。
 
