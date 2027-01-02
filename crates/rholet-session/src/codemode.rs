@@ -510,6 +510,68 @@ fn namespace_answer(tools: &[CodemodeTool], namespace: &str) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+fn name_answer(tools: &[CodemodeTool], name: &str) -> String {
+    if let Some(tool) = find_tool(tools, name) {
+        declaration(tool, true)
+    } else if let Some(namespace) = namespace_answer(tools, name) {
+        namespace
+    } else {
+        let results = search_tools(tools, name, 6, None);
+        if results.is_empty() {
+            format!("no tools match {name:?}")
+        } else {
+            results
+                .iter()
+                .map(|hit| {
+                    format!(
+                        "- `{}`: {}",
+                        hit["name"].as_str().unwrap(),
+                        hit["description"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+}
+
+fn search_answer(tools: &[CodemodeTool], search: &Map<String, Value>) -> Result<String, String> {
+    let query = search.get("query").and_then(Value::as_str).unwrap_or_default();
+    let namespace = search.get("namespace").and_then(Value::as_str);
+    let limit = search
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(6)
+        .clamp(1, 20) as usize;
+    if query.is_empty() && namespace.is_none() {
+        return Err("an api() object needs query or namespace".into());
+    }
+    Ok(if query.is_empty() {
+        namespace_answer(tools, namespace.unwrap_or_default())
+            .unwrap_or_else(|| format!("no namespace matches {:?}", namespace.unwrap_or_default()))
+    } else {
+        let results = search_tools(tools, query, limit, namespace);
+        if results.is_empty() {
+            format!("no tools match {query:?}")
+        } else {
+            let mut text = Vec::new();
+            for hit in results.iter().take(2) {
+                if let Some(tool) = find_tool(tools, hit["name"].as_str().unwrap_or_default()) {
+                    text.push(declaration(tool, false));
+                }
+            }
+            for hit in results.iter().skip(2) {
+                text.push(format!(
+                    "- `{}`: {}",
+                    hit["name"].as_str().unwrap(),
+                    hit["description"].as_str().unwrap()
+                ));
+            }
+            text.join("\n\n")
+        }
+    })
+}
+
 fn api_answer(tools: &[CodemodeTool], args: &[Value]) -> Result<Value, String> {
     let mut flat = Vec::new();
     for arg in args {
@@ -525,67 +587,8 @@ fn api_answer(tools: &[CodemodeTool], args: &[Value]) -> Result<Value, String> {
     let mut answers = Vec::new();
     for arg in flat {
         let answer = match &arg {
-            Value::String(name) => {
-                if let Some(tool) = find_tool(tools, name) {
-                    declaration(tool, true)
-                } else if let Some(namespace) = namespace_answer(tools, name) {
-                    namespace
-                } else {
-                    let results = search_tools(tools, name, 6, None);
-                    if results.is_empty() {
-                        format!("no tools match {name:?}")
-                    } else {
-                        results
-                            .iter()
-                            .map(|hit| {
-                                format!(
-                                    "- `{}`: {}",
-                                    hit["name"].as_str().unwrap(),
-                                    hit["description"].as_str().unwrap()
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    }
-                }
-            }
-            Value::Object(object) => {
-                let query = object.get("query").and_then(Value::as_str).unwrap_or_default();
-                let namespace = object.get("namespace").and_then(Value::as_str);
-                let limit = object
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(6)
-                    .clamp(1, 20) as usize;
-                if query.is_empty() && namespace.is_none() {
-                    return Err("an api() object needs query or namespace".into());
-                }
-                if query.is_empty() {
-                    namespace_answer(tools, namespace.unwrap_or_default()).unwrap_or_else(|| {
-                        format!("no namespace matches {:?}", namespace.unwrap_or_default())
-                    })
-                } else {
-                    let results = search_tools(tools, query, limit, namespace);
-                    if results.is_empty() {
-                        format!("no tools match {query:?}")
-                    } else {
-                        let mut text = Vec::new();
-                        for hit in results.iter().take(2) {
-                            if let Some(tool) = find_tool(tools, hit["name"].as_str().unwrap_or_default()) {
-                                text.push(declaration(tool, false));
-                            }
-                        }
-                        for hit in results.iter().skip(2) {
-                            text.push(format!(
-                                "- `{}`: {}",
-                                hit["name"].as_str().unwrap(),
-                                hit["description"].as_str().unwrap()
-                            ));
-                        }
-                        text.join("\n\n")
-                    }
-                }
-            }
+            Value::String(name) => name_answer(tools, name),
+            Value::Object(search) => search_answer(tools, search)?,
             _ => return Err("api() arguments must be strings or objects".into()),
         };
         answers.push(answer);
@@ -977,6 +980,158 @@ fn printed(events: &RefCell<Vec<VmEvent>>) -> Vec<OutputItem> {
         .collect()
 }
 
+/// The functions that the prelude returns to the host.
+struct Prelude<'js> {
+    settle: Function<'js>,
+    run: Function<'js>,
+    stalled: Function<'js>,
+}
+
+impl<'js> Prelude<'js> {
+    fn load(
+        ctx: &rquickjs::Ctx<'js>,
+        events: Rc<RefCell<Vec<VmEvent>>>,
+        tools_json: String,
+        globals_json: String,
+        store_json: String,
+    ) -> Result<Self, String> {
+        let bridge = install_bridge(ctx, events).map_err(error_text)?;
+        let mut options = EvalOptions::default();
+        options.filename = Some("codemode-prelude.js".into());
+        let prelude: Function = ctx
+            .eval_with_options(PRELUDE, options)
+            .catch(ctx)
+            .map_err(error_text)?;
+        let api: Object = prelude
+            .call((bridge, tools_json, globals_json, store_json, "[]"))
+            .catch(ctx)
+            .map_err(error_text)?;
+        Ok(Self {
+            settle: api.get("settle").map_err(error_text)?,
+            run: api.get("run").map_err(error_text)?,
+            stalled: api.get("stalled").map_err(error_text)?,
+        })
+    }
+}
+
+/// A script that was started and waits for the host to answer its calls.
+struct RunningScript<'a, 'js> {
+    ctx: &'a rquickjs::Ctx<'js>,
+    prelude: Prelude<'js>,
+    events: &'a RefCell<Vec<VmEvent>>,
+    limit: &'a Limit,
+    tools: &'a [CodemodeTool],
+    calls: &'a mpsc::UnboundedSender<ToolRequest>,
+    reply: std::sync::mpsc::Sender<ToolResponse>,
+    responses: std::sync::mpsc::Receiver<ToolResponse>,
+    pending: HashSet<u32>,
+    output: Vec<OutputItem>,
+    done: Option<Done>,
+}
+
+impl RunningScript<'_, '_> {
+    /// Runs until the script reports its result in `done`, or fails with the error that stopped the engine.
+    fn finish(&mut self) -> Result<(), String> {
+        loop {
+            if let Err(error) = self.ctx.drain_jobs() {
+                let text = match error.into_value(self.ctx) {
+                    Ok(value) => js_error_text(&value),
+                    Err(_) => "a queued job threw an exception".into(),
+                };
+                return Err(self.limit.explain(text));
+            }
+            let settled_global = self.handle_events()?;
+            if self.done.is_some() {
+                return Ok(());
+            }
+            if settled_global {
+                continue;
+            }
+            if self.pending.is_empty() {
+                let stalled = self.prelude.stalled.call::<_, bool>(()).catch(self.ctx);
+                if stalled.map_err(|error| self.limit.explain(error_text(error)))? {
+                    continue;
+                }
+                return Err("the script ended without reporting its result".into());
+            }
+            if let Some(reason) = self.limit.reached() {
+                self.limit.cancel.cancel();
+                return Err(reason);
+            }
+            match self.responses.recv_timeout(WAIT_SLICE) {
+                Ok(response) => {
+                    self.pending.remove(&response.id);
+                    self.settle(response.id, response.result)?;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the session stopped while tool calls were running".into());
+                }
+            }
+        }
+    }
+
+    /// Returns whether a global was answered, which lets the script go on at once.
+    fn handle_events(&mut self) -> Result<bool, String> {
+        let mut settled_global = false;
+        for event in std::mem::take(&mut *self.events.borrow_mut()) {
+            match event {
+                VmEvent::Output(item) => self.output.push(item),
+                VmEvent::Done { ok, payload, writes } => {
+                    let interrupted = !ok
+                        && payload
+                            .as_deref()
+                            .is_some_and(|payload| payload.contains("interrupted"));
+                    let payload = match self.limit.reached() {
+                        Some(message) if interrupted => {
+                            Some(json!({"name": "Error", "message": message}).to_string())
+                        }
+                        _ => payload,
+                    };
+                    self.done = Some(Done { ok, payload, writes });
+                }
+                VmEvent::Call {
+                    target,
+                    id,
+                    name,
+                    args,
+                } => {
+                    if target == "global" {
+                        let result = execute_global(&name, args.as_deref(), self.tools);
+                        self.settle(id, result.map(|value| Some(value.to_string())))?;
+                        settled_global = true;
+                    } else {
+                        self.pending.insert(id);
+                        let request = ToolRequest {
+                            id,
+                            name,
+                            args,
+                            reply: self.reply.clone(),
+                        };
+                        if self.calls.send(request).is_err() {
+                            self.pending.remove(&id);
+                            return Err("the session stopped while the script was starting a tool".into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(settled_global)
+    }
+
+    fn settle(&self, id: u32, result: Result<Option<String>, String>) -> Result<(), String> {
+        let (ok, payload) = match result {
+            Ok(payload) => (true, payload),
+            Err(error) => (false, Some(error)),
+        };
+        let none: Option<String> = None;
+        let settled = self.prelude.settle.call::<_, ()>((id, ok, payload, none));
+        settled
+            .catch(self.ctx)
+            .map_err(|error| self.limit.explain(error_text(error)))
+    }
+}
+
 fn run_worker(config: WorkerConfig) -> WorkerOutcome {
     let WorkerConfig {
         code,
@@ -989,11 +1144,10 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
         timeout,
     } = config;
     let started = Instant::now();
-    let mut output = Vec::new();
     let fail = |error: String| WorkerOutcome {
         done: None,
         error: Some(error),
-        output: output.clone(),
+        output: Vec::new(),
         wall_time: started.elapsed(),
     };
     let runtime = match Runtime::new() {
@@ -1015,171 +1169,42 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
     };
     context.with(|ctx| {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let inner = (|| -> Result<(Function, Function, Function), String> {
-            let bridge = install_bridge(&ctx, events.clone()).map_err(error_text)?;
-            let mut options = EvalOptions::default();
-            options.filename = Some("codemode-prelude.js".into());
-            let prelude: Function = ctx
-                .eval_with_options(PRELUDE, options)
-                .catch(&ctx)
-                .map_err(error_text)?;
-            let api: Object = prelude
-                .call((bridge, tools_json, globals_json, store_json, "[]"))
-                .catch(&ctx)
-                .map_err(error_text)?;
-            Ok((
-                api.get("settle").map_err(error_text)?,
-                api.get("run").map_err(error_text)?,
-                api.get("stalled").map_err(error_text)?,
-            ))
-        })();
-        let (settle, run, stalled) = match inner {
-            Ok(functions) => functions,
-            Err(error) => {
-                return WorkerOutcome {
-                    done: None,
-                    error: Some(limit.explain(error)),
-                    output,
-                    wall_time: started.elapsed(),
-                };
-            }
+        let prelude = match Prelude::load(&ctx, events.clone(), tools_json, globals_json, store_json) {
+            Ok(prelude) => prelude,
+            Err(error) => return fail(limit.explain(error)),
         };
         let source = format!("(async () => {{{code}\n}})");
         let user: JsValue = match ctx.eval(source).catch(&ctx) {
             Ok(user) => user,
-            Err(error) => {
-                return WorkerOutcome {
-                    done: None,
-                    error: Some(limit.explain(error_text(error))),
-                    output,
-                    wall_time: started.elapsed(),
-                };
-            }
+            Err(error) => return fail(limit.explain(error_text(error))),
         };
-        if let Err(error) = run.call::<_, ()>((user,)).catch(&ctx) {
-            output.extend(printed(&events));
+        if let Err(error) = prelude.run.call::<_, ()>((user,)).catch(&ctx) {
             return WorkerOutcome {
-                done: None,
-                error: Some(limit.explain(error_text(error))),
-                output,
-                wall_time: started.elapsed(),
+                output: printed(&events),
+                ..fail(limit.explain(error_text(error)))
             };
         }
 
-        let (responses_tx, responses) = std::sync::mpsc::channel();
-        let mut pending = HashSet::new();
-        let mut done = None;
-        let mut engine_error = None;
-        loop {
-            let mut settled_global = false;
-            if let Err(error) = ctx.drain_jobs() {
-                let text = match error.into_value(&ctx) {
-                    Ok(value) => js_error_text(&value),
-                    Err(_) => "a queued job threw an exception".into(),
-                };
-                engine_error = Some(limit.explain(text));
-                break;
-            }
-            for event in std::mem::take(&mut *events.borrow_mut()) {
-                match event {
-                    VmEvent::Output(item) => output.push(item),
-                    VmEvent::Done { ok, payload, writes } => {
-                        let interrupted = !ok
-                            && payload
-                                .as_deref()
-                                .is_some_and(|payload| payload.contains("interrupted"));
-                        let payload = match limit.reached() {
-                            Some(message) if interrupted => {
-                                Some(json!({"name": "Error", "message": message}).to_string())
-                            }
-                            _ => payload,
-                        };
-                        done = Some(Done { ok, payload, writes });
-                    }
-                    VmEvent::Call {
-                        target,
-                        id,
-                        name,
-                        args,
-                    } => {
-                        if target == "global" {
-                            let result = execute_global(&name, args.as_deref(), &tools);
-                            let (ok, payload) = match result {
-                                Ok(value) => (true, Some(value.to_string())),
-                                Err(error) => (false, Some(error)),
-                            };
-                            let none: Option<String> = None;
-                            if let Err(error) = settle.call::<_, ()>((id, ok, payload, none)).catch(&ctx) {
-                                engine_error = Some(limit.explain(error_text(error)));
-                                break;
-                            }
-                            settled_global = true;
-                        } else {
-                            pending.insert(id);
-                            let request = ToolRequest {
-                                id,
-                                name,
-                                args,
-                                reply: responses_tx.clone(),
-                            };
-                            if calls.send(request).is_err() {
-                                pending.remove(&id);
-                                engine_error =
-                                    Some("the session stopped while the script was starting a tool".into());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if done.is_some() || engine_error.is_some() {
-                break;
-            }
-            if settled_global {
-                continue;
-            }
-            if pending.is_empty() {
-                match stalled.call::<_, bool>(()).catch(&ctx) {
-                    Ok(true) => continue,
-                    Ok(false) => {
-                        engine_error = Some("the script ended without reporting its result".into());
-                        break;
-                    }
-                    Err(error) => {
-                        engine_error = Some(limit.explain(error_text(error)));
-                        break;
-                    }
-                }
-            }
-            if let Some(reason) = limit.reached() {
-                limit.cancel.cancel();
-                engine_error = Some(reason);
-                break;
-            }
-            match responses.recv_timeout(WAIT_SLICE) {
-                Ok(response) => {
-                    pending.remove(&response.id);
-                    let (ok, payload) = match response.result {
-                        Ok(payload) => (true, payload),
-                        Err(error) => (false, Some(error)),
-                    };
-                    let none: Option<String> = None;
-                    if let Err(error) = settle.call::<_, ()>((response.id, ok, payload, none)).catch(&ctx) {
-                        engine_error = Some(limit.explain(error_text(error)));
-                        break;
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    engine_error = Some("the session stopped while tool calls were running".into());
-                    break;
-                }
-            }
-        }
+        let (reply, responses) = std::sync::mpsc::channel();
+        let mut script = RunningScript {
+            ctx: &ctx,
+            prelude,
+            events: &events,
+            limit: &limit,
+            tools: &tools,
+            calls: &calls,
+            reply,
+            responses,
+            pending: HashSet::new(),
+            output: Vec::new(),
+            done: None,
+        };
+        let error = script.finish().err();
+        let RunningScript { mut output, done, .. } = script;
         output.extend(printed(&events));
         WorkerOutcome {
             done,
-            error: engine_error,
+            error,
             output,
             wall_time: started.elapsed(),
         }

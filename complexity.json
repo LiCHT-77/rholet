@@ -10,8 +10,6 @@
     "crates/rh/src/acp.rs missed_events": 20,
     "crates/rh/src/main.rs dispatch": 34,
     "crates/rh/src/run.rs run": 40,
-    "crates/rholet-session/src/codemode.rs api_answer": 17,
-    "crates/rholet-session/src/codemode.rs run_worker::{closure}": 28,
     "plugins/anthropic/index.ts readStream": 18,
     "plugins/chatgpt/index.ts readStream": 23,
     "plugins/mcp/server.ts Server::request": 20,
