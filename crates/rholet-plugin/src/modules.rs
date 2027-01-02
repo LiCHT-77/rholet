@@ -13,6 +13,8 @@ const SDK: &str = "@rholet/sdk";
 const SDK_CODE: &str = include_str!("../../../sdk/index.js");
 const EXTENSIONS: [&str; 4] = ["ts", "mts", "js", "mjs"];
 
+pub const SDK_TYPES: &str = include_str!("../../../sdk/index.d.ts");
+
 macro_rules! embedded {
     ($($path:literal),+ $(,)?) => {
         &[$((concat!("/builtin/", $path), include_str!(concat!("../../../plugins/", $path)))),+]

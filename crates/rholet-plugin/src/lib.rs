@@ -10,5 +10,4 @@ pub mod transpile;
 pub use catalog::{Activate, Manifest, PluginSpec};
 pub use error::{OpResult, PluginError};
 pub use host::{HostOps, Limits, PluginHost};
-
-pub const SDK_TYPES: &str = include_str!("../../../sdk/index.d.ts");
+pub use modules::SDK_TYPES;
