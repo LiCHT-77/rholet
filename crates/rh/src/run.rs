@@ -1,9 +1,9 @@
 use crate::{
     args::{OnApproval, Run, SessionOptions},
-    print, print_answer, read_text,
+    print, print_answer, read_prompt,
     sessions::{exit_code, send},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
     Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, Event, ExecStatus, NoticeLevel,
@@ -38,10 +38,7 @@ pub async fn run(
     args: Run,
     create: impl FnOnce(SessionOptions) -> Result<CreateParams>,
 ) -> Result<ExitCode> {
-    let prompt = read_text(&args.prompt)?;
-    if prompt.trim().is_empty() {
-        bail!("the prompt is empty");
-    }
+    let prompt = read_prompt(&args.prompt)?;
     let broker = endpoint.connect().await?;
     let model_update = args.new.model.clone();
     let effort_update = args.new.effort.clone();
@@ -108,7 +105,15 @@ pub async fn run(
         Ok(())
     };
 
-    let sent = send(&session, prompt).await?;
+    let sent = match send(&session, prompt).await {
+        Ok(sent) => sent,
+        Err(error) => {
+            if created {
+                let _ = stop_created_session(endpoint, &session, &id).await;
+            }
+            return Err(error);
+        }
+    };
     let prompt_id = match sent {
         PromptResult::Command { output, .. } => {
             print(output)?;
@@ -129,7 +134,7 @@ pub async fn run(
         let event = match Update::read(notification)? {
             Some(Update::Event(event)) => event,
             Some(Update::Lagged) => {
-                live = Live::subscribe(&session.rpc).await?;
+                let old = std::mem::replace(&mut live, Live::subscribe(&session.rpc).await?);
                 if let Some(message) = live
                     .0
                     .state
@@ -157,6 +162,16 @@ pub async fn run(
                         )
                         .await?;
                     break waited.outcome;
+                }
+                for approval in &live.0.state.approvals {
+                    if !old.0.state.approvals.contains(approval) {
+                        answer(approval).await?;
+                    }
+                }
+                if target_turn.is_some() {
+                    for elicitation in &live.0.state.elicitations {
+                        cancel_elicitation(elicitation).await?;
+                    }
                 }
                 continue;
             }

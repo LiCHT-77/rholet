@@ -53,6 +53,93 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
 }
 
 #[tokio::test]
+async fn run_stops_the_session_it_started_when_the_prompt_is_refused() {
+    let home = Home::new("").await;
+    let output = home.rh(&["run", "/model nonsense"]).await;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("provider/model"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(home.json(&["list", "--json"]).await[0]["status"], "stopped");
+}
+
+#[tokio::test]
+async fn run_answers_an_approval_that_was_requested_while_events_were_dropped() {
+    let home = Home::new(FLOOD_CONFIG).await;
+    home.write_flood_plugin();
+    let other = home.session().await;
+    let id = other.state().meta.id.to_string();
+    let approvals = async || other.call("approval.list", json!({})).await;
+    other.prompt(r#"call bash {"command": "true"}"#).await;
+    eventually("the first command waits for approval", async || {
+        approvals().await != json!([])
+    })
+    .await;
+    let first = approvals().await[0]["id"].clone();
+
+    let prompt = r#"calls flood {} | bash {"command": "echo yes > run.txt"}"#;
+    let mut command = home.command(&["run", "-s", &id, "--on-approval", "allow", prompt]);
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut run = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    eventually("the prompt is queued", async || {
+        other.call("session.get", json!({})).await["state"]["queue"] != json!([])
+    })
+    .await;
+    kill(run.id().unwrap(), "STOP");
+    other
+        .call(
+            "approval.respond",
+            json!({"approval_id": first, "decision": "allow"}),
+        )
+        .await;
+    eventually("the second command waits for approval", async || {
+        let open = approvals().await;
+        open != json!([]) && open[0]["id"] != first
+    })
+    .await;
+    kill(run.id().unwrap(), "CONT");
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(20), run.wait())
+        .await
+        .expect("rh run answers the approval")
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(home.read("run.txt").unwrap(), "yes\n");
+}
+
+#[tokio::test]
+async fn new_without_a_usable_prompt_starts_no_session() {
+    let home = Home::new("").await;
+    let output = home.rh(&["new", "-"]).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("the prompt is empty"));
+    assert_eq!(home.json(&["list", "--json"]).await, json!([]));
+}
+
+#[tokio::test]
+async fn show_does_not_call_a_running_tool_failed() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let command = long_sleep(60);
+    let id = home.ok(&["new"]).await;
+    home.ok(&["send", &id, &format!(r#"call bash {{"command": "{command}"}}"#)])
+        .await;
+    eventually("the command runs", async || {
+        home.json(&["show", &id, "--json"]).await["state"]["tools"][0]["status"] == "running"
+    })
+    .await;
+    let shown = home.ok(&["show", &id]).await;
+    assert!(
+        shown.ends_with(&format!("[bash] $ {command} (running)")),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
 async fn run_leaves_a_session_with_running_executions_alive() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let continued = home.path("continued.txt");

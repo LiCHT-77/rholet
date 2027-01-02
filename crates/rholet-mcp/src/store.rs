@@ -82,3 +82,47 @@ impl CredentialStore for CredentialFile {
         Ok(Some(CredentialRefreshGuard::new(lock)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn a_sign_in_is_private_until_it_is_removed_and_renewed_by_one_session_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            runtime_dir: dir.path().join("run"),
+        };
+        let file = CredentialFile::new(&paths, "https://a.example/mcp", Some("rholet"));
+        let other = CredentialFile::new(&paths, "https://a.example/mcp", Some("another"));
+        assert!(!file.remove().unwrap());
+        assert!(file.read().unwrap().is_none());
+
+        let credentials = json!({"client_id": "rholet", "token_response": null});
+        file.save(serde_json::from_value(credentials).unwrap())
+            .await
+            .unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file.0), 0o600);
+        assert_eq!(mode(file.0.parent().unwrap()), 0o700);
+        assert_eq!(file.read().unwrap().unwrap().client_id, "rholet");
+        assert!(other.read().unwrap().is_none());
+
+        let guard = file.acquire_refresh_guard().await.unwrap();
+        assert!(guard.is_some());
+        let second = file.acquire_refresh_guard();
+        tokio::pin!(second);
+        assert!(timeout(Duration::from_millis(100), &mut second).await.is_err());
+        drop(guard);
+        assert!(second.await.unwrap().is_some());
+
+        assert!(file.remove().unwrap());
+        assert!(file.read().unwrap().is_none());
+    }
+}

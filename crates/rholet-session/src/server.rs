@@ -119,7 +119,6 @@ const NEVER_RAN: &str = "the session process stopped before this ran";
 
 fn recover(session: &Session) -> Option<TurnId> {
     let state = session.hub.snapshot().state;
-    // Only these can resume. A call made by a script ended with the script.
     let resumable: Vec<_> = session.open_calls().into_iter().map(|call| call.id).collect();
     let mut waiting = false;
     for approval in &state.approvals {
@@ -238,7 +237,6 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     if let Err(e) = write_index(session).await {
         tracing::error!("cannot update the index: {e:#}");
     }
-    // Nothing is written to the session any more, so a new process need not wait for slow clients.
     drop(lock);
     let _ = timeout(FAREWELL_TIMEOUT, async {
         while connections.join_next().await.is_some() {}

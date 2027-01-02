@@ -56,7 +56,6 @@ impl Session {
         loop {
             while self.hub.read(|s| !s.queue.is_empty()) {
                 let turn_id = TurnId::generate();
-                // Before the turn is visible, so that whoever sees it can cancel it.
                 let cancel = self.begin_turn(&turn_id);
                 let started = self.hub.commit_if(|s| {
                     (!s.queue.is_empty()).then(|| Event::TurnStarted {
@@ -101,6 +100,9 @@ impl Session {
     async fn run_turn(self: &Arc<Self>, id: TurnId, cancel: CancellationToken) {
         let telemetry = self.telemetry.start_turn(&id);
         let result = self.drive(&id, &cancel).await;
+        if self.shutdown.is_cancelled() {
+            return std::future::pending().await;
+        }
         let cancelled = cancel.is_cancelled();
         cancel.cancel();
         let outcome = match result {

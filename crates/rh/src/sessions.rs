@@ -166,10 +166,11 @@ pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<(
                 Block::Thinking { .. } => {}
                 Block::ToolCall { id, name, .. } => {
                     let Some(run) = state.tool(id) else { continue };
-                    let mark = if run.status == ToolStatus::Completed {
-                        ""
-                    } else {
-                        " (failed)"
+                    let mark = match run.status {
+                        ToolStatus::Completed => "",
+                        ToolStatus::Pending | ToolStatus::Running => " (running)",
+                        ToolStatus::AwaitingApproval => " (waiting for approval)",
+                        _ => " (failed)",
                     };
                     print(format!("[{name}] {}{mark}\n", run.title))?;
                 }

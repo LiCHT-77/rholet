@@ -18,13 +18,14 @@ use rmcp::{
     transport::{
         StreamableHttpClientTransport, TokioChildProcess,
         auth::{AuthClient, AuthError},
-        streamable_http_client::StreamableHttpClientTransportConfig,
+        streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
+    error::Error,
     path::Path,
     process::Stdio,
     sync::{
@@ -137,7 +138,7 @@ impl From<ClientInitializeError> for ConnectError {
         if let ClientInitializeError::NoCompatibleProtocolVersion { .. } = e {
             return Self::Incompatible(e.to_string());
         }
-        Self::Failed(e.to_string())
+        Self::Failed(describe(&e))
     }
 }
 
@@ -158,7 +159,7 @@ struct Watcher {
 struct Client {
     config: ClientConfig,
     events: mpsc::Sender<Event>,
-    next_elicitation: AtomicU64,
+    next_elicitation: Arc<AtomicU64>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<ElicitResult>>>>,
     progress: Arc<Mutex<HashMap<ProgressToken, Watcher>>>,
     streams: Arc<Mutex<HashMap<RequestId, String>>>,
@@ -259,6 +260,7 @@ pub struct Connection {
     server: Value,
     timeout: Duration,
     events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
+    next_elicitation: Arc<AtomicU64>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<ElicitResult>>>>,
     progress: Arc<Mutex<HashMap<ProgressToken, Watcher>>>,
     streams: Arc<Mutex<HashMap<RequestId, String>>>,
@@ -368,12 +370,13 @@ impl Connection {
         let client = Client {
             config: client_config,
             events: events.clone(),
-            next_elicitation: AtomicU64::new(1),
+            next_elicitation: Arc::new(AtomicU64::new(1)),
             waiting: Arc::default(),
             progress: Arc::default(),
             streams: Arc::default(),
         };
         let (waiting, progress) = (client.waiting.clone(), client.progress.clone());
+        let next_elicitation = client.next_elicitation.clone();
         let streams = client.streams.clone();
         let mode = lifecycle(version);
         let stop = CancellationToken::new();
@@ -395,14 +398,15 @@ impl Connection {
                 Ok(reason) => format!("{reason:?}"),
                 Err(e) => e.to_string(),
             };
-            let _ = events.send(Event::Closed { reason }).await;
             let _ = finished.send(true);
+            let _ = events.send(Event::Closed { reason }).await;
         });
         Ok(Self {
             peer,
             server,
             timeout: config.timeout(),
             events: tokio::sync::Mutex::new(inbox),
+            next_elicitation,
             waiting,
             progress,
             streams,
@@ -425,6 +429,9 @@ impl Connection {
         let result = serde_json::from_value(result).map_err(|e| e.to_string())?;
         if let Some(waiting) = self.waiting.lock().unwrap().remove(&id) {
             let _ = waiting.send(result);
+            for watcher in self.progress.lock().unwrap().values() {
+                watcher.alive.notify_one();
+            }
         }
         Ok(())
     }
@@ -486,6 +493,7 @@ impl Connection {
             headers,
             ..
         } = request;
+        let first_own_question = self.next_elicitation.load(Ordering::Relaxed);
         let options = PeerRequestOptions::no_options();
         let handle = self
             .peer
@@ -511,8 +519,14 @@ impl Connection {
             answered: false,
         };
         let answer = handle.await_response();
-        let limit = tokio::time::sleep(timeout.saturating_mul(MAX_PROGRESS_EXTENSIONS));
+        let longest = timeout.saturating_mul(MAX_PROGRESS_EXTENSIONS);
+        let limit = tokio::time::sleep(longest);
         tokio::pin!(answer, limit);
+        // The server does not say which request a question belongs to, but never to a later one.
+        let may_ask_user = || {
+            let waiting = self.waiting.lock().unwrap();
+            waiting.keys().any(|question| *question >= first_own_question)
+        };
         loop {
             tokio::select! {
                 answer = &mut answer => {
@@ -521,11 +535,16 @@ impl Connection {
                 }
                 () = alive.notified() => {}
                 () = tokio::time::sleep(timeout) => {
-                    if self.waiting.lock().unwrap().is_empty() {
+                    if !may_ask_user() {
                         return Err(ServiceError::Timeout { timeout });
                     }
                 }
-                () = &mut limit => return Err(ServiceError::Timeout { timeout }),
+                () = &mut limit => {
+                    if !may_ask_user() {
+                        return Err(ServiceError::Timeout { timeout });
+                    }
+                    limit.set(tokio::time::sleep(longest));
+                }
             }
         }
     }
@@ -537,15 +556,26 @@ impl Drop for Connection {
     }
 }
 
-fn describe(error: &ServiceError) -> String {
+/// The SDK does not report these causes as the `source` of its errors.
+fn cause<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    if let Some(ClientInitializeError::TransportError { error, .. }) = error.downcast_ref() {
+        return Some(error);
+    }
+    if let Some(StreamableHttpError::<reqwest::Error>::Client(error)) = error.downcast_ref() {
+        return Some(error);
+    }
+    error.source()
+}
+
+fn describe(error: &(dyn Error + 'static)) -> String {
     let mut text = error.to_string();
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
+    let mut source = cause(error);
+    while let Some(inner) = source {
+        let cause_text = inner.to_string();
         if !text.contains(&cause_text) {
             text = format!("{text}: {cause_text}");
         }
-        source = cause.source();
+        source = cause(inner);
     }
     text
 }
@@ -657,4 +687,103 @@ async fn http_transport(
     let client = http::client().map_err(|e| ConnectError::Failed(e.to_string()))?;
     let client = AuthClient::new(RoutedClient(client), credentials.manager);
     Ok(StreamableHttpClientTransport::with_client(client, config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Starts a server that runs `when_ready` after the greeting and `on_line` for what follows.
+    async fn connect(when_ready: &str, on_line: &str) -> Connection {
+        let script = format!(
+            r#"
+say() {{ printf '%s\n' "$1"; }}
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) say '{{"jsonrpc":"2.0","id":'$id',"result":{{"protocolVersion":"2025-06-18","capabilities":{{}},"serverInfo":{{"name":"a","version":"1"}}}}}}' ;;
+    *'notifications/initialized'*) {when_ready} ;;
+    {on_line}
+  esac
+done"#
+        );
+        let config = json!({"command": "sh", "args": ["-c", script], "protocol_version": "2025-06-18"});
+        let features = ClientFeatures {
+            name: "test".into(),
+            version: "1".into(),
+            capabilities: json!({"elicitation": {}}),
+        };
+        let nowhere = Paths {
+            config_dir: "/nowhere".into(),
+            data_dir: "/nowhere".into(),
+            state_dir: "/nowhere".into(),
+            runtime_dir: "/nowhere".into(),
+        };
+        let config = serde_json::from_value(config).unwrap();
+        let opened = Connection::open("a", &config, features, Path::new("/"), &nowhere).await;
+        opened.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    const ASK_USER: &str = r#"say '{"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{"message":"Name?","requestedSchema":{"type":"object","properties":{}}}}'"#;
+
+    async fn asked_user(connection: &Connection) -> u64 {
+        match connection.next_event().await {
+            Some(Event::Elicitation { id, .. }) => id,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn request(method: &str) -> Request {
+        let request = json!({"method": method, "params": {"name": "a", "uri": "a:b"}, "timeout_ms": 2000});
+        serde_json::from_value(request).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_request_that_can_have_asked_the_user_waits_for_the_answer() {
+        let connection = connect("", &format!(r#"*'"tools/call"'*) {ASK_USER} ;;"#)).await;
+        let asking = connection.request(request("tools/call"));
+        tokio::pin!(asking);
+        tokio::select! {
+            outcome = &mut asking => panic!("{outcome:?}"),
+            _ = asked_user(&connection) => {}
+        }
+
+        tokio::time::pause();
+        let unrelated = tokio::select! {
+            outcome = &mut asking => panic!("{outcome:?}"),
+            outcome = connection.request(request("resources/read")) => outcome,
+            () = tokio::time::sleep(Duration::from_secs(1000)) => panic!("the other request never ends"),
+        };
+        assert!(unrelated.is_err(), "{unrelated:?}");
+        let waiting = tokio::time::timeout(Duration::from_secs(1000), asking).await;
+        assert!(waiting.is_err(), "{waiting:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_gets_its_whole_timeout_again_after_the_user_answered() {
+        let on_line = format!(
+            r#"
+    *'"tools/call"'*) call=$id; {ASK_USER} ;;
+    *'"action"'*) sleep 1; say '{{"jsonrpc":"2.0","id":'$call',"result":{{"content":[]}}}}' ;;"#
+        );
+        let connection = connect("", &on_line).await;
+        let answer = async {
+            let id = asked_user(&connection).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            connection.respond(id, json!({"action": "decline"})).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(connection.request(request("tools/call")), answer);
+        assert!(matches!(outcome, Ok(Outcome::Result(_))), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_closes_although_nobody_reads_its_events() {
+        let flood = r#"i=0; while [ $i -lt 1100 ]; do say '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'; i=$((i+1)); done"#;
+        let connection = connect(flood, "").await;
+        while connection.events.lock().await.len() < EVENT_BUFFER {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(10), connection.close()).await;
+        assert!(closed.is_ok());
+    }
 }

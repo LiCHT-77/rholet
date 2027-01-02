@@ -27,7 +27,10 @@ impl Acp {
     }
 
     async fn start_with_elicitation(home: &Home, elicitation: Value) -> Self {
-        let mut command = home.command(&["acp"]);
+        Self::start_command(home.command(&["acp"]), elicitation).await
+    }
+
+    async fn start_command(mut command: std::process::Command, elicitation: Value) -> Self {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -226,6 +229,100 @@ async fn acp_permission_request_controls_a_tool_call() {
 }
 
 #[tokio::test]
+async fn acp_tool_locations_are_absolute() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+
+    for (path, expected) in [
+        ("notes.txt", home.project().join("notes.txt")),
+        (".", home.project()),
+        ("~/notes.txt", home.path("home/notes.txt")),
+        ("/notes.txt", "/notes.txt".into()),
+    ] {
+        acp.updates.clear();
+        let call = format!("call read {}", json!({"path": path}));
+        acp.prompt(&session, &call).await;
+        let locations: Vec<_> = acp
+            .updates
+            .iter()
+            .filter_map(|message| message["params"]["update"]["locations"][0]["path"].as_str())
+            .collect();
+        assert!(!locations.is_empty(), "{path}");
+        assert!(
+            locations.iter().all(|found| *found == expected.to_str().unwrap()),
+            "{path}: {locations:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn acp_runs_a_tool_only_as_far_as_the_user_allowed_it() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let call = r#"call bash {"command": "echo yes >> acp.txt"}"#;
+
+    for refusal in ["cancelled", "deny", "unknown"] {
+        acp.permission_option = refusal;
+        acp.prompt(&session, call).await;
+        assert_eq!(home.read("acp.txt"), None, "{refusal}");
+    }
+    assert_eq!(acp.permission_requests.len(), 3);
+
+    acp.permission_option = "allow";
+    acp.prompt(&session, call).await;
+    assert_eq!(home.read("acp.txt").unwrap(), "yes\n");
+    acp.permission_option = "allow_always";
+    acp.prompt(&session, call).await;
+    assert_eq!(acp.permission_requests.len(), 5);
+
+    acp.prompt(&session, call).await;
+    assert_eq!(acp.permission_requests.len(), 5);
+    assert_eq!(home.read("acp.txt").unwrap(), "yes\nyes\nyes\n");
+}
+
+#[tokio::test]
+async fn acp_reports_no_location_in_the_unknown_home_of_a_remote() {
+    let home = Home::new("").await;
+    let mut server = home.command(&["serve", "--listen", "127.0.0.1:0"]);
+    server.stdout(Stdio::piped());
+    let mut server = tokio::process::Command::from(server)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut url)
+        .await
+        .unwrap();
+    let token = home.ok(&["serve", "--print-token"]).await;
+    let command = home.command(&["--remote", url.trim(), "--token", &token, "acp"]);
+    let mut acp = Acp::start_command(command, json!({"form": {}})).await;
+    let session = acp.new_session(&home).await;
+
+    for (path, expected) in [
+        ("~/notes.txt", None),
+        ("notes.txt", Some(home.project().join("notes.txt"))),
+    ] {
+        acp.updates.clear();
+        let call = format!("call read {}", json!({"path": path}));
+        acp.prompt(&session, &call).await;
+        let calls: Vec<_> = acp
+            .updates
+            .iter()
+            .map(|message| &message["params"]["update"])
+            .filter(|update| update["toolCallId"].is_string())
+            .collect();
+        assert!(!calls.is_empty(), "{path}");
+        for call in calls {
+            let found = call["locations"][0]["path"].as_str();
+            assert_eq!(found, expected.as_ref().and_then(|path| path.to_str()), "{call}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn acp_cancel_stops_the_prompt() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;
@@ -257,6 +354,28 @@ async fn acp_cancel_stops_the_prompt() {
 
     assert!(cancelled);
     assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+}
+
+#[tokio::test]
+async fn acp_cancel_sent_right_after_the_prompt_stops_it() {
+    let home = Home::new("").await;
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let id = acp
+        .send_request(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "hello"}],
+            }),
+        )
+        .await;
+    acp.notify("session/cancel", json!({"sessionId": session})).await;
+
+    let response = acp.wait_response(id).await.unwrap();
+
+    assert_eq!(response["stopReason"], "cancelled");
+    assert_eq!(acp.prompt(&session, "again").await["stopReason"], "end_turn");
 }
 
 #[tokio::test]
@@ -321,6 +440,44 @@ async fn acp_large_image_prompt_survives_subscription_lag() {
         .await;
 
     assert_eq!(response["stopReason"], "end_turn");
+    assert_eq!(acp.update_texts("agent_message_chunk"), "echo: hello");
+}
+
+#[tokio::test]
+async fn acp_catches_up_with_what_happened_while_events_were_dropped() {
+    let home = Home::new(common::FLOOD_CONFIG).await;
+    home.write_flood_plugin();
+    let mut acp = Acp::start(&home).await;
+    let session = acp.new_session(&home).await;
+    let other = home.attach(&session.as_str().into()).await;
+    let pid = acp.child.id().unwrap();
+
+    common::kill(pid, "STOP");
+    other.prompt("call flood {}").await;
+    other.call("session.wait", json!({})).await;
+    other
+        .prompt(r#"call bash {"command": "echo yes > acp.txt"}"#)
+        .await;
+    eventually("the command waits for approval", async || {
+        other.call("approval.list", json!({})).await != json!([])
+    })
+    .await;
+    common::kill(pid, "CONT");
+
+    while acp.update_texts("agent_message_chunk").matches("done: ").count() < 2 {
+        let message = acp.read_message().await;
+        acp.updates.push(message);
+    }
+
+    assert_eq!(acp.permission_requests.len(), 1);
+    let tools: Vec<_> = acp
+        .updates
+        .iter()
+        .map(|message| &message["params"]["update"])
+        .filter(|update| update["sessionUpdate"] == "tool_call")
+        .map(|update| update["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["flood", "bash"]);
 }
 
 #[cfg(unix)]

@@ -4,13 +4,15 @@ use agent_client_protocol::{Agent, Client, Error as AcpError, ErrorCode, Stdio};
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient};
 use rholet_protocol::{
-    Approval, Block, Decision, DeltaKind, Elicitation, ElicitationAction, ElicitationMode, ErrorObject,
-    Event, EventEnvelope, NoticeLevel, Role, SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
+    Approval, Block, ChatMessage, Decision, DeltaKind, Elicitation, ElicitationAction, ElicitationMode,
+    ErrorObject, Event, EventEnvelope, NoticeLevel, Role, SessionState, SessionStatus, Snapshot, ToolRun,
+    ToolStatus, TurnOutcome,
     method::{self, CommandInfo, notification, session},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -22,6 +24,7 @@ pub struct Bridge {
     endpoint: Endpoint,
     sessions: Arc<AsyncMutex<HashMap<String, Arc<SessionHandle>>>>,
     client_capabilities: Arc<Mutex<acp::ClientCapabilities>>,
+    cancels: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 struct SessionHandle {
@@ -29,11 +32,26 @@ struct SessionHandle {
     rpc: RpcClient,
     seq: watch::Sender<u64>,
     model: Mutex<Option<String>>,
+    /// Unknown when the tools run on a remote.
+    home: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+struct ToolFolders<'a> {
+    cwd: &'a str,
+    home: Option<&'a Path>,
 }
 
 impl SessionHandle {
     fn current_model(&self) -> Option<String> {
         self.model.lock().expect("model mutex poisoned").clone()
+    }
+
+    fn tool_folders<'a>(&'a self, snapshot: &'a Snapshot) -> ToolFolders<'a> {
+        ToolFolders {
+            cwd: &snapshot.state.meta.cwd,
+            home: self.home.as_deref(),
+        }
     }
 
     fn set_model(&self, model: Option<String>) {
@@ -46,6 +64,7 @@ pub async fn run(endpoint: Endpoint) -> Result<()> {
         endpoint,
         sessions: Arc::new(AsyncMutex::new(HashMap::new())),
         client_capabilities: Arc::new(Mutex::new(acp::ClientCapabilities::default())),
+        cancels: Arc::new(Mutex::new(HashMap::new())),
     };
 
     Agent
@@ -141,8 +160,12 @@ pub async fn run(endpoint: Endpoint) -> Result<()> {
                 async move |request: acp::PromptRequest, responder, connection| {
                     let bridge = bridge.clone();
                     let prompt_connection = connection.clone();
+                    let cancels = bridge.cancel_count(&request.session_id.0);
                     connection.spawn(async move {
-                        respond(responder, bridge.prompt(request, prompt_connection).await)
+                        respond(
+                            responder,
+                            bridge.prompt(request, prompt_connection, cancels).await,
+                        )
                     })?;
                     Ok(())
                 }
@@ -459,10 +482,14 @@ impl Bridge {
         &self,
         request: acp::PromptRequest,
         connection: v1::ConnectionTo<Client>,
+        cancels: u64,
     ) -> BridgeResult<acp::PromptResponse> {
         let id = request.session_id.0.as_ref();
         let (handle, _snapshot) = self.attach(id, connection.clone(), false).await?;
         let (text, images) = prompt_input(request.prompt)?;
+        if self.cancel_count(id) != cancels {
+            return Ok(acp::PromptResponse::new(acp::StopReason::Cancelled));
+        }
         let result: method::PromptResult = match rpc_call(
             &handle.rpc,
             session::PROMPT,
@@ -506,8 +533,19 @@ impl Bridge {
         }
     }
 
+    fn cancel_count(&self, id: &str) -> u64 {
+        let cancels = self.cancels.lock().expect("cancels mutex poisoned");
+        cancels.get(id).copied().unwrap_or_default()
+    }
+
     async fn cancel(&self, notification: acp::CancelNotification) -> agent_client_protocol::Result<()> {
         let id = notification.session_id.0.to_string();
+        *self
+            .cancels
+            .lock()
+            .expect("cancels mutex poisoned")
+            .entry(id.clone())
+            .or_default() += 1;
         let handle = { self.sessions.lock().await.get(&id).cloned() };
         if let Some(handle) = handle {
             let _: Value = rpc_call(&handle.rpc, session::CANCEL, json!({"clear_queue": true}), &id).await?;
@@ -562,7 +600,7 @@ impl Bridge {
         if let Some(handle) = self.sessions.lock().await.get(id).cloned() {
             let snapshot: Snapshot = rpc_call(&handle.rpc, session::GET, json!({}), id).await?;
             if replay {
-                replay_history(&handle.rpc, &snapshot, &connection).await?;
+                replay_history(&handle, &snapshot, &connection).await?;
             }
             return Ok((handle, snapshot));
         }
@@ -587,10 +625,14 @@ impl Bridge {
             rpc,
             seq,
             model: Mutex::new(snapshot.state.meta.model.clone()),
+            home: match self.endpoint {
+                Endpoint::Local(_) => std::env::home_dir(),
+                _ => None,
+            },
         });
         self.sessions.lock().await.insert(id.to_owned(), handle.clone());
         if replay {
-            replay_history(&handle.rpc, &snapshot, &connection).await?;
+            replay_history(&handle, &snapshot, &connection).await?;
         }
         tokio::spawn(forward_events(
             id.to_owned(),
@@ -636,8 +678,17 @@ async fn forward_events(
         if notification.method == notification::LAGGED {
             match Live::subscribe(&handle.rpc).await {
                 Ok(fresh) => {
-                    live = fresh;
+                    let old = std::mem::replace(&mut live, fresh);
                     handle.set_model(live.0.state.meta.model.clone());
+                    let caught_up = missed_events(&old.0.state, &live.0.state)
+                        .iter()
+                        .try_for_each(|event| {
+                            forward_event(&connection, &id, event, &live.0, &handle, &client_capabilities)
+                        });
+                    if let Err(error) = caught_up {
+                        eprintln!("rh acp: cannot forward an update: {error}");
+                        break;
+                    }
                     handle.seq.send_replace(live.0.seq);
                 }
                 Err(_) => break,
@@ -650,6 +701,9 @@ async fn forward_events(
         let Ok(envelope) = serde_json::from_value::<EventEnvelope>(notification.params) else {
             continue;
         };
+        if envelope.seq <= live.0.seq {
+            continue;
+        }
         live.apply(&envelope);
         handle.set_model(live.0.state.meta.model.clone());
         if let Err(error) = forward_event(
@@ -672,6 +726,91 @@ async fn forward_events(
     {
         sessions.remove(&id);
     }
+}
+
+/// Events that lead a client from one state to a later one when the real ones were dropped.
+fn missed_events(old: &SessionState, new: &SessionState) -> Vec<Event> {
+    let mut events = Vec::new();
+    if new.meta.title != old.meta.title || new.meta.model != old.meta.model {
+        events.push(Event::SessionUpdated {
+            title: new.meta.title.clone(),
+            model: new.meta.model.clone(),
+            effort: None,
+            model_from_config: None,
+            effort_from_config: None,
+            clear_model: new.meta.model.is_none(),
+            clear_effort: false,
+        });
+    }
+    for run in &new.tools {
+        if old.tool(&run.call_id).is_some_and(|known| known != run) {
+            events.push(Event::ToolStatusChanged {
+                call_id: run.call_id.clone(),
+                status: run.status,
+            });
+        }
+    }
+    let known = |message: &ChatMessage| old.messages.iter().find(|known| known.id == message.id);
+    let first = new
+        .messages
+        .iter()
+        .rposition(|message| known(message).is_some())
+        .unwrap_or(0);
+    for message in new.messages[first..]
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+    {
+        let sent = known(message).map_or(&[][..], |known| &known.blocks);
+        for (index, block) in message.blocks.iter().enumerate() {
+            let (kind, text, sent) = match (block, sent.get(index)) {
+                (Block::Text { text }, Some(Block::Text { text: sent })) => {
+                    (DeltaKind::Text, text, sent.as_str())
+                }
+                (Block::Text { text }, _) => (DeltaKind::Text, text, ""),
+                (Block::Thinking { text, .. }, Some(Block::Thinking { text: sent, .. })) => {
+                    (DeltaKind::Thinking, text, sent.as_str())
+                }
+                (Block::Thinking { text, .. }, _) => (DeltaKind::Thinking, text, ""),
+                (Block::ToolCall { id, .. }, _) => {
+                    if let Some(run) = new.tool(id).filter(|_| old.tool(id).is_none()) {
+                        events.push(Event::ToolStarted { run: run.clone() });
+                    }
+                    continue;
+                }
+                (Block::Image { .. }, _) => continue,
+            };
+            if let Some(rest) = text.strip_prefix(sent).filter(|rest| !rest.is_empty()) {
+                events.push(Event::MessageDelta {
+                    message_id: message.id.clone(),
+                    kind,
+                    text: rest.to_owned(),
+                });
+            }
+        }
+    }
+    for notice in &new.notices {
+        if !old.notices.iter().any(|known| known.id == notice.id) {
+            events.push(Event::Notice {
+                notice: notice.clone(),
+            });
+        }
+    }
+    for approval in &new.approvals {
+        if !old.approvals.contains(approval) {
+            events.push(Event::ApprovalRequested {
+                approval: approval.clone(),
+            });
+        }
+    }
+    for elicitation in &new.elicitations {
+        if !old.elicitations.contains(elicitation) {
+            events.push(Event::ElicitationRequested {
+                elicitation: elicitation.clone(),
+            });
+        }
+    }
+    events.push(Event::CommandsChanged);
+    events
 }
 
 async fn wait_for_seq(handle: &Arc<SessionHandle>, target: u64) {
@@ -932,6 +1071,7 @@ fn forward_event(
     handle: &Arc<SessionHandle>,
     client_capabilities: &Arc<Mutex<acp::ClientCapabilities>>,
 ) -> BridgeResult<()> {
+    let folders = handle.tool_folders(snapshot);
     match event {
         Event::MessageDelta { kind, text, .. } => {
             let update = match kind {
@@ -940,24 +1080,24 @@ fn forward_event(
             };
             notify(connection, id, update)
         }
-        Event::ToolStarted { run } => notify_tool_call(connection, id, run),
+        Event::ToolStarted { run } => notify_tool_call(connection, id, folders, run),
         Event::ToolStatusChanged { call_id, status } => {
             if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, run, Some(*status))
+                notify_tool_update(connection, id, folders, run, Some(*status))
             } else {
                 Ok(())
             }
         }
         Event::ToolOutput { call_id, .. } => {
             if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, run, None)
+                notify_tool_update(connection, id, folders, run, None)
             } else {
                 Ok(())
             }
         }
         Event::ToolFinished { call_id, .. } => {
             if let Some(run) = snapshot.state.tools.iter().find(|run| &run.call_id == call_id) {
-                notify_tool_update(connection, id, run, None)
+                notify_tool_update(connection, id, folders, run, None)
             } else {
                 Ok(())
             }
@@ -1062,27 +1202,41 @@ fn client_supports_notices(client_capabilities: &Arc<Mutex<acp::ClientCapabiliti
 }
 
 async fn replay_history(
-    rpc: &RpcClient,
+    handle: &SessionHandle,
     snapshot: &Snapshot,
     connection: &v1::ConnectionTo<Client>,
 ) -> BridgeResult<()> {
     let id = snapshot.state.meta.id.as_str();
+    let folders = handle.tool_folders(snapshot);
     let mut pages = Vec::new();
     let mut before = snapshot.history_before.clone();
     while let Some(cursor) = before {
-        let page: rholet_protocol::HistoryPage =
-            rpc_call(rpc, session::HISTORY, json!({"before": cursor, "limit": 100}), id).await?;
+        let page: rholet_protocol::HistoryPage = rpc_call(
+            &handle.rpc,
+            session::HISTORY,
+            json!({"before": cursor, "limit": 100}),
+            id,
+        )
+        .await?;
         before = page.next_before.clone();
         pages.push(page);
     }
 
     let mut sent_tools = HashSet::new();
     for page in pages.iter().rev() {
-        replay_messages(connection, id, &page.messages, &page.tools, &mut sent_tools)?;
+        replay_messages(
+            connection,
+            id,
+            folders,
+            &page.messages,
+            &page.tools,
+            &mut sent_tools,
+        )?;
     }
     replay_messages(
         connection,
         id,
+        folders,
         &snapshot.state.messages,
         &snapshot.state.tools,
         &mut sent_tools,
@@ -1100,7 +1254,8 @@ async fn replay_history(
 fn replay_messages(
     connection: &v1::ConnectionTo<Client>,
     session_id: &str,
-    messages: &[rholet_protocol::ChatMessage],
+    folders: ToolFolders<'_>,
+    messages: &[ChatMessage],
     tools: &[ToolRun],
     sent_tools: &mut HashSet<String>,
 ) -> BridgeResult<()> {
@@ -1110,7 +1265,7 @@ fn replay_messages(
                 if sent_tools.insert(id.to_string())
                     && let Some(run) = tools.iter().find(|run| &run.call_id == id)
                 {
-                    notify_tool_call(connection, session_id, run)?;
+                    notify_tool_call(connection, session_id, folders, run)?;
                 }
                 continue;
             }
@@ -1128,7 +1283,7 @@ fn replay_messages(
     }
     for run in tools {
         if !run.status.is_finished() && sent_tools.insert(run.call_id.to_string()) {
-            notify_tool_call(connection, session_id, run)?;
+            notify_tool_call(connection, session_id, folders, run)?;
         }
     }
     Ok(())
@@ -1190,7 +1345,7 @@ fn tool_status(status: &ToolStatus) -> acp::ToolCallStatus {
     }
 }
 
-fn locations(run: &ToolRun) -> Vec<acp::ToolCallLocation> {
+fn locations(run: &ToolRun, folders: ToolFolders<'_>) -> Vec<acp::ToolCallLocation> {
     let input = &run.input;
     let path = input
         .get("path")
@@ -1202,8 +1357,12 @@ fn locations(run: &ToolRun) -> Vec<acp::ToolCallLocation> {
                 .and_then(|_| input.get("root"))
                 .and_then(Value::as_str)
         });
-    path.map(|path| vec![acp::ToolCallLocation::new(path)])
-        .unwrap_or_default()
+    path.and_then(|path| match path.strip_prefix("~/") {
+        Some(rest) => folders.home.map(|home| home.join(rest)),
+        None => Some(Path::new(folders.cwd).join(path).components().collect()),
+    })
+    .map(|path| vec![acp::ToolCallLocation::new(path)])
+    .unwrap_or_default()
 }
 
 fn tool_content(run: &ToolRun) -> Vec<acp::ToolCallContent> {
@@ -1231,13 +1390,18 @@ fn tool_content(run: &ToolRun) -> Vec<acp::ToolCallContent> {
     content
 }
 
-fn notify_tool_call(connection: &v1::ConnectionTo<Client>, id: &str, run: &ToolRun) -> BridgeResult<()> {
+fn notify_tool_call(
+    connection: &v1::ConnectionTo<Client>,
+    id: &str,
+    folders: ToolFolders<'_>,
+    run: &ToolRun,
+) -> BridgeResult<()> {
     let call = acp::ToolCall::new(run.call_id.to_string(), run.title.clone())
         .name(run.name.clone())
         .kind(tool_kind(&run.name, &run.input))
         .status(tool_status(&run.status))
         .content(tool_content(run))
-        .locations(locations(run))
+        .locations(locations(run, folders))
         .raw_input(run.input.clone());
     notify(connection, id, acp::SessionUpdate::ToolCall(call))
 }
@@ -1245,6 +1409,7 @@ fn notify_tool_call(connection: &v1::ConnectionTo<Client>, id: &str, run: &ToolR
 fn notify_tool_update(
     connection: &v1::ConnectionTo<Client>,
     id: &str,
+    folders: ToolFolders<'_>,
     run: &ToolRun,
     status: Option<ToolStatus>,
 ) -> BridgeResult<()> {
@@ -1253,7 +1418,7 @@ fn notify_tool_update(
         .name(run.name.clone())
         .kind(tool_kind(&run.name, &run.input))
         .content(tool_content(run))
-        .locations(locations(run))
+        .locations(locations(run, folders))
         .raw_input(run.input.clone());
     let status = status.unwrap_or(run.status);
     fields = fields.status(tool_status(&status));

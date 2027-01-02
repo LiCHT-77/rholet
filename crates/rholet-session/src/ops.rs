@@ -217,7 +217,6 @@ impl HostOps for Session {
                         rpc,
                         notifications: Arc::new(tokio::sync::Mutex::new(notifications)),
                     };
-                    // Never used twice, so that a closed connection cannot reach the one that came after.
                     static NEXT: AtomicU32 = AtomicU32::new(1);
                     let rid = NEXT.fetch_add(1, Ordering::Relaxed);
                     self.connections.lock().unwrap().insert(rid, connection);

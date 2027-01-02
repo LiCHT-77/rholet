@@ -58,7 +58,6 @@ async fn relay(session: &mut SessionConnection, to: &mpsc::UnboundedSender<Messa
             Some(Update::Event(event)) => to.send(Message::Event(*event))?,
             Some(Update::Lagged) => match Live::subscribe(&session.rpc).await {
                 Ok(live) => to.send(Message::Snapshot(Box::new(live.0), session.rpc.clone()))?,
-                // The notice that the session closed may be queued behind this one.
                 Err(e) if e.code == ErrorObject::DISCONNECTED => {}
                 Err(e) => return Err(e.into()),
             },
@@ -566,7 +565,6 @@ mod tests {
             Some(true),
             Some(true),
         );
-        // The session is recorded before its process, here /bin/false, fails to start.
         assert!(matches!(inbox.recv().await, Some(Message::CreateFailed(_))));
         let id = Index::open(&machine.paths).unwrap().resolve("0").unwrap();
         let (_, events) = Journal::open(&machine.paths.journal_file(&id)).unwrap();
