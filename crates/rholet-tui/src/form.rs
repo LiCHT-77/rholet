@@ -34,6 +34,91 @@ pub enum Control {
     },
 }
 
+impl Control {
+    /// Returns whether the key means something to the control.
+    fn key(&mut self, key: KeyEvent) -> bool {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match self {
+            Control::Text { editor, .. } => editor.key(key),
+            _ if control && matches!(key.code, KeyCode::Char(_)) => false,
+            Control::Boolean { value } => boolean_key(key.code, value),
+            Control::Select {
+                options,
+                cursor,
+                selected,
+            } => select_key(key.code, options.len(), cursor, selected),
+            Control::MultiSelect {
+                options,
+                cursor,
+                selected,
+            } => multi_select_key(key.code, options.len(), cursor, selected),
+        }
+    }
+}
+
+fn boolean_key(code: KeyCode, value: &mut Option<bool>) -> bool {
+    match code {
+        KeyCode::Left | KeyCode::Char('h') => *value = Some(false),
+        KeyCode::Right | KeyCode::Char('l') => *value = Some(true),
+        KeyCode::Char(' ') => *value = Some(!value.unwrap_or(false)),
+        KeyCode::Char('y') => *value = Some(true),
+        KeyCode::Char('n') => *value = Some(false),
+        _ => return false,
+    }
+    true
+}
+
+fn select_key(code: KeyCode, options: usize, cursor: &mut usize, selected: &mut Option<usize>) -> bool {
+    match code {
+        KeyCode::Left => *cursor = cursor.saturating_sub(1),
+        KeyCode::Right => *cursor = (*cursor + 1).min(options.saturating_sub(1)),
+        KeyCode::Char(' ') => {
+            *selected = if *selected == Some(*cursor) {
+                None
+            } else {
+                Some(*cursor)
+            };
+        }
+        KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+            let index = c.to_digit(10).unwrap() as usize - 1;
+            if index < options {
+                *cursor = index;
+                *selected = Some(index);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn multi_select_key(
+    code: KeyCode,
+    options: usize,
+    cursor: &mut usize,
+    selected: &mut BTreeSet<usize>,
+) -> bool {
+    match code {
+        KeyCode::Left => *cursor = cursor.saturating_sub(1),
+        KeyCode::Right => *cursor = (*cursor + 1).min(options.saturating_sub(1)),
+        KeyCode::Char(' ') => {
+            if !selected.insert(*cursor) {
+                selected.remove(cursor);
+            }
+        }
+        KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+            let index = c.to_digit(10).unwrap() as usize - 1;
+            if index < options {
+                *cursor = index;
+                if !selected.insert(index) {
+                    selected.remove(&index);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TextKind {
     String,
@@ -266,7 +351,6 @@ impl Form {
     }
 
     pub fn key(&mut self, key: KeyEvent) -> FormKey {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => return FormKey::Cancel,
             KeyCode::Tab | KeyCode::Down => {
@@ -297,143 +381,13 @@ impl Form {
         let Some(field) = self.fields.get_mut(self.focus) else {
             return FormKey::Ignored;
         };
-        match &mut field.control {
-            Control::Text { editor, .. } => match key.code {
-                KeyCode::Enter if key.modifiers.is_empty() => FormKey::Submit,
-                KeyCode::Char(c) if control => {
-                    match c {
-                        'a' => editor.home(),
-                        'e' => editor.end(),
-                        'b' => editor.left(),
-                        'f' => editor.right(),
-                        'd' => editor.delete(),
-                        'h' => editor.backspace(),
-                        'w' => editor.delete_word(),
-                        'u' => editor.delete_to_line_start(),
-                        'k' => editor.delete_to_line_end(),
-                        _ => return FormKey::Ignored,
-                    }
-                    FormKey::Handled
-                }
-                KeyCode::Char(c) => {
-                    editor.insert(c.encode_utf8(&mut [0; 4]));
-                    FormKey::Handled
-                }
-                KeyCode::Backspace => {
-                    editor.backspace();
-                    FormKey::Handled
-                }
-                KeyCode::Delete => {
-                    editor.delete();
-                    FormKey::Handled
-                }
-                KeyCode::Left => {
-                    editor.left();
-                    FormKey::Handled
-                }
-                KeyCode::Right => {
-                    editor.right();
-                    FormKey::Handled
-                }
-                KeyCode::Home => {
-                    editor.home();
-                    FormKey::Handled
-                }
-                KeyCode::End => {
-                    editor.end();
-                    FormKey::Handled
-                }
-                _ => FormKey::Ignored,
-            },
-            _ if control && matches!(key.code, KeyCode::Char(_)) => FormKey::Ignored,
-            Control::Boolean { value } => match key.code {
-                KeyCode::Enter if key.modifiers.is_empty() => FormKey::Submit,
-                KeyCode::Left | KeyCode::Char('h') => {
-                    *value = Some(false);
-                    FormKey::Handled
-                }
-                KeyCode::Right | KeyCode::Char('l') => {
-                    *value = Some(true);
-                    FormKey::Handled
-                }
-                KeyCode::Char(' ') => {
-                    *value = Some(!value.unwrap_or(false));
-                    FormKey::Handled
-                }
-                KeyCode::Char('y') => {
-                    *value = Some(true);
-                    FormKey::Handled
-                }
-                KeyCode::Char('n') => {
-                    *value = Some(false);
-                    FormKey::Handled
-                }
-                _ => FormKey::Ignored,
-            },
-            Control::Select {
-                options,
-                cursor,
-                selected,
-            } => match key.code {
-                KeyCode::Enter if key.modifiers.is_empty() => FormKey::Submit,
-                KeyCode::Left => {
-                    *cursor = cursor.saturating_sub(1);
-                    FormKey::Handled
-                }
-                KeyCode::Right => {
-                    *cursor = (*cursor + 1).min(options.len().saturating_sub(1));
-                    FormKey::Handled
-                }
-                KeyCode::Char(' ') => {
-                    *selected = if *selected == Some(*cursor) {
-                        None
-                    } else {
-                        Some(*cursor)
-                    };
-                    FormKey::Handled
-                }
-                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-                    let index = c.to_digit(10).unwrap() as usize - 1;
-                    if index < options.len() {
-                        *cursor = index;
-                        *selected = Some(index);
-                    }
-                    FormKey::Handled
-                }
-                _ => FormKey::Ignored,
-            },
-            Control::MultiSelect {
-                options,
-                cursor,
-                selected,
-            } => match key.code {
-                KeyCode::Enter if key.modifiers.is_empty() => FormKey::Submit,
-                KeyCode::Left => {
-                    *cursor = cursor.saturating_sub(1);
-                    FormKey::Handled
-                }
-                KeyCode::Right => {
-                    *cursor = (*cursor + 1).min(options.len().saturating_sub(1));
-                    FormKey::Handled
-                }
-                KeyCode::Char(' ') => {
-                    if !selected.insert(*cursor) {
-                        selected.remove(cursor);
-                    }
-                    FormKey::Handled
-                }
-                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-                    let index = c.to_digit(10).unwrap() as usize - 1;
-                    if index < options.len() {
-                        *cursor = index;
-                        if !selected.insert(index) {
-                            selected.remove(&index);
-                        }
-                    }
-                    FormKey::Handled
-                }
-                _ => FormKey::Ignored,
-            },
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            return FormKey::Submit;
+        }
+        if field.control.key(key) {
+            FormKey::Handled
+        } else {
+            FormKey::Ignored
         }
     }
 
