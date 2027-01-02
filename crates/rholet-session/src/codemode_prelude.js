@@ -113,7 +113,13 @@
 			Object.freeze(object);
 		}
 	})();
-	const stringify = JSON.stringify;
+	const toJson = JSON.stringify;
+	// The host reads UTF-8, which has no lone surrogates. JSON.stringify writes them as escapes.
+	const stringify = (value) => {
+		const json = toJson(value);
+		if (json === undefined || !/\\ud[89a-f]/.test(json)) return json;
+		return json.replace(/\\(?:ud[89a-f][0-9a-f]{2}|.)/g, (escape) => (escape.length === 6 ? "\\ufffd" : escape));
+	};
 	const parse = JSON.parse;
 	const promiseThen = Promise.prototype.then;
 	const ErrorCtor = Error;
@@ -366,9 +372,24 @@
 	const STORE_HINT =
 		"store() is for small state such as IDs or summaries. Show images with image(), keep large data in variables, or write it to a file with a tool.";
 
+	function wellFormed(text) {
+		for (let index = 0; index < text.length; index++) {
+			const code = text.charCodeAt(index);
+			if (code >= 0xd800 && code <= 0xdbff) {
+				const next = text.charCodeAt(index + 1);
+				if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+				index++;
+			} else if (code >= 0xdc00 && code <= 0xdfff) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	function checkKey(name, key) {
 		if (typeof key !== "string") throw new TypeError(name + "() key must be a string");
 		if (key.length === 0) throw new TypeError(name + "() key must not be empty");
+		if (!wellFormed(key)) throw new TypeError(name + "() key must be well-formed Unicode");
 	}
 
 	function store(key, value) {
@@ -427,8 +448,9 @@
 
 	// Past the output limits the script fails: done() reports the error, so catching it does not
 	// resume output, and the host ends the script.
-	function output(kind, data, mimeType) {
+	function output(kind, value, mimeType) {
 		if (finished) return;
+		const data = value.toWellFormed();
 		outputChars += data.length;
 		outputItems++;
 		if (outputChars > 16777216 || outputItems > 100000) {
@@ -505,7 +527,9 @@
 		// resent on every later turn. Line breaks from wrapped base64 are dropped. The declared type
 		// is ignored in favor of the detected one, as providers also reject mismatches.
 		const data = url.slice(comma + 1).replace(/\s+/g, "");
-		if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+		const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+		// A repeated class would keep a backtracking state for every character of the image.
+		if (data.length % 4 !== 0 || /[^A-Za-z0-9+/]/.test(data.slice(0, data.length - padding))) {
 			throw new TypeErrorCtor("invalid image output. The image data is not valid base64 (truncated or corrupted?)");
 		}
 		const head = data.slice(0, 16);

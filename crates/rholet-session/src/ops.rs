@@ -19,7 +19,13 @@ use rholet_protocol::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 const OUTPUT_INTERVAL: Duration = Duration::from_millis(40);
@@ -211,9 +217,10 @@ impl HostOps for Session {
                         rpc,
                         notifications: Arc::new(tokio::sync::Mutex::new(notifications)),
                     };
-                    let mut open = self.connections.lock().unwrap();
-                    let rid = open.keys().max().map_or(1, |id| id + 1);
-                    open.insert(rid, connection);
+                    // Never used twice, so that a closed connection cannot reach the one that came after.
+                    static NEXT: AtomicU32 = AtomicU32::new(1);
+                    let rid = NEXT.fetch_add(1, Ordering::Relaxed);
+                    self.connections.lock().unwrap().insert(rid, connection);
                     Ok(rid.into())
                 }
                 "sessions.call" => {
@@ -275,8 +282,11 @@ impl HostOps for Session {
                     .lock()
                     .unwrap()
                     .remove(plugin, args["id"].as_u64().unwrap_or_default() as u32);
-                if removed.is_some_and(|entry| entry.offer.kind == Kind::Command) {
-                    let _ = self.hub.commit(Event::CommandsChanged);
+                if let Some(entry) = removed {
+                    self.close_event_lane(&entry);
+                    if entry.offer.kind == Kind::Command {
+                        let _ = self.hub.commit(Event::CommandsChanged);
+                    }
                 }
             }
             "messages" => return Ok(json!(self.hub.read(|s| s.model_messages()))),

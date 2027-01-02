@@ -1,7 +1,7 @@
 use crate::{session::Session, tools::ToolCall};
 use rholet_plugin::{PluginError, host::OpResult};
 use rholet_protocol::{Block, CallId};
-use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value as JsValue};
+use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value as JsValue, context::EvalOptions};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -25,6 +25,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 const CHARS_PER_TOKEN: usize = 4;
 const WAIT_SLICE: Duration = Duration::from_millis(20);
 const MAX_TIMEOUT_MS: u64 = i32::MAX as u64;
+const MAX_FIELDS: usize = 12;
+const ANY_OBJECT: &str = "Record<string, unknown>";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,14 +114,14 @@ fn js_error_text(value: &JsValue) -> String {
             let value = object.get::<_, JsValue>(key).ok()?;
             js_string(&value).ok().flatten()
         };
-        if let Some(stack) = read("stack").filter(|stack| !stack.trim().is_empty()) {
-            return stack;
+        let mut text = read("name").unwrap_or_else(|| "Error".into());
+        for (separator, key) in [(": ", "message"), ("\n", "stack")] {
+            if let Some(part) = read(key).filter(|part| !part.trim().is_empty()) {
+                text.push_str(separator);
+                text.push_str(part.trim_end());
+            }
         }
-        let name = read("name").unwrap_or_else(|| "Error".into());
-        if let Some(message) = read("message").filter(|message| !message.trim().is_empty()) {
-            return format!("{name}: {message}");
-        }
-        return name;
+        return text;
     }
     "a queued job threw an exception".into()
 }
@@ -200,11 +202,13 @@ fn comparable(name: &str) -> String {
 }
 
 fn first_sentence(text: &str) -> &str {
-    let end = text
-        .find(['.', '!', '?', '\n'])
-        .map(|index| index + 1)
-        .unwrap_or(text.len());
-    text[..end].trim()
+    let line = text.trim_start().lines().next().unwrap_or_default();
+    let end = line
+        .match_indices(['.', '!', '?'])
+        .map(|(index, _)| index + 1)
+        .find(|&end| line[end..].starts_with(char::is_whitespace))
+        .unwrap_or(line.len());
+    line[..end].trim()
 }
 
 fn resolve_ref<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Value {
@@ -217,11 +221,10 @@ fn resolve_ref<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Valu
     let Some(path) = reference.strip_prefix('#') else {
         return schema;
     };
-    let mut current = root;
-    for part in path.split('/').filter(|part| !part.is_empty()) {
-        current = &current[part.replace("~1", "/").replace("~0", "~")];
+    match root.pointer(path) {
+        Some(found) => resolve_ref(found, root, depth + 1),
+        None => schema,
     }
-    resolve_ref(current, root, depth + 1)
 }
 
 fn ts_type(schema: &Value, root: &Value, depth: usize) -> String {
@@ -229,57 +232,125 @@ fn ts_type(schema: &Value, root: &Value, depth: usize) -> String {
         return "unknown".into();
     }
     let schema = resolve_ref(schema, root, 0);
+    if let Some(value) = schema.get("const") {
+        return value.to_string();
+    }
     if let Some(values) = schema["enum"].as_array() {
         return values
             .iter()
-            .map(|value| match value {
-                Value::String(text) => json!(text).to_string(),
-                other => other.to_string(),
-            })
+            .map(Value::to_string)
             .collect::<Vec<_>>()
             .join(" | ");
     }
+    let known = |ts: &String| ts != "unknown";
+    let variants = |key: &str| -> Vec<String> {
+        let variants = schema[key].as_array().into_iter().flatten();
+        variants
+            .map(|variant| ts_type(variant, root, depth + 1))
+            .collect()
+    };
+    let mut parts = variants("allOf");
     for union in ["anyOf", "oneOf"] {
-        if let Some(variants) = schema[union].as_array() {
-            return variants
-                .iter()
-                .map(|variant| ts_type(variant, root, depth + 1))
+        let variants = variants(union);
+        if variants.iter().all(known) {
+            parts.push(variants.join(" | "));
+        }
+    }
+    parts.retain(|part| !part.is_empty() && known(part));
+    let plain = ts_plain_type(schema, root, depth);
+    if known(&plain) && (parts.is_empty() || plain != ANY_OBJECT) {
+        parts.insert(0, plain);
+    }
+    match parts.len() {
+        0 => "unknown".into(),
+        1 => parts.remove(0),
+        _ => parts
+            .iter()
+            .map(|part| ts_group(part))
+            .collect::<Vec<_>>()
+            .join(" & "),
+    }
+}
+
+fn ts_group(ts: &str) -> String {
+    if ts.contains(" | ") || ts.contains(" & ") {
+        format!("({ts})")
+    } else {
+        ts.into()
+    }
+}
+
+fn ts_plain_type(schema: &Value, root: &Value, depth: usize) -> String {
+    let kind = match &schema["type"] {
+        Value::Array(kinds) => {
+            let kinds = kinds.iter().filter_map(Value::as_str);
+            return kinds
+                .map(|kind| ts_type_of_kind(kind, schema, root, depth))
                 .collect::<Vec<_>>()
                 .join(" | ");
         }
-    }
-    match schema["type"].as_str() {
-        Some("string") => "string".into(),
-        Some("number") | Some("integer") => "number".into(),
-        Some("boolean") => "boolean".into(),
-        Some("null") => "null".into(),
-        Some("array") => format!("{}[]", ts_type(&schema["items"], root, depth + 1)),
-        Some("object") => {
+        Value::String(kind) => kind.as_str(),
+        _ if schema["properties"].is_object() => "object",
+        _ if schema["items"].is_object() => "array",
+        _ => "",
+    };
+    ts_type_of_kind(kind, schema, root, depth)
+}
+
+fn ts_type_of_kind(kind: &str, schema: &Value, root: &Value, depth: usize) -> String {
+    match kind {
+        "string" | "boolean" | "null" => kind.into(),
+        "number" | "integer" => "number".into(),
+        "array" => format!("{}[]", ts_group(&ts_type(&schema["items"], root, depth + 1))),
+        "object" => {
+            let Some(properties) = schema["properties"]
+                .as_object()
+                .filter(|properties| !properties.is_empty())
+            else {
+                return ANY_OBJECT.into();
+            };
+            let required: HashSet<&str> = schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut room = MAX_FIELDS.saturating_sub(required.len());
+            let mut omitted = Vec::new();
             let mut fields = Vec::new();
-            if let Some(properties) = schema["properties"].as_object() {
-                let required: HashSet<&str> = schema["required"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                for (name, property) in properties.iter().take(12) {
-                    let optional = if required.contains(name.as_str()) { "" } else { "?" };
-                    let comment = property["description"]
-                        .as_str()
-                        .map(|text| format!(" /* {} */", first_sentence(text).replace("*/", "* /")))
-                        .unwrap_or_default();
-                    fields.push(format!(
-                        "{name}{optional}: {}{comment}",
-                        ts_type(property, root, depth + 1)
-                    ));
+            for (name, property) in properties {
+                let is_required = required.contains(name.as_str());
+                if !is_required && room == 0 {
+                    omitted.push(name.as_str());
+                    continue;
                 }
+                if !is_required {
+                    room -= 1;
+                }
+                let optional = if is_required { "" } else { "?" };
+                let key = if identifier(name) == *name {
+                    name.clone()
+                } else {
+                    json!(name).to_string()
+                };
+                let comment = property["description"]
+                    .as_str()
+                    .map(|text| format!(" /* {} */", first_sentence(text).replace("*/", "* /")))
+                    .unwrap_or_default();
+                fields.push(format!(
+                    "{key}{optional}: {}{comment}",
+                    ts_type(property, root, depth + 1)
+                ));
             }
-            if fields.is_empty() {
-                "Record<string, unknown>".into()
+            let omitted = if omitted.is_empty() {
+                String::new()
             } else {
-                format!("{{ {} }}", fields.join("; "))
-            }
+                format!(
+                    " /* also optional: {} */",
+                    omitted.join(", ").replace("*/", "* /")
+                )
+            };
+            format!("{{ {}{omitted} }}", fields.join("; "))
         }
         _ => "unknown".into(),
     }
@@ -293,7 +364,7 @@ fn declaration(tool: &CodemodeTool, full: bool) -> String {
     };
     let input = ts_type(&tool.parameters, &tool.parameters, 0);
     format!(
-        "{}{}declare function {}(input: {}): Promise<unknown>;",
+        "{}{}{}(input: {}): Promise<unknown>;",
         if description.is_empty() {
             String::new()
         } else {
@@ -304,7 +375,11 @@ fn declaration(tool: &CodemodeTool, full: bool) -> String {
         } else {
             format!("// tool name: {}\n", tool.name)
         },
-        tool.js_name,
+        if identifier(&tool.js_name) == tool.js_name {
+            format!("declare function {}", tool.js_name)
+        } else {
+            format!("tools[{}]", json!(tool.js_name))
+        },
         input
     )
 }
@@ -332,14 +407,64 @@ fn search_score(query: &str, text: &str) -> usize {
     score
 }
 
-fn search_tools(tools: &[CodemodeTool], query: &str, limit: usize, namespace: Option<&str>) -> Vec<Value> {
-    let mut scored: Vec<_> = tools
+fn tools_in_namespace<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a CodemodeTool> {
+    tools
+        .iter()
+        .filter(|tool| namespace_of(&tool.name).is_some_and(|found| found == namespace))
+        .collect()
+}
+
+fn unique_namespace(tools: &[CodemodeTool], matches: impl Fn(&str) -> bool) -> Option<String> {
+    let mut namespaces = HashSet::new();
+    for found in tools.iter().filter_map(|tool| namespace_of(&tool.name)) {
+        if matches(&found) {
+            namespaces.insert(found);
+        }
+    }
+    if namespaces.len() == 1 {
+        namespaces.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn namespace_tools<'a>(tools: &'a [CodemodeTool], namespace: &str) -> Vec<&'a CodemodeTool> {
+    let exact = tools_in_namespace(tools, namespace);
+    if !exact.is_empty() {
+        return exact;
+    }
+    if namespace
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp__"))
+    {
+        let folded = namespace.to_lowercase();
+        if let Some(found) = unique_namespace(tools, |name| name.to_lowercase() == folded) {
+            return tools_in_namespace(tools, &found);
+        }
+        let wanted = comparable(namespace);
+        if let Some(found) = unique_namespace(tools, |name| comparable(name) == wanted) {
+            return tools_in_namespace(tools, &found);
+        }
+        return Vec::new();
+    }
+    let wanted = comparable(namespace);
+    tools
         .iter()
         .filter(|tool| {
-            namespace.is_none_or(|namespace| {
-                namespace_of(&tool.name).is_some_and(|found| comparable(&found) == comparable(namespace))
+            namespace_of(&tool.name).is_some_and(|found| {
+                comparable(&found) == wanted || comparable(found.trim_start_matches("mcp__")) == wanted
             })
         })
+        .collect()
+}
+
+fn search_tools(tools: &[CodemodeTool], query: &str, limit: usize, namespace: Option<&str>) -> Vec<Value> {
+    let selected: Vec<_> = match namespace {
+        Some(namespace) => namespace_tools(tools, namespace),
+        None => tools.iter().collect(),
+    };
+    let mut scored: Vec<_> = selected
+        .into_iter()
         .map(|tool| {
             (
                 search_score(query, &format!("{} {}", tool.name, tool.description)),
@@ -357,10 +482,8 @@ fn search_tools(tools: &[CodemodeTool], query: &str, limit: usize, namespace: Op
 }
 
 fn find_tool<'a>(tools: &'a [CodemodeTool], name: &str) -> Option<&'a CodemodeTool> {
-    if let Some(tool) = tools
-        .iter()
-        .find(|tool| tool.js_name == name || tool.name == name)
-    {
+    let exact = tools.iter().find(|tool| tool.name == name);
+    if let Some(tool) = exact.or_else(|| tools.iter().find(|tool| tool.js_name == name)) {
         return Some(tool);
     }
     let wanted = comparable(name);
@@ -372,15 +495,7 @@ fn find_tool<'a>(tools: &'a [CodemodeTool], name: &str) -> Option<&'a CodemodeTo
 }
 
 fn namespace_answer(tools: &[CodemodeTool], namespace: &str) -> Option<String> {
-    let wanted = comparable(namespace);
-    let found: Vec<_> = tools
-        .iter()
-        .filter(|tool| {
-            namespace_of(&tool.name).is_some_and(|name| {
-                comparable(&name) == wanted || comparable(name.trim_start_matches("mcp__")) == wanted
-            })
-        })
-        .collect();
+    let found = namespace_tools(tools, namespace);
     if found.is_empty() {
         return None;
     }
@@ -505,15 +620,8 @@ fn execute_global(name: &str, args_json: Option<&str>, tools: &[CodemodeTool]) -
         }
         "describeNamespace" => {
             let name = args.first().and_then(Value::as_str).unwrap_or_default();
-            let wanted = comparable(name);
-            let members: Vec<Value> = tools
-                .iter()
-                .filter(|tool| {
-                    namespace_of(&tool.name).is_some_and(|namespace| {
-                        comparable(&namespace) == wanted
-                            || comparable(namespace.trim_start_matches("mcp__")) == wanted
-                    })
-                })
+            let members: Vec<Value> = namespace_tools(tools, name)
+                .into_iter()
                 .map(|tool| Value::String(tool.js_name.clone()))
                 .collect();
             Ok(if members.is_empty() {
@@ -615,13 +723,14 @@ fn content_error(content: &[Block]) -> String {
 }
 
 fn truncate_middle(text: &mut String, max_chars: usize) {
-    if text.chars().count() <= max_chars {
+    let total = text.chars().count();
+    if total <= max_chars {
         return;
     }
-    let omitted = text.chars().count() - max_chars;
     let keep = max_chars.saturating_sub(80) / 2;
+    let omitted = total - 2 * keep;
     let head: String = text.chars().take(keep).collect();
-    let tail: String = text.chars().skip(text.chars().count() - keep).collect();
+    let tail: String = text.chars().skip(total - keep).collect();
     *text = format!("{head}\n(... {omitted} characters omitted ...)\n{tail}");
 }
 
@@ -778,7 +887,7 @@ fn apply_store_writes(session: &Session, plugin: &str, done: Option<&Done>) -> O
 }
 
 fn parse_tools(value: Value) -> Vec<CodemodeTool> {
-    value
+    let mut tools: Vec<_> = value
         .as_array()
         .into_iter()
         .flatten()
@@ -793,7 +902,14 @@ fn parse_tools(value: Value) -> Vec<CodemodeTool> {
                 parallel: tool["parallel"].as_bool().unwrap_or(false),
             }
         })
-        .collect()
+        .collect();
+    let mut taken: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+    for tool in &mut tools {
+        if tool.js_name != tool.name && !taken.insert(tool.js_name.clone()) {
+            tool.js_name.clone_from(&tool.name);
+        }
+    }
+    tools
 }
 
 async fn acquire_tool_gate(
@@ -851,6 +967,16 @@ struct WorkerConfig {
     timeout: Duration,
 }
 
+fn printed(events: &RefCell<Vec<VmEvent>>) -> Vec<OutputItem> {
+    let events = events.take().into_iter();
+    events
+        .filter_map(|event| match event {
+            VmEvent::Output(item) => Some(item),
+            _ => None,
+        })
+        .collect()
+}
+
 fn run_worker(config: WorkerConfig) -> WorkerOutcome {
     let WorkerConfig {
         code,
@@ -891,7 +1017,12 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
         let events = Rc::new(RefCell::new(Vec::new()));
         let inner = (|| -> Result<(Function, Function, Function), String> {
             let bridge = install_bridge(&ctx, events.clone()).map_err(error_text)?;
-            let prelude: Function = ctx.eval(PRELUDE).catch(&ctx).map_err(error_text)?;
+            let mut options = EvalOptions::default();
+            options.filename = Some("codemode-prelude.js".into());
+            let prelude: Function = ctx
+                .eval_with_options(PRELUDE, options)
+                .catch(&ctx)
+                .map_err(error_text)?;
             let api: Object = prelude
                 .call((bridge, tools_json, globals_json, store_json, "[]"))
                 .catch(&ctx)
@@ -926,6 +1057,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
             }
         };
         if let Err(error) = run.call::<_, ()>((user,)).catch(&ctx) {
+            output.extend(printed(&events));
             return WorkerOutcome {
                 done: None,
                 error: Some(limit.explain(error_text(error))),
@@ -1044,6 +1176,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
                 }
             }
         }
+        output.extend(printed(&events));
         WorkerOutcome {
             done,
             error: engine_error,
@@ -1203,4 +1336,255 @@ pub async fn run(session: Arc<Session>, plugin: String, args: Value) -> OpResult
         .ok_or_else(|| PluginError::new("script must be a string"))?
         .to_owned();
     execute(session, plugin, script).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, description: &str) -> Value {
+        json!({"name": name, "description": description, "parameters": {"type": "object"}})
+    }
+
+    fn ts(schema: Value) -> String {
+        ts_type(&schema, &schema, 0)
+    }
+
+    fn run_script(code: &str, timeout: Duration) -> WorkerOutcome {
+        let (calls, _requests) = mpsc::unbounded_channel();
+        run_worker(WorkerConfig {
+            code: code.into(),
+            tools: Vec::new(),
+            tools_json: "[]".into(),
+            globals_json: "[]".into(),
+            store_json: "{}".into(),
+            calls,
+            cancel: CancellationToken::new(),
+            timeout,
+        })
+    }
+
+    fn shown(outcome: WorkerOutcome) -> String {
+        let result = format_result(outcome, 40_000);
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn signatures_are_valid_typescript() {
+        let choice = json!({"anyOf": [{"type": "string"}, {"type": "number"}]});
+        assert_eq!(
+            ts(json!({"type": "array", "items": choice})),
+            "(string | number)[]"
+        );
+        assert_eq!(
+            ts(
+                json!({"type": "object", "properties": {"Content-Type": {"type": "string"}, "ok": {"type": "boolean"}}})
+            ),
+            r#"{ "Content-Type"?: string; ok?: boolean }"#
+        );
+    }
+
+    #[test]
+    fn signatures_understand_the_schemas_that_servers_send() {
+        assert_eq!(ts(json!({"type": ["string", "null"]})), "string | null");
+        assert_eq!(ts(json!({"const": "fast"})), r#""fast""#);
+        assert_eq!(
+            ts(json!({"properties": {"id": {"type": "string"}}, "required": ["id"]})),
+            "{ id: string }"
+        );
+        assert_eq!(
+            ts(json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
+                "anyOf": [{"required": ["id"]}, {"required": ["name"]}],
+            })),
+            "{ id?: string; name?: string }"
+        );
+        assert_eq!(
+            ts(json!({
+                "$defs": {"Port": {"type": "integer"}},
+                "allOf": [{"$ref": "#/$defs/Port"}],
+            })),
+            "number"
+        );
+        assert_eq!(
+            ts(json!({"type": "object", "properties": {
+                "from": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "to": {"$ref": "#/properties/from/anyOf/0"},
+            }})),
+            "{ from?: string | null; to?: string }"
+        );
+    }
+
+    #[test]
+    fn signatures_never_leave_out_a_required_field() {
+        let mut properties = Map::new();
+        for letter in 'a'..='m' {
+            properties.insert(letter.to_string(), json!({"type": "string"}));
+        }
+        properties.insert("target".into(), json!({"type": "string"}));
+        let signature = ts(json!({"type": "object", "properties": properties, "required": ["target"]}));
+        assert!(signature.contains("; target: string"), "{signature}");
+        assert!(signature.contains("/* also optional: l, m */"), "{signature}");
+    }
+
+    #[test]
+    fn summaries_end_at_a_sentence_and_not_inside_a_word() {
+        assert_eq!(
+            first_sentence("\nReads config.json in v1.2 format. Then more."),
+            "Reads config.json in v1.2 format."
+        );
+        assert_eq!(first_sentence("First line\nsecond"), "First line");
+    }
+
+    #[test]
+    fn a_search_takes_a_namespace_with_or_without_its_prefix() {
+        let tools = parse_tools(json!([tool("mcp__docs__search", "Searches the docs")]));
+        for namespace in ["docs", "mcp__docs"] {
+            let answer = api_answer(&tools, &[json!({"query": "search", "namespace": namespace})]).unwrap();
+            assert!(
+                answer
+                    .as_str()
+                    .unwrap()
+                    .contains("declare function mcp__docs__search"),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn colliding_tools_are_described_by_the_names_that_call_them() {
+        let tools = parse_tools(json!([tool("a-b", "The hyphen"), tool("a_b", "The exact")]));
+        assert_eq!(
+            api_answer(&tools, &[json!("a_b")]).unwrap(),
+            json!("The exact\n\ndeclare function a_b(input: Record<string, unknown>): Promise<unknown>;")
+        );
+        assert_eq!(
+            api_answer(&tools, &[json!("a-b")]).unwrap(),
+            json!("The hyphen\n\ntools[\"a-b\"](input: Record<string, unknown>): Promise<unknown>;")
+        );
+    }
+
+    #[test]
+    fn truncation_counts_every_character_it_removes() {
+        let mut text = "あ".repeat(1000);
+        truncate_middle(&mut text, 100);
+        assert_eq!(
+            text,
+            "ああああああああああ\n(... 980 characters omitted ...)\nああああああああああ"
+        );
+    }
+
+    #[test]
+    fn half_an_emoji_does_not_lose_the_result() {
+        let minute = Duration::from_secs(60);
+        assert!(shown(run_script("return '😀'.slice(0, 1) + 'ok'", minute)).ends_with("\n\u{fffd}ok"));
+        assert!(shown(run_script("text('😀'.slice(0, 1) + 'ok')", minute)).ends_with("\n\u{fffd}ok"));
+        assert!(shown(run_script(r"return ['\\ud83d']", minute)).ends_with(r#"["\\ud83d"]"#));
+        let outcome = run_script("store('key', '😀'.slice(0, 1))", minute);
+        assert_eq!(
+            outcome.done.unwrap().writes.unwrap(),
+            r#"[["key","\"\\ufffd\""]]"#
+        );
+    }
+
+    #[test]
+    fn a_script_that_times_out_keeps_what_it_printed() {
+        for code in [
+            "text('progress'); while (true) {}",
+            "await null; text('progress'); while (true) {}",
+            "text('progress'); while (true) await null",
+        ] {
+            let answer = shown(run_script(code, Duration::from_millis(500)));
+            assert!(
+                answer.ends_with("\nScript error: the script timed out after 500 ms\nprogress"),
+                "{code}: {answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_show_only_the_frames_of_the_script() {
+        let answer = shown(run_script("throw new Error('broken')", Duration::from_secs(60)));
+        assert!(answer.contains("Error: broken\n    at <anonymous>"), "{answer}");
+        assert!(!answer.contains("at run"), "{answer}");
+    }
+
+    #[test]
+    fn large_images_fit_into_the_memory_of_a_script() {
+        let code = "image('data:image/png;base64,iVBORw0KGg' + 'A'.repeat(4 * 1024 * 1024 - 2))";
+        let result = format_result(run_script(code, Duration::from_secs(60)), 40_000);
+        assert_eq!(result["is_error"], false, "{}", result["content"][0]);
+        assert_eq!(result["content"][1]["media_type"], "image/png");
+    }
+
+    fn namespace_tool(name: &str) -> CodemodeTool {
+        CodemodeTool {
+            name: name.into(),
+            js_name: identifier(name),
+            description: "lookup".into(),
+            parameters: json!({"type": "object"}),
+            parallel: true,
+        }
+    }
+
+    #[test]
+    fn exact_namespace_wins_over_another_servers_normalized_name() {
+        let tools = [
+            namespace_tool("mcp__docs__lookup"),
+            namespace_tool("mcp__mcp-docs__lookup"),
+        ];
+
+        let found = namespace_tools(&tools, "mcp__docs");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs__lookup");
+        let results = search_tools(&tools, "lookup", 6, Some("mcp__docs"));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["name"], "mcp__docs__lookup");
+        let found = namespace_tools(&tools, "MCP__DOCS");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs__lookup");
+    }
+
+    #[test]
+    fn normalized_full_namespace_aliases_match_one_server() {
+        let tools = [
+            namespace_tool("mcp__docs__lookup"),
+            namespace_tool("mcp__mcp-docs__lookup"),
+        ];
+
+        let found = namespace_tools(&tools, "mcp__mcp_docs");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__mcp-docs__lookup");
+    }
+
+    #[test]
+    fn namespace_case_fallback_preserves_separators() {
+        let tools = [
+            namespace_tool("mcp__docs-api__lookup"),
+            namespace_tool("mcp__docs_api__lookup"),
+        ];
+
+        let found = namespace_tools(&tools, "MCP__DOCS-API");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs-api__lookup");
+        let found = namespace_tools(&tools, "MCP__DOCS_API");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs_api__lookup");
+    }
+
+    #[test]
+    fn shorthand_namespace_still_matches_the_mcp_prefix() {
+        let tools = [
+            namespace_tool("mcp__docs__lookup"),
+            namespace_tool("mcp__mcp-docs__lookup"),
+        ];
+
+        let found = namespace_tools(&tools, "docs");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__docs__lookup");
+        let found = namespace_tools(&tools, "mcp__mcp-docs");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "mcp__mcp-docs__lookup");
+    }
 }

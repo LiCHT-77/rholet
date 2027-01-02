@@ -50,22 +50,37 @@ struct BuiltContext {
 impl Session {
     pub async fn run_turns(self: Arc<Self>, resumed: Option<TurnId>) {
         if let Some(id) = resumed {
-            self.run_turn(id).await;
+            let cancel = self.begin_turn(&id);
+            self.run_turn(id, cancel).await;
         }
         loop {
             while self.hub.read(|s| !s.queue.is_empty()) {
                 let turn_id = TurnId::generate();
-                if let Err(error) = self.hub.commit(Event::TurnStarted {
-                    turn_id: turn_id.clone(),
-                }) {
-                    tracing::error!("cannot start a turn: {error}");
-                    return;
+                // Before the turn is visible, so that whoever sees it can cancel it.
+                let cancel = self.begin_turn(&turn_id);
+                let started = self.hub.commit_if(|s| {
+                    (!s.queue.is_empty()).then(|| Event::TurnStarted {
+                        turn_id: turn_id.clone(),
+                    })
+                });
+                match started {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        *self.turn.lock().unwrap() = None;
+                        break;
+                    }
+                    Err(error) => {
+                        *self.turn.lock().unwrap() = None;
+                        tracing::error!("cannot start a turn: {error}");
+                        return;
+                    }
                 }
                 if let Err(error) = self.take_queued(&turn_id) {
+                    *self.turn.lock().unwrap() = None;
                     tracing::error!("cannot record the queued input: {error}");
                     return;
                 }
-                self.run_turn(turn_id).await;
+                self.run_turn(turn_id, cancel).await;
             }
             tokio::select! {
                 () = self.work.notified() => {}
@@ -74,12 +89,16 @@ impl Session {
         }
     }
 
-    async fn run_turn(self: &Arc<Self>, id: TurnId) {
+    fn begin_turn(&self, id: &TurnId) -> CancellationToken {
         let cancel = self.shutdown.child_token();
         *self.turn.lock().unwrap() = Some(ActiveTurn {
             id: id.clone(),
             cancel: cancel.clone(),
         });
+        cancel
+    }
+
+    async fn run_turn(self: &Arc<Self>, id: TurnId, cancel: CancellationToken) {
         let telemetry = self.telemetry.start_turn(&id);
         let result = self.drive(&id, &cancel).await;
         let cancelled = cancel.is_cancelled();

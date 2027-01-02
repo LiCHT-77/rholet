@@ -20,6 +20,10 @@ fn info(spec: &PluginSpec, state: PluginState) -> PluginInfo {
     }
 }
 
+fn lane_key(listener: &Entry) -> String {
+    format!("{}:{}:{}", listener.plugin, listener.offer.name, listener.id)
+}
+
 pub fn load_config(paths: &rholet_store::Paths, cwd: &Path) -> anyhow::Result<(Config, Option<String>)> {
     let project = find_project(cwd);
     let trusted = match project {
@@ -205,23 +209,25 @@ impl Session {
         }
         self.connections.lock().unwrap().retain(|_, c| c.plugin != name);
         self.mcp.lock().unwrap().retain(|_, handle| handle.plugin != name);
-        let prefix = format!("{name}:");
-        let mut lanes = self.event_lanes.lock().unwrap();
-        let removed: Vec<_> = lanes
-            .iter()
-            .filter(|(key, _)| key.starts_with(&prefix))
-            .map(|(_, lane)| lane.clone())
-            .collect();
-        lanes.retain(|key, _| !key.starts_with(&prefix));
-        drop(lanes);
-        for lane in removed {
+        for entry in removed {
+            self.close_event_lane(&entry);
+        }
+    }
+
+    pub fn close_event_lane(&self, listener: &Entry) {
+        if let Some(lane) = self.event_lanes.lock().unwrap().remove(&lane_key(listener)) {
             lane.close();
         }
     }
 
+    fn is_registered(&self, listener: &Entry) -> bool {
+        let registry = self.registry.lock().unwrap();
+        registry.all(listener.offer.kind).any(|e| e.id == listener.id)
+    }
+
     fn event_lane(self: &Arc<Self>, listener: &Entry) -> Arc<EventLane> {
         const MAX_QUEUED_EVENTS: usize = 16;
-        let key = format!("{}:{}:{}", listener.plugin, listener.offer.name, listener.id);
+        let key = lane_key(listener);
         let mut lanes = self.event_lanes.lock().unwrap();
         if let Some(lane) = lanes.get(&key) {
             return lane.clone();
@@ -234,9 +240,13 @@ impl Session {
         let worker_lane = lane.clone();
         tokio::spawn(async move {
             while let Some(event) = worker_lane.next().await {
+                if !session.is_registered(&listener) {
+                    break;
+                }
                 if let Err(e) = session
                     .invoke(&listener, "run", json!(event.clone()), &session.shutdown)
                     .await
+                    && session.is_registered(&listener)
                 {
                     tracing::warn!(
                         plugin = listener.plugin,
@@ -258,6 +268,8 @@ impl Session {
                     }
                 }
             }
+            // An event that was on its way when the listener went can have opened the lane again.
+            session.close_event_lane(&listener);
         });
         lane
     }
@@ -267,6 +279,8 @@ impl Session {
         let host = self.host.lock().unwrap().as_ref().cloned();
         if let Some(host) = host {
             let _ = host.unload(name).await;
+            // Until then the plugin thread could still run its code, which may have registered more.
+            self.forget(name);
         }
     }
 
@@ -411,9 +425,10 @@ impl Session {
     }
 
     pub async fn unload_all(&self) {
-        let names: Vec<_> = self.specs.lock().unwrap().keys().cloned().collect();
-        for name in names {
-            self.unload(&name).await;
+        // `specs` lacks the plugins that left the configuration while they ran.
+        let plugins = self.hub.read(|s| s.plugins.clone());
+        for plugin in plugins {
+            self.unload(&plugin.name).await;
         }
     }
 

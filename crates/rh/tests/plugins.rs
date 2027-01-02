@@ -92,6 +92,19 @@ async fn codemode_reports_script_errors_and_keeps_state() {
 }
 
 #[tokio::test]
+async fn codemode_rejects_malformed_unicode_store_keys() {
+    let home = Home::new(AUTO).await;
+    let mut client = home.session().await;
+
+    let input = json!({"script":"store('�', 2); try { store('😀'.slice(0, 1), 1) } catch (error) { return error.message }; return 'bad'"});
+    let answer = client.ask(&format!("call codemode {input}")).await;
+    assert!(answer.contains("well-formed Unicode"), "{answer}");
+    assert!(!answer.contains("bad"), "{answer}");
+    let answer = client.ask(r#"call codemode {"script":"return load('�')"}"#).await;
+    assert!(answer.contains("2"), "{answer}");
+}
+
+#[tokio::test]
 async fn codemode_discovers_tools_and_runs_calls_in_parallel() {
     let home = Home::new(AUTO).await;
     home.write("one.txt", "one");
@@ -1117,6 +1130,45 @@ async fn config_reload_blocks_prompts_until_plugins_are_reloaded() {
 }
 
 #[tokio::test]
+async fn a_prompt_sent_after_a_cancel_is_kept_while_the_cancelled_one_still_waits() {
+    let home = Home::new(r#"{"plugins":{"slow":{"path":"slow.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/slow.ts"),
+        r#"export default async (rholet) => {
+          await rholet.fs.writeText("loading-started", "");
+          while ((await rholet.fs.stat("release")) === null) await rholet.sleep(10);
+        }"#,
+    )
+    .unwrap();
+    let mut client = home.session().await;
+    eventually("the startup plugin starts loading", async || {
+        home.read("loading-started").is_some()
+    })
+    .await;
+
+    let send = |text: &'static str| {
+        let rpc = client.session.rpc.clone();
+        tokio::spawn(async move { rpc.call::<Value>("session.prompt", json!({"text": text})).await })
+    };
+    let first = send("first");
+    eventually("the first prompt is cancelled", async || {
+        client.call("session.cancel", json!({})).await["cancelled"] == true
+    })
+    .await;
+    let second = send("second");
+    client.call("session.summary", json!({})).await;
+    home.write("release", "");
+
+    assert_eq!(
+        first.await.unwrap().unwrap_err().message,
+        "the prompt was cancelled"
+    );
+    second.await.unwrap().unwrap();
+    client.until_idle().await;
+    assert_eq!(client.state().final_text().unwrap(), "echo: second");
+}
+
+#[tokio::test]
 async fn config_reload_waits_for_turn_after_hooks() {
     let home = Home::new(
         r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"hooks":{"config":{"hooks":[{"on":"turn.after","command":"sleep 1; touch after-done"}]}}}}"#,
@@ -1476,6 +1528,125 @@ async fn a_failed_event_listener_is_told_how_to_resynchronize() {
             })
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_listener_that_is_gone_is_not_said_to_miss_events() {
+    for disable in [false, true] {
+        let home = Home::new(r#"{"plugins":{"watcher":{"path":"watcher.ts"}}}"#).await;
+        fs::write(
+            home.path("config/rholet/watcher.ts"),
+            r#"export default (rholet) => {
+              const listener = rholet.events.on("session.updated", async () => {
+                rholet.state.set("started", true);
+                while ((await rholet.fs.stat("release")) === null) await rholet.sleep(10);
+                rholet.state.set("ended", true);
+              });
+              rholet.commands.register({ name: "quiet", run() { listener.dispose(); } });
+            }"#,
+        )
+        .unwrap();
+        let mut client = home.session().await;
+        let state = async |key: &str| {
+            client.call("session.get", json!({})).await["state"]["plugin_state"]["watcher"][key] == true
+        };
+        eventually("the watcher loads", async || {
+            let commands = client.call("command.list", json!({})).await;
+            commands.as_array().unwrap().iter().any(|c| c["name"] == "quiet")
+        })
+        .await;
+        for title in ["a", "b", "c"] {
+            client.call("session.update", json!({"title": title})).await;
+        }
+        eventually("the listener starts", async || state("started").await).await;
+        if disable {
+            client.call("plugin.disable", json!({"name": "watcher"})).await;
+        } else {
+            client.prompt("/quiet").await;
+            home.write("release", "");
+            eventually("the listener ends", async || state("ended").await).await;
+        }
+        client.ask("hi").await;
+        let notices = &client.call("session.get", json!({})).await["state"]["notices"];
+        assert_eq!(notices, &json!([]), "disable: {disable}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_plugin_registers_while_it_is_unloaded_goes_with_it() {
+    let home =
+        Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}},"late":{"path":"late.ts"}}}"#)
+            .await;
+    fs::write(
+        home.path("config/rholet/late.ts"),
+        r#"export default (rholet) => {
+          rholet.commands.register({
+            name: "late",
+            run() {
+              setTimeout(() => {
+                rholet.events.emit("busy");
+                const end = Date.now() + 1000;
+                while (Date.now() < end);
+                rholet.hooks.on("tool.before", () => {});
+              }, 0);
+            },
+          });
+        }"#,
+    )
+    .unwrap();
+    home.write("here.txt", "");
+    let mut client = home.session().await;
+    client.prompt("/late").await;
+    client
+        .until(|event| matches!(event, Event::Custom { name, .. } if name == "busy"))
+        .await;
+    client.call("plugin.disable", json!({"name": "late"})).await;
+    assert_eq!(client.ask("call ls {}").await, "done: here.txt");
+}
+
+#[tokio::test]
+async fn a_closed_session_connection_does_not_reach_the_one_opened_after_it() {
+    let home = Home::new(r#"{"plugins":{"peer":{"path":"peer.ts"}}}"#).await;
+    fs::write(
+        home.path("config/rholet/peer.ts"),
+        r#"export default (rholet) => {
+          rholet.commands.register({
+            name: "stale",
+            async run() {
+              const first = await rholet.sessions.connect(rholet.session.id);
+              first.close();
+              const second = await rholet.sessions.connect(rholet.session.id);
+              const answer = first.call("session.summary").then(() => "reached the other one", (e) => e.message);
+              return answer.finally(() => second.close());
+            },
+          });
+        }"#,
+    )
+    .unwrap();
+    let client = home.session().await;
+    assert_eq!(
+        client.prompt("/stale").await["output"],
+        "the connection is closed"
+    );
+}
+
+#[tokio::test]
+async fn processes_of_a_plugin_that_left_the_configuration_end_with_the_session() {
+    let command = long_sleep(7341);
+    let home = Home::new(r#"{"plugins":{"daemon":{"path":"daemon.ts"}}}"#).await;
+    let code = r#"export default async (rholet) => { await rholet.process.spawn({ shell: "COMMAND" }); }"#;
+    fs::write(
+        home.path("config/rholet/daemon.ts"),
+        code.replace("COMMAND", &command),
+    )
+    .unwrap();
+    let client = home.session().await;
+    eventually("the process runs", async || is_running(&command)).await;
+    home.configure("");
+    client.call("plugin.disable", json!({"name": "subagent"})).await;
+    let id = client.state().meta.id.clone();
+    home.ok(&["stop", id.as_str()]).await;
+    eventually("the process ends", async || !is_running(&command)).await;
 }
 
 #[tokio::test]

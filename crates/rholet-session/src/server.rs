@@ -48,8 +48,7 @@ pub async fn run(paths: Paths, id: SessionId, exe: PathBuf) -> Result<()> {
     match open(paths, &id, exe) {
         Ok((session, listener, resumed, lock)) => {
             report(&StartReport::Ready);
-            serve(session, listener, resumed).await;
-            drop(lock);
+            serve(session, listener, resumed, lock).await;
             Ok(())
         }
         Err(e) => {
@@ -116,12 +115,20 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
     Ok((session, listener, resumed, lock))
 }
 
+const NEVER_RAN: &str = "the session process stopped before this ran";
+
 fn recover(session: &Session) -> Option<TurnId> {
     let state = session.hub.snapshot().state;
+    // Only these can resume. A call made by a script ended with the script.
+    let resumable: Vec<_> = session.open_calls().into_iter().map(|call| call.id).collect();
     let mut waiting = false;
     for approval in &state.approvals {
         let call = approval.call_id.as_ref().and_then(|id| state.tool(id));
-        if state.turn.is_some() && call.is_some_and(|run| run.status == ToolStatus::AwaitingApproval) {
+        if state.turn.is_some()
+            && call.is_some_and(|run| {
+                run.status == ToolStatus::AwaitingApproval && resumable.contains(&run.call_id)
+            })
+        {
             waiting = true;
         } else {
             let approval_id = approval.id.clone();
@@ -137,18 +144,21 @@ fn recover(session: &Session) -> Option<TurnId> {
             action: rholet_protocol::ElicitationAction::Cancel,
         });
     }
-    let reason = "the session process stopped while this ran, so its effects are unknown";
-    for run in state.tools.iter().filter(|run| run.status == ToolStatus::Running) {
+    for run in state.tools.iter().filter(|run| !run.status.is_finished()) {
+        let reason = if run.status == ToolStatus::Running {
+            "the session process stopped while this ran, so its effects are unknown"
+        } else if !resumable.contains(&run.call_id) {
+            NEVER_RAN
+        } else {
+            continue;
+        };
         let _ = session.finish_tool(&run.call_id, ToolStatus::Interrupted, vec![text_block(reason)]);
     }
     let turn_id = state.turn?;
     if waiting {
         return Some(turn_id);
     }
-    session.settle_calls(
-        ToolStatus::Interrupted,
-        "the session process stopped before this ran",
-    );
+    session.settle_calls(ToolStatus::Interrupted, NEVER_RAN);
     let finished = session.hub.commit(Event::TurnFinished {
         turn_id: turn_id.clone(),
         outcome: TurnOutcome::Interrupted,
@@ -170,10 +180,10 @@ fn text_block(text: &str) -> rholet_protocol::Block {
     rholet_protocol::Block::Text { text: text.into() }
 }
 
-async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<TurnId>) {
+async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<TurnId>, lock: SessionLock) {
     let shutdown = session.shutdown.clone();
     let turns = tokio::spawn(session.clone().run_turns(resumed));
-    tokio::spawn(keep_index(session.clone()));
+    let index = tokio::spawn(keep_index(session.clone()));
     session.dispatch_events();
     if session
         .available()
@@ -211,6 +221,9 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     }
     shutdown.cancel();
     turns.abort();
+    if let Err(e) = index.await {
+        tracing::error!("the index updater stopped unexpectedly: {e}");
+    }
     session.close_mcp().await;
     session.unload_all().await;
     session.stop_children().await;
@@ -225,6 +238,8 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     if let Err(e) = write_index(session).await {
         tracing::error!("cannot update the index: {e:#}");
     }
+    // Nothing is written to the session any more, so a new process need not wait for slow clients.
+    drop(lock);
     let _ = timeout(FAREWELL_TIMEOUT, async {
         while connections.join_next().await.is_some() {}
     })
@@ -233,11 +248,20 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
 
 async fn keep_index(session: Arc<Session>) {
     loop {
-        session.hub.index_dirty.notified().await;
+        tokio::select! {
+            _ = session.hub.index_dirty.notified() => {}
+            () = session.shutdown.cancelled() => break,
+        }
+        if session.shutdown.is_cancelled() {
+            break;
+        }
         if let Err(e) = write_index(session.clone()).await {
             tracing::error!("cannot update the index: {e:#}");
         }
-        tokio::time::sleep(INDEX_INTERVAL).await;
+        tokio::select! {
+            _ = tokio::time::sleep(INDEX_INTERVAL) => {}
+            () = session.shutdown.cancelled() => break,
+        }
     }
 }
 
@@ -505,5 +529,71 @@ async fn handle(session: Arc<Session>, outbox: Arc<Outbox>, method: String, para
             result.map_err(|e| ErrorObject::internal(e.message))
         }
         _ => Err(ErrorObject::method_not_found(&method)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rholet_protocol::{Block, EventEnvelope, PromptId, QueuedPrompt};
+
+    #[tokio::test]
+    async fn a_turn_can_be_cancelled_from_the_moment_it_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let paths = Paths {
+            config_dir: at("config"),
+            data_dir: at("data"),
+            state_dir: at("state"),
+            runtime_dir: at("run"),
+        };
+        let id = SessionId::from("s");
+        fs::create_dir_all(paths.session_dir(&id)).unwrap();
+        let meta = json!({"id": "s", "cwd": dir.path(), "created_at": 1});
+        let created = EventEnvelope {
+            seq: 1,
+            at: 1,
+            event: Event::SessionCreated {
+                meta: serde_json::from_value(meta).unwrap(),
+            },
+        };
+        Journal::open(&paths.journal_file(&id))
+            .unwrap()
+            .0
+            .append(&created)
+            .unwrap();
+        let (session, _listener, _, _lock) = open(paths, &id, at("rh")).unwrap();
+        let turns = tokio::spawn(session.clone().run_turns(None));
+
+        for round in 0..50 {
+            session
+                .hub
+                .wait_for(|state| state.turn.is_none().then_some(()))
+                .await;
+            while session.turn.lock().unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+            let prompt = QueuedPrompt {
+                id: PromptId::generate(),
+                blocks: vec![Block::Text { text: "hi".into() }],
+            };
+            session.hub.commit(Event::PromptQueued { prompt }).unwrap();
+            let waiting = session.clone();
+            let cancelled = std::thread::spawn(move || {
+                while waiting
+                    .hub
+                    .read(|state| state.turn.is_none() && state.turn_outcomes.len() == round)
+                {
+                    std::hint::spin_loop();
+                }
+                waiting.cancel(false).unwrap() || waiting.hub.read(|state| state.turn.is_none())
+            });
+            session.work.notify_one();
+            let cancelled = tokio::task::spawn_blocking(|| cancelled.join().unwrap())
+                .await
+                .unwrap();
+            assert!(cancelled, "round {round}");
+        }
+        turns.abort();
     }
 }

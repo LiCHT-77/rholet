@@ -89,6 +89,36 @@ async fn an_approval_survives_a_crash_and_the_turn_continues_with_the_answer() {
 }
 
 #[tokio::test]
+async fn an_approval_inside_a_script_does_not_outlive_a_crash() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .prompt(r#"call codemode {"script": "return await tools.bash({command: 'echo yes > crash.txt'})"}"#)
+        .await;
+    client
+        .until(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+
+    let mut client = home.attach(&id).await;
+    assert_eq!(client.state().approvals, []);
+    assert_eq!(client.state().last_outcome, Some(TurnOutcome::Interrupted));
+    let unfinished = client
+        .state()
+        .tools
+        .iter()
+        .filter(|run| !run.status.is_finished());
+    assert_eq!(unfinished.count(), 0);
+    assert_eq!(home.read("crash.txt"), None);
+    assert_eq!(client.ask("hello").await, "echo: hello");
+}
+
+#[tokio::test]
 async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     const LIMIT_BLOCKS: usize = 2;
@@ -180,6 +210,35 @@ async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
     .await;
     let completed = restored.call("session.wait", json!({})).await;
     assert_eq!(completed["outcome"]["type"], "completed");
+}
+
+#[tokio::test]
+async fn a_command_that_ends_after_a_journal_failure_is_reported_as_ended() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let broker = home.endpoint_with_file_size_limit(64).connect().await.unwrap();
+    let id = broker
+        .create(rholet_protocol::method::CreateParams {
+            cwd: Some(home.project().to_str().unwrap().to_owned()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut client = home.attach(&id).await;
+    client
+        .prompt(r#"call bash {"command": "until [ -e go ]; do sleep 0.02; done"}"#)
+        .await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    let exec_id = client.state().execs[0].id.as_str().to_owned();
+    client
+        .error("session.update", json!({"title": "t".repeat(64 * 1024)}))
+        .await;
+
+    home.write("go", "");
+    let waited = client
+        .call("exec.wait", json!({"exec_id": exec_id, "timeout_ms": 5000}))
+        .await;
+    assert_eq!(waited["reason"], "exited");
+    assert_eq!(waited["exec"]["exit_code"], 0);
 }
 
 #[tokio::test]
@@ -316,6 +375,40 @@ async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
     assert!(interrupted["endedMs"].as_f64().unwrap() > interrupted["startedMs"].as_f64().unwrap());
     assert_eq!(client.ask("hello").await, "echo: hello");
     assert_eq!(home.read("count.txt").unwrap(), "x\n");
+}
+
+#[tokio::test]
+async fn calls_that_never_started_before_a_crash_are_answered() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let client = home.session().await;
+    let id = client.session.id.clone();
+    client
+        .prompt(r#"calls bash {"command": "echo x >> first.txt; sleep 30"} | bash {"command": "echo x >> second.txt"}"#)
+        .await;
+    eventually("the first command started", async || {
+        home.read("first.txt").is_some()
+    })
+    .await;
+    kill(home.pid(&id), "KILL");
+    eventually("the process died", async || {
+        home.ok(&["list"]).await.contains("stopped")
+    })
+    .await;
+
+    let mut client = home.attach(&id).await;
+    let statuses: Vec<_> = client.state().tools.iter().map(|run| run.status).collect();
+    assert_eq!(statuses, [ToolStatus::Interrupted, ToolStatus::Interrupted]);
+    assert_eq!(client.ask("hello").await, "echo: hello");
+    let request = home.model.request(1).to_string();
+    assert!(
+        request.contains("the session process stopped while this ran"),
+        "{request}"
+    );
+    assert!(
+        request.contains("the session process stopped before this ran"),
+        "{request}"
+    );
+    assert_eq!(home.read("second.txt"), None);
 }
 
 #[tokio::test]
@@ -600,6 +693,62 @@ async fn output_written_before_a_session_crash_is_readable_after_recovery() {
 }
 
 #[tokio::test]
+async fn output_read_while_a_character_is_half_written_stays_readable() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    client
+        .prompt(
+            r#"call bash {"command": "printf 'a\\343\\201'; until [ -e go ]; do sleep 0.02; done; printf '\\202b'"}"#,
+        )
+        .await;
+    client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
+    let exec_id = client.state().execs[0].id.as_str().to_owned();
+
+    let (mut text, mut offset) = (String::new(), 0);
+    loop {
+        let waited = client
+            .call(
+                "exec.wait",
+                json!({"exec_id": exec_id, "offset": offset, "timeout_ms": 10_000}),
+            )
+            .await;
+        let read = client
+            .call("exec.read", json!({"exec_id": exec_id, "offset": offset}))
+            .await;
+        text.push_str(read["text"].as_str().unwrap());
+        offset = read["next_offset"].as_u64().unwrap();
+        home.write("go", "");
+        if waited["reason"] != "output" {
+            break;
+        }
+    }
+    assert_eq!(text, "a\u{3042}b");
+}
+
+#[tokio::test]
+async fn shortened_output_is_not_cut_inside_a_character() {
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    client
+        .ask(r#"call bash {"command": "for i in $(seq 20); do printf '\\343\\201\\202'; done"}"#)
+        .await;
+    let exec = client.state().execs[0].clone();
+    let output = client
+        .call(
+            "exec.read",
+            json!({"exec_id": exec.id.as_str(), "max_output": 20}),
+        )
+        .await;
+    assert_eq!(
+        output["text"],
+        format!(
+            "\u{3042}\u{3042}\u{3042}\n(... 42 bytes omitted; the full output is in {} ...)\n\u{3042}\u{3042}\u{3042}",
+            exec.log_path
+        )
+    );
+}
+
+#[tokio::test]
 async fn cancelling_stops_the_command_and_leaves_a_usable_conversation() {
     let sleep = long_sleep(4712);
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
@@ -676,6 +825,28 @@ async fn a_client_that_reads_slowly_still_learns_that_the_session_was_stopped() 
 }
 
 #[tokio::test]
+async fn a_stopped_session_starts_again_while_a_client_of_the_old_process_does_not_read() {
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+    let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    let socket = home.paths().socket_file(&id);
+    let mut stuck = UnixStream::connect(&socket).await.unwrap();
+    stuck
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session.subscribe\"}\n")
+        .await
+        .unwrap();
+    client
+        .ask(r#"call bash {"command": "for i in $(seq 20); do head -c 60000 /dev/zero|tr '\\0' x; sleep 0.05; done"}"#)
+        .await;
+
+    kill(home.pid(&id), "TERM");
+    eventually("the session stopped listening", async || !exists(&socket)).await;
+    let mut again = home.attach(&id).await;
+    assert_eq!(again.ask("hi").await, "echo: hi");
+}
+
+#[tokio::test]
 async fn json_rpc_errors_and_discovery_follow_the_specification() {
     let home = Home::new("").await;
     let client = home.session().await;
@@ -717,6 +888,28 @@ async fn the_list_is_as_current_as_the_sessions() {
         client.call("session.cancel", json!({})).await;
         client.until_idle().await;
     }
+}
+
+#[tokio::test]
+async fn a_turn_ended_by_a_stop_is_recorded_once_and_as_interrupted() {
+    let home = Home::new("").await;
+    let mut client = home.session().await;
+    let id = client.session.id.clone();
+    client.prompt("slow").await;
+    client.until(|e| matches!(e, Event::MessageDelta { .. })).await;
+    home.ok(&["stop", id.as_str()]).await;
+    home.attach(&id).await;
+
+    let records: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&id))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let spans = |name: &str| records.iter().filter(|r| r["name"] == name).collect::<Vec<_>>();
+    let (turns, requests) = (spans("rholet.turn"), spans("rholet.ai.request"));
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!(turns[0]["attributes"]["outcome"], "interrupted");
+    assert_eq!(requests[0]["parentId"], turns[0]["id"]);
 }
 
 #[tokio::test]
