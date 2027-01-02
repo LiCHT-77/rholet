@@ -153,9 +153,7 @@ const MAX_NOTICES: usize = 200;
 pub const MAX_LIVE_OUTPUT: usize = 64 * 1024;
 
 pub fn keep_tail(text: &mut String, max: usize) {
-    if text.len() > max {
-        text.drain(..text.ceil_char_boundary(text.len() - max));
-    }
+    text.drain(..text.ceil_char_boundary(text.len().saturating_sub(max)));
 }
 
 impl ChatMessage {
@@ -638,5 +636,97 @@ mod tests {
             json!([{"type": "approval.resolved", "approval_id": "a", "decision": "deny"}]),
         );
         assert_eq!(s.status(), SessionStatus::Running);
+    }
+
+    #[test]
+    fn live_output_keeps_its_newest_64_kib_without_splitting_a_character() {
+        let mut s = state();
+        fold(
+            &mut s,
+            json!([
+                {"type": "tool.started", "run": {"call_id": "c", "name": "bash", "input": {}, "title": "x", "status": "running"}},
+                {"type": "tool.output", "call_id": "c", "text": format!("é{}", "a".repeat(65534))},
+            ]),
+        );
+        assert_eq!(s.tools[0].output, format!("é{}", "a".repeat(65534)));
+        fold(
+            &mut s,
+            json!([{"type": "tool.output", "call_id": "c", "text": "z"}]),
+        );
+        assert_eq!(s.tools[0].output, format!("{}z", "a".repeat(65534)));
+
+        let mut text = "日本語".to_owned();
+        keep_tail(&mut text, 9);
+        assert_eq!(text, "日本語");
+        keep_tail(&mut text, 8);
+        assert_eq!(text, "本語");
+        keep_tail(&mut text, 3);
+        assert_eq!(text, "語");
+        keep_tail(&mut text, 0);
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn an_execution_started_again_replaces_only_itself() {
+        let mut s = state();
+        let started = |id: &str, pid: u32| {
+            json!({"type": "exec.started", "exec": {"id": id, "pid": pid, "command": "x", "cwd": "/", "log_path": "/l",
+                "status": "running", "started_at": 1}})
+        };
+        fold(&mut s, json!([started("a", 1), started("b", 2), started("a", 3)]));
+        let execs: Vec<_> = s.execs.iter().map(|exec| (exec.id.as_str(), exec.pid)).collect();
+        assert_eq!(execs, [("b", 2), ("a", 3)]);
+
+        let finished =
+            json!([{"type": "exec.finished", "exec_id": "a", "status": "interrupted", "finished_at": 2}]);
+        fold(&mut s, finished);
+        let finished: Vec<_> = s.execs.iter().map(|exec| exec.status.is_finished()).collect();
+        assert_eq!(finished, [false, true]);
+    }
+
+    #[test]
+    fn only_the_newest_200_notices_are_kept() {
+        let mut s = state();
+        let notice = |i: usize| json!([{"type": "notice", "notice": {"id": i.to_string(), "level": "info", "source": "t", "text": "x", "created_at": 1}}]);
+        for i in 0..200 {
+            fold(&mut s, notice(i));
+        }
+        assert_eq!((s.notices.len(), s.notices[0].id.as_str()), (200, "0"));
+        fold(&mut s, notice(200));
+        assert_eq!((s.notices.len(), s.notices[0].id.as_str()), (200, "1"));
+    }
+
+    #[test]
+    fn the_answer_of_a_turn_is_never_taken_from_a_prompt_or_another_turn() {
+        let mut s = state();
+        let message = |id: &str, role: &str, turn: &str| {
+            json!({"type": "message.finished", "message": {"id": id, "role": role, "turn_id": turn, "created_at": 1,
+                "blocks": [{"type": "text", "text": id}]}})
+        };
+        fold(
+            &mut s,
+            json!([
+                message("question 1", "user", "1"),
+                message("answer 1", "assistant", "1"),
+                message("question 2", "user", "2"),
+                message("answer 2", "assistant", "2"),
+                message("steering 2", "user", "2"),
+                message("question 3", "user", "3"),
+            ]),
+        );
+        let answer = |turn: &str| s.final_text_for_turn(&turn.into());
+        assert_eq!(answer("1").as_deref(), Some("answer 1"));
+        assert_eq!(answer("2").as_deref(), Some("answer 2"));
+        assert_eq!(answer("3"), None);
+    }
+
+    #[test]
+    fn an_update_is_written_without_the_changes_it_does_not_make() {
+        let updated: Event =
+            serde_json::from_value(json!({"type": "session.updated", "clear_model": true})).unwrap();
+        assert_eq!(
+            serde_json::to_value(updated).unwrap(),
+            json!({"type": "session.updated", "clear_model": true})
+        );
     }
 }

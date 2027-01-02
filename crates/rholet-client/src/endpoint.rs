@@ -1,7 +1,7 @@
 use crate::{LocalBroker, Notification, RpcClient, Wire};
 use anyhow::{Context, Result, bail, ensure};
 use rholet_protocol::{
-    ErrorObject, PROTOCOL_VERSION, RpcResult, SessionId, SessionSummary,
+    ErrorObject, PROTOCOL_VERSION, RpcResult, SessionId, SessionSummary, keep_tail,
     method::{CreateParams, DiscoverResult, Empty, SessionParams, SessionRef, broker as methods, session},
 };
 use std::{
@@ -10,11 +10,13 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::Command,
     sync::mpsc,
 };
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const MAX_COMPLAINTS: usize = 4096;
 
 #[derive(Clone)]
 pub enum Endpoint {
@@ -40,9 +42,13 @@ impl Endpoint {
                 }
                 _ => (rest, None),
             };
-            ensure!(!destination.is_empty(), "{url} names no host");
+            let (user, host) = destination.split_at(destination.rfind('@').map_or(0, |at| at + 1));
+            // ssh looks up a host in brackets by name instead of reading it as an address.
+            let address = host.strip_prefix('[').and_then(|host| host.strip_suffix(']'));
+            let host = address.unwrap_or(host);
+            ensure!(!host.is_empty(), "{url} names no host");
             return Ok(Self::Ssh {
-                destination: destination.into(),
+                destination: format!("{user}{host}"),
                 port,
                 rh,
             });
@@ -125,19 +131,23 @@ fn ssh(destination: &str, port: Option<u16>, rh: &str, complaints: Arc<Mutex<Str
         .context("cannot run ssh")?;
     let stdin = child.stdin.take().expect("piped");
     let stdout = child.stdout.take().expect("piped");
-    let mut stderr = BufReader::new(child.stderr.take().expect("piped")).lines();
+    let stderr = child.stderr.take().expect("piped");
     tokio::spawn(async move {
-        while let Ok(Some(line)) = stderr.next_line().await {
-            tracing::info!("ssh: {line}");
-            let mut complaints = complaints.lock().unwrap();
-            if complaints.len() < 4096 {
-                complaints.push_str(&line);
-                complaints.push('\n');
-            }
-        }
+        collect_complaints(stderr, &complaints).await;
         let _ = child.wait().await;
     });
     Ok(Wire::from_io(stdout, stdin))
+}
+
+async fn collect_complaints(stderr: impl AsyncRead + Unpin, complaints: &Mutex<String>) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        tracing::info!("ssh: {line}");
+        let mut complaints = complaints.lock().unwrap();
+        complaints.push_str(&line);
+        complaints.push('\n');
+        keep_tail(&mut complaints, MAX_COMPLAINTS);
+    }
 }
 
 pub struct Broker {
@@ -253,5 +263,33 @@ mod tests {
                 .contains(&format!("protocol {}", PROTOCOL_VERSION - 1))
         );
         assert!(error.message.contains("rh stop s"));
+    }
+
+    #[test]
+    fn an_ipv6_address_is_given_to_ssh_without_the_brackets_of_the_url() {
+        let ssh = |url: &str| match Endpoint::remote(url, None, "rh".into()).unwrap() {
+            Endpoint::Ssh {
+                destination, port, ..
+            } => (destination, port),
+            _ => panic!("not ssh"),
+        };
+        assert_eq!(ssh("ssh://[::1]"), ("::1".into(), None));
+        assert_eq!(ssh("ssh://me@[fe80::1]:2222/"), ("me@fe80::1".into(), Some(2222)));
+        assert_eq!(ssh("ssh://a[b]@host"), ("a[b]@host".into(), None));
+        assert_eq!(ssh("ssh://a[b]@[::1]:22"), ("a[b]@::1".into(), Some(22)));
+        assert!(Endpoint::remote("ssh://me@[]", None, "rh".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_reason_ssh_gives_survives_a_long_banner() {
+        let stderr = format!("{}Permission denied (publickey).\n", "welcome\n".repeat(1000));
+        let complaints = Mutex::new(String::new());
+        collect_complaints(stderr.as_bytes(), &complaints).await;
+        let complaints = complaints.into_inner().unwrap();
+        assert!(
+            complaints.ends_with("welcome\nPermission denied (publickey).\n"),
+            "{complaints}"
+        );
+        assert!(complaints.len() <= 4096);
     }
 }

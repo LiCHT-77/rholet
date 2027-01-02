@@ -77,10 +77,9 @@ fn number_value(object: &Map<String, Value>, key: &str, path: &str) -> Result<Op
     }
 }
 
-fn boolean(object: &Map<String, Value>, key: &str, path: &str) -> Result<Option<bool>, String> {
+fn boolean(object: &Map<String, Value>, key: &str, path: &str) -> Result<(), String> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
+        None | Some(Value::Null | Value::Bool(_)) => Ok(()),
         _ => Err(error(path, format!("{key} must be a boolean"))),
     }
 }
@@ -125,7 +124,30 @@ fn contains_pattern(value: &Value) -> bool {
     }
 }
 
+/// Puts a space before every word of identifiers such as `accessToken` and `APIToken`.
+fn split_camel_case(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        let after_capital = i > 0 && chars[i - 1].is_ascii_uppercase();
+        let before_small = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+        if c.is_ascii_uppercase() && (!after_capital || before_small) {
+            out.push(' ');
+        }
+        out.push(*c);
+    }
+    out
+}
+
 fn secretish(text: &str) -> bool {
+    names_secret(text)
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .map(split_camel_case)
+            .any(|words| words.trim().contains(' ') && names_secret(&words))
+}
+
+fn names_secret(text: &str) -> bool {
     let normalized: String = text
         .chars()
         .map(|c| {
@@ -140,7 +162,7 @@ fn secretish(text: &str) -> bool {
     if words.iter().any(|word| {
         matches!(
             *word,
-            "password" | "passphrase" | "secret" | "credential" | "credentials"
+            "password" | "passphrase" | "secret" | "credential" | "credentials" | "apikey"
         )
     }) || (words.contains(&"api") && words.contains(&"key"))
         || (words.contains(&"private") && words.contains(&"key"))
@@ -209,11 +231,7 @@ fn common_text(object: &Map<String, Value>, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn titled_options(
-    object: &Map<String, Value>,
-    key: &str,
-    path: &str,
-) -> Result<Option<Vec<(String, String)>>, String> {
+fn titled_options(object: &Map<String, Value>, key: &str, path: &str) -> Result<Option<Vec<String>>, String> {
     let Some(options) = object.get(key) else {
         return Ok(None);
     };
@@ -229,30 +247,23 @@ fn titled_options(
         keys(option, OPTION_KEYS, path)?;
         let value =
             string(option, "const", path)?.ok_or_else(|| error(path, "an option needs a const string"))?;
-        let title =
-            string(option, "title", path)?.ok_or_else(|| error(path, "an option needs a title string"))?;
+        string(option, "title", path)?.ok_or_else(|| error(path, "an option needs a title string"))?;
         string(option, "description", path)?;
-        out.push((value.to_owned(), title.to_owned()));
+        out.push(value.to_owned());
     }
     Ok(Some(out))
 }
 
-fn validate_enum(object: &Map<String, Value>, path: &str) -> Result<Vec<String>, String> {
+fn validate_enum(object: &Map<String, Value>, path: &str) -> Result<(), String> {
     let untitled = strings(object, "enum", path)?;
     let titled = titled_options(object, "oneOf", path)?;
     if untitled.is_some() && titled.is_some() {
         return Err(error(path, "enum and oneOf cannot both be present"));
     }
-    if let Some(values) = untitled {
-        if values.is_empty() {
-            return Err(error(path, "enum must not be empty"));
-        }
-        return Ok(values.into_iter().map(str::to_owned).collect());
+    if untitled.is_some_and(|values| values.is_empty()) {
+        return Err(error(path, "enum must not be empty"));
     }
-    if let Some(options) = titled {
-        return Ok(options.into_iter().map(|(value, _)| value.to_owned()).collect());
-    }
-    Ok(Vec::new())
+    Ok(())
 }
 
 fn validate_items(object: &Map<String, Value>, path: &str) -> Result<Vec<String>, String> {
@@ -262,10 +273,8 @@ fn validate_items(object: &Map<String, Value>, path: &str) -> Result<Vec<String>
         .ok_or_else(|| error(path, "array properties need items"))?;
     let items = as_object(items, path)?;
     keys(items, ITEMS_KEYS, path)?;
-    match items.get("type").and_then(Value::as_str) {
-        None => {}
-        Some("string") => {}
-        _ => return Err(error(path, "items.type must be string")),
+    if items.get("type").is_some_and(|type_| type_ != "string") {
+        return Err(error(path, "items.type must be string"));
     }
     let untitled = strings(items, "enum", path)?;
     let titled = if let Some(any_of) = items.get("anyOf") {
@@ -282,22 +291,16 @@ fn validate_items(object: &Map<String, Value>, path: &str) -> Result<Vec<String>
     if typed && untitled.is_none() {
         return Err(error(path, "string items need enum"));
     }
-    if !typed && titled.is_none() {
-        return Err(error(path, "items need enum or anyOf"));
-    }
     if let Some(values) = untitled {
         if values.is_empty() {
             return Err(error(path, "items.enum must not be empty"));
         }
         return Ok(values.into_iter().map(str::to_owned).collect());
     }
-    if let Some(options) = titled {
-        return Ok(options.into_iter().map(|(value, _)| value.to_owned()).collect());
-    }
-    Err(error(path, "items need enum or anyOf"))
+    titled.ok_or_else(|| error(path, "items need enum or anyOf"))
 }
 
-fn validate_property(name: &str, property: &Value) -> Result<Vec<String>, String> {
+fn validate_property(name: &str, property: &Value) -> Result<(), String> {
     let path = &format!("properties.{name}");
     if secretish(name) {
         return Err(error(
@@ -352,12 +355,11 @@ fn validate_property(name: &str, property: &Value) -> Result<Vec<String>, String
                     }
                 }
             }
-            Ok(Vec::new())
+            Ok(())
         }
         "boolean" => {
             keys(property, BOOLEAN_KEYS, path)?;
-            boolean(property, "default", path)?;
-            Ok(Vec::new())
+            boolean(property, "default", path)
         }
         "array" => {
             keys(property, ARRAY_KEYS, path)?;
@@ -366,17 +368,15 @@ fn validate_property(name: &str, property: &Value) -> Result<Vec<String>, String
             if min.is_some() && max.is_some() && min > max {
                 return Err(error(path, "minItems cannot exceed maxItems"));
             }
-            if let Some(values) = strings(property, "default", path)? {
-                let allowed = validate_items(property, path)?;
-                if values
-                    .iter()
-                    .any(|value| !allowed.iter().any(|option| option == value))
-                {
-                    return Err(error(path, "default contains a value outside items"));
-                }
-                return Ok(allowed);
+            let default = strings(property, "default", path)?.unwrap_or_default();
+            let allowed = validate_items(property, path)?;
+            if default
+                .iter()
+                .any(|value| !allowed.iter().any(|option| option == value))
+            {
+                return Err(error(path, "default contains a value outside items"));
             }
-            validate_items(property, path)
+            Ok(())
         }
         _ => Err(error(path, format!("unsupported type {type_}"))),
     }
@@ -713,10 +713,222 @@ mod tests {
         validate_schema(&schema).unwrap();
         validate_content(&schema, &json!({"choice_custom": "custom"})).unwrap();
         validate_content(&schema, &json!({"choice": "a"})).unwrap();
-        assert!(
-            validate_content(&schema, &json!({}))
-                .unwrap_err()
-                .contains("choice or choice_custom")
+        for unanswered in [
+            json!({}),
+            json!({"choice": null}),
+            json!({"choice_custom": " \n"}),
+            json!({"choice": []}),
+        ] {
+            assert_eq!(
+                validate_content(&schema, &unanswered),
+                Err("content: choice or choice_custom is required".into()),
+                "{unanswered}"
+            );
+        }
+    }
+
+    fn property(property: Value) -> Result<(), String> {
+        validate_schema(&json!({"type": "object", "properties": {"x": property}}))
+    }
+
+    fn answer(property: Value, value: Value) -> Result<(), String> {
+        validate_content(
+            &json!({"type": "object", "properties": {"x": property}}),
+            &json!({"x": value}),
+        )
+    }
+
+    #[test]
+    fn a_form_outside_the_common_subset_names_the_offending_part() {
+        let pattern = "properties.x: pattern is outside the v1/v2 common subset";
+        for (rejected, reason) in [
+            (json!({"type": "string", "pattern": "^x$"}), pattern),
+            (
+                json!({"type": "array", "items": {"anyOf": [{"const": "a", "title": "A", "pattern": "^x$"}]}}),
+                pattern,
+            ),
+            (
+                json!({"type": "string", "minItems": 1}),
+                "properties.x: unsupported key minItems",
+            ),
+            (
+                json!({"type": "string", "description": 1}),
+                "properties.x: description must be a string",
+            ),
+            (
+                json!({"type": "string", "title": "Your password"}),
+                "properties.x: form mode must not request passwords, tokens, keys, or other credentials",
+            ),
+            (
+                json!({"type": "string", "format": "ipv4"}),
+                "properties.x: format is outside the v1/v2 common subset",
+            ),
+            (
+                json!({"type": "string", "enum": []}),
+                "properties.x: enum must not be empty",
+            ),
+            (
+                json!({"type": "string", "enum": ["a"], "oneOf": [{"const": "a", "title": "A"}]}),
+                "properties.x: enum and oneOf cannot both be present",
+            ),
+            (
+                json!({"type": "boolean", "default": "yes"}),
+                "properties.x: default must be a boolean",
+            ),
+            (
+                json!({"type": "number", "default": "1"}),
+                "properties.x: default has the wrong type",
+            ),
+            (
+                json!({"type": "integer", "default": 1.5}),
+                "properties.x: default has the wrong type",
+            ),
+            (
+                json!({"type": "integer", "minimum": 0.5}),
+                "properties.x: minimum must be an integer",
+            ),
+            (
+                json!({"type": "array"}),
+                "properties.x.items: array properties need items",
+            ),
+            (
+                json!({"type": "array", "items": {"type": "string", "enum": []}}),
+                "properties.x.items: items.enum must not be empty",
+            ),
+            (
+                json!({"type": "array", "items": {"type": "string", "enum": ["a"]}, "default": ["a", "b"]}),
+                "properties.x: default contains a value outside items",
+            ),
+        ] {
+            assert_eq!(property(rejected.clone()), Err(reason.into()), "{rejected}");
+        }
+        for accepted in [
+            json!({"type": "string", "_meta": {"pattern": "^x$"}}),
+            json!({"type": "string", "format": "date-time"}),
+            json!({"type": "boolean", "default": true}),
+            json!({"type": "boolean", "default": null}),
+            json!({"type": "number", "default": 1.5, "minimum": 0.5}),
+            json!({"type": "integer", "default": 2, "minimum": 1}),
+            json!({"type": "array", "items": {"type": "string", "enum": ["a", "b"]}, "default": ["a", "b"]}),
+            json!({"type": "array", "items": {"anyOf": [{"const": "a", "title": "A"}]}, "default": ["a"]}),
+        ] {
+            assert_eq!(property(accepted.clone()), Ok(()), "{accepted}");
+        }
+    }
+
+    #[test]
+    fn items_of_a_type_other_than_string_are_rejected() {
+        assert_eq!(
+            property(json!({"type": "array", "items": {"type": 5, "enum": ["a"]}})),
+            Err("properties.x.items: items.type must be string".into())
         );
+    }
+
+    #[test]
+    fn a_range_may_be_a_single_value_but_not_empty() {
+        let items = json!({"type": "string", "enum": ["a"]});
+        let range = |type_: &str, low: &str, high: &str, min: u64, max: u64| {
+            let mut schema = json!({"type": type_, low: min, high: max});
+            if type_ == "array" {
+                schema["items"] = items.clone();
+            }
+            property(schema)
+        };
+        for (type_, low, high) in [
+            ("string", "minLength", "maxLength"),
+            ("number", "minimum", "maximum"),
+            ("integer", "minimum", "maximum"),
+            ("array", "minItems", "maxItems"),
+        ] {
+            assert_eq!(range(type_, low, high, 1, 2), Ok(()), "{type_}");
+            assert_eq!(range(type_, low, high, 2, 2), Ok(()), "{type_}");
+            assert_eq!(
+                range(type_, low, high, 3, 2),
+                Err(format!("properties.x: {low} cannot exceed {high}"))
+            );
+        }
+    }
+
+    #[test]
+    fn answers_may_reach_their_limits_but_not_pass_them() {
+        let text = json!({"type": "string", "minLength": 2, "maxLength": 3});
+        let number = json!({"type": "number", "minimum": 0.5, "maximum": 1.5});
+        let integer = json!({"type": "integer", "minimum": -1, "maximum": 3});
+        let list = json!({"type": "array", "minItems": 2, "maxItems": 3,
+            "items": {"type": "string", "enum": ["a", "b", "c", "d"]}});
+        for (schema, accepted) in [
+            (&text, json!("日本")),
+            (&text, json!("日本語")),
+            (&number, json!(0.5)),
+            (&number, json!(1)),
+            (&number, json!(1.5)),
+            (&integer, json!(-1)),
+            (&integer, json!(3)),
+            (&list, json!(["a", "b"])),
+            (&list, json!(["a", "b", "c"])),
+        ] {
+            assert_eq!(answer(schema.clone(), accepted.clone()), Ok(()), "{accepted}");
+        }
+        for (schema, rejected, reason) in [
+            (&text, json!("日"), "must have at least 2 characters"),
+            (&text, json!("日本語で"), "must have at most 3 characters"),
+            (&number, json!(0.4), "is below its minimum"),
+            (&number, json!(1.6), "is above its maximum"),
+            (&number, json!("1"), "must be a number"),
+            (&integer, json!(-2), "is below its minimum"),
+            (&integer, json!(4), "is above its maximum"),
+            (&integer, json!(1.5), "must be an integer"),
+            (&list, json!(["a"]), "has too few items"),
+            (&list, json!(["a", "b", "c", "d"]), "has too many items"),
+            (
+                &list,
+                json!(["a", "z"]),
+                "contains a value outside the offered choices",
+            ),
+            (&list, json!(["a", 1]), "must be an array of strings"),
+        ] {
+            assert_eq!(
+                answer(schema.clone(), rejected.clone()),
+                Err(format!("content.x: {reason}")),
+                "{rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_are_recognized_however_the_name_is_written() {
+        for name in [
+            "apiKey",
+            "APIKey",
+            "myAPIKey",
+            "apikey",
+            "api-key",
+            "privateKey",
+            "clientSecret",
+            "userPassword",
+            "passPhrase",
+            "accessToken",
+            "APIToken",
+            "oauth2Token",
+        ] {
+            let schema = json!({"type": "object", "properties": {name: {"type": "string"}}});
+            assert!(
+                validate_schema(&schema).is_err_and(|error| error.contains("credentials")),
+                "{name}"
+            );
+            let question = format!("What is your {name}?");
+            assert!(validate_message(&question).is_err(), "{question}");
+        }
+        for question in [
+            "Which API should the plugin call?",
+            "Which key should the list be sorted by?",
+            "Should the repository be private?",
+            "What should maxTokenCount be?",
+            "Should the API expose the tokenCount field?",
+            "Is this Token Budget enough?",
+            "Which API returns the sortKey?",
+        ] {
+            assert_eq!(validate_message(question), Ok(()), "{question}");
+        }
     }
 }

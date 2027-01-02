@@ -339,4 +339,29 @@ mod tests {
         set_plugin_enabled(&paths, "mcp", true).unwrap();
         assert!(Config::load(&paths, None).unwrap().plugins["mcp"].enabled);
     }
+
+    #[test]
+    fn a_config_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        fs::create_dir_all(paths.config_file()).unwrap();
+        let error = Config::load(&paths, None).unwrap_err().to_string();
+        assert_eq!(error, format!("cannot read {}", paths.config_file().display()));
+    }
+
+    #[test]
+    fn a_plugin_path_may_start_at_the_home_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_file(),
+            r#"{"plugins": {"home": {"path": "~/p/x.ts"}, "absolute": {"path": "/p/x.ts"}}}"#,
+        )
+        .unwrap();
+        let plugins = Config::load(&paths, None).unwrap().plugins;
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(plugins["home"].path, Some(home.join("p/x.ts")));
+        assert_eq!(plugins["absolute"].path.as_deref(), Some(Path::new("/p/x.ts")));
+    }
 }

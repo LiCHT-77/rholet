@@ -134,10 +134,33 @@ mod tests {
         let id = registry.add("mine", PluginSource::Path, offer());
         registry.add("tools", PluginSource::Builtin, offer());
         assert_eq!(registry.find(Kind::Tool, "read").unwrap().plugin, "mine");
-        assert_eq!(registry.unique(Kind::Tool).len(), 1);
+        let unique = registry.unique(Kind::Tool);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[0].plugin, "mine");
         registry.remove("tools", id);
         assert_eq!(registry.find(Kind::Tool, "read").unwrap().plugin, "mine");
         registry.remove_plugin("mine");
         assert_eq!(registry.find(Kind::Tool, "read").unwrap().plugin, "tools");
+        registry.add("mine", PluginSource::Path, offer());
+        assert_eq!(registry.unique(Kind::Tool)[0].plugin, "mine");
+    }
+
+    #[test]
+    fn a_method_is_found_only_under_the_plugin_that_exposes_it() {
+        let mut registry = Registry::default();
+        let mut expose = |plugin: &str, method: &str| {
+            let offer = Offer {
+                kind: Kind::Rpc,
+                name: method.into(),
+                spec: Value::Null,
+                handlers: BTreeMap::new(),
+            };
+            registry.add(plugin, PluginSource::Installed, offer)
+        };
+        let wanted = expose("notes", "add");
+        expose("notes", "list");
+        expose("tasks", "add");
+        assert_eq!(registry.rpc("notes", "add").unwrap().id, wanted);
+        assert!(registry.rpc("tasks", "list").is_none());
     }
 }

@@ -64,7 +64,7 @@ async fn read_target(stream: &mut TcpStream) -> Option<String> {
             return None;
         }
     }
-    let line = String::from_utf8(request).ok()?;
+    let line = String::from_utf8_lossy(&request);
     Some(line.strip_prefix("GET ")?.split(' ').next()?.to_owned())
 }
 
@@ -239,12 +239,14 @@ impl Login {
         let declined = matches!(account.session, Session::ScopeDeclined);
         let replaced = {
             let mut store = self.provider.store.lock().await?;
+            let issuer = account.issuer.clone();
             let client_id = account.client_id.clone();
             let subject = account.subject.clone();
             let replaced = store.host.account.replace(account);
             store.host.pending = None;
             store.save()?;
-            replaced.filter(|old| old.client_id != client_id || old.subject != subject)
+            replaced
+                .filter(|old| old.issuer != issuer || old.client_id != client_id || old.subject != subject)
         };
         if let Some(old) = replaced
             && let Session::SignedIn(tokens) = &old.session

@@ -12,12 +12,12 @@ use reqwest::Url;
 use rholet_protocol::{TurnOutcome, now_ms};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     os::unix::fs::PermissionsExt,
     process::{Output, Stdio},
     sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -46,6 +46,9 @@ struct Script {
     access_token: String,
     forms: Vec<(String, Form)>,
     requests: Vec<Value>,
+    visits: Vec<(String, Instant)>,
+    /// Answers given once instead of the usual one, by path. Status 0 hangs up.
+    faults: VecDeque<(&'static str, u16, Value)>,
 }
 
 /// OpenAI as Rholet sees it: the sign-in service and the API.
@@ -91,6 +94,8 @@ impl OpenAi {
                 access_token: String::new(),
                 forms: Vec::new(),
                 requests: Vec::new(),
+                visits: Vec::new(),
+                faults: VecDeque::new(),
             })),
         };
         let server = this.clone();
@@ -130,7 +135,11 @@ impl OpenAi {
             self.set(|s| s.arrived += 1);
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let (status, body) = self.answer(path, bearer, &body);
+        let (status, body) = match self.fault(path) {
+            Some((0, _)) => return None,
+            Some(fault) => fault,
+            None => self.answer(path, bearer, &body),
+        };
         let (kind, body) = match body {
             Value::Array(events) => (
                 "text/event-stream",
@@ -140,6 +149,13 @@ impl OpenAi {
         };
         let head = format!("HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n");
         stream.write_all((head + &body).as_bytes()).await.ok()
+    }
+
+    fn fault(&self, path: &str) -> Option<(u16, Value)> {
+        let mut script = self.script.lock().unwrap();
+        script.visits.push((path.into(), Instant::now()));
+        let (_, status, body) = script.faults.pop_front_if(|(at, ..)| *at == path)?;
+        Some((status, body))
     }
 
     fn answer(&self, path: &str, bearer: Option<&str>, body: &str) -> (u16, Value) {
@@ -252,6 +268,17 @@ impl OpenAi {
         forms.map(|(_, form)| form.clone()).collect()
     }
 
+    fn fail(&self, path: &'static str, faults: &[(u16, Value)]) {
+        let faults = faults.iter().map(|(status, body)| (path, *status, body.clone()));
+        self.set(|s| s.faults.extend(faults));
+    }
+
+    fn visits(&self, path: &str) -> Vec<Instant> {
+        let script = self.script.lock().unwrap();
+        let visits = script.visits.iter().filter(|(p, _)| p == path);
+        visits.map(|(_, at)| *at).collect()
+    }
+
     async fn home(&self, extra: &str) -> Home {
         let mut config = json!({
             "plugins": {"chatgpt": {"config": {"base_url": format!("{}/v1", self.url)}}}
@@ -269,7 +296,10 @@ impl OpenAi {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = tokio::process::Command::from(command).spawn().unwrap();
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
         let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
         let url = loop {
             let line = lines.next_line().await.unwrap().expect("the address is printed");
@@ -313,6 +343,21 @@ fn come_back(form: &Form, client_id: &str) -> Url {
         ("client_id", client_id),
     ];
     Url::parse_with_params(&form["redirect_uri"], answer).unwrap()
+}
+
+/// What the page that waits for the browser answers to `request`, however malformed.
+async fn send_raw(form: &Form, request: &[u8]) -> String {
+    let url = Url::parse(&form["redirect_uri"]).unwrap();
+    let address = (url.host_str().unwrap(), url.port().unwrap());
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_string(&mut answer))
+        .await
+        .expect("the connection is answered or closed")
+        .unwrap();
+    answer
 }
 
 fn stderr(output: &Output) -> String {
@@ -526,7 +571,7 @@ async fn signing_in_again_keeps_the_registration_until_another_is_wanted() {
         (&*second["client_id"], &*second["login_hint"]),
         ("client-1", "me@example.com")
     );
-    assert!(!second.contains_key("agent_name_hint"));
+    assert!(!second.contains_key("agent_name_hint") && !second.contains_key("prompt"));
     assert_eq!(second["ext_agent_host_id"], first["ext_agent_host_id"]);
 
     openai.set(|s| s.subject = "user-2");
@@ -575,7 +620,12 @@ async fn signing_out_revokes_the_session() {
     assert_eq!(openai.forms("/auth/revoke")[0]["token"], "refresh-1");
     let saved = fs::read_to_string(home.paths().account_file("chatgpt")).unwrap();
     assert!(!saved.contains("refresh-1") && !saved.contains("access-1") && saved.contains("client-1"));
-    assert_eq!(home.ok(&["logout"]).await, "No ChatGPT account was signed in");
+    let output = home.rh(&["logout"]).await;
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "No ChatGPT account was signed in\n"
+    );
+    assert_eq!(stderr(&output), "");
     let mut client = chat(&home).await;
     client.ask("hi").await;
     assert_eq!(error(&client), "not signed in to ChatGPT; run `rh login chatgpt`");
@@ -783,6 +833,10 @@ async fn provider_plugins_extend_login_and_logout() {
         .await;
     assert_eq!(client.ask("hi").await, "hello user-1");
 
+    let (output, asked) = openai.login_without_client_id(&home, &["teststatic"]).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(asked["login_hint"], "me@example.com");
+
     let revoked_before = openai.forms("/auth/revoke").len();
     openai.set(|s| s.subject = "user-2");
     let (output, _) = openai
@@ -791,4 +845,336 @@ async fn provider_plugins_extend_login_and_logout() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(openai.forms("/auth/revoke").len(), revoked_before + 1);
     assert_eq!(client.ask("hi").await, "hello user-2");
+}
+
+#[tokio::test]
+async fn a_renewal_that_fails_for_now_is_tried_again_and_keeps_the_sign_in() {
+    let openai = OpenAi::start().await;
+    openai.set(|s| s.expires_in = 1);
+    let home = openai.connected("").await;
+    openai.set(|s| s.expires_in = 3600);
+    let mut client = chat(&home).await;
+
+    openai.fail(
+        "/auth/token",
+        &[(400, json!({"error": "invalid_client"})), (200, json!("what?"))],
+    );
+    client.ask("hi").await;
+    assert_eq!(
+        error(&client),
+        "cannot renew the ChatGPT sign-in: 400 Bad Request: invalid_client"
+    );
+    client.ask("hi").await;
+    let unreadable = error(&client);
+    assert!(
+        unreadable.contains("error decoding response body"),
+        "{unreadable}"
+    );
+    assert_eq!(openai.visits("/auth/token").len(), 3);
+
+    openai.fail(
+        "/auth/token",
+        &[(503, json!({})), (429, json!({})), (0, Value::Null)],
+    );
+    openai.reply(&[message("hi")]);
+    assert_eq!(client.ask("hi").await, "hi");
+    assert_eq!(openai.visits("/auth/token").len(), 7);
+}
+
+#[tokio::test]
+async fn a_new_token_that_has_already_expired_is_not_used() {
+    let openai = OpenAi::start().await;
+    openai.set(|s| s.expires_in = 0);
+    let home = openai.connected("").await;
+    let mut client = chat(&home).await;
+    client.ask("hi").await;
+    assert_eq!(
+        error(&client),
+        "cannot renew the ChatGPT sign-in: the new token has already expired"
+    );
+    assert_eq!(openai.forms("/auth/token").len(), 2);
+}
+
+#[tokio::test]
+async fn signing_out_insists_on_the_revocation_only_while_that_can_help() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let busy = (503, json!({}));
+    let logout = async |path: &'static str, faults: &[(u16, Value)]| {
+        let (output, _) = openai.login(&home, &[], "client-1").await;
+        assert!(output.status.success(), "{}", stderr(&output));
+        openai.set(|s| s.visits.clear());
+        openai.fail(path, faults);
+        let output = home.rh(&["logout"]).await;
+        let saved = fs::read_to_string(home.paths().account_file("chatgpt")).unwrap();
+        assert!(!saved.contains("refresh-"));
+        (output, openai.visits(path))
+    };
+
+    let (output, visits) = logout("/auth/revoke", &[busy.clone(), busy.clone()]).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(visits.len(), 3);
+    assert!(visits[2] - visits[0] >= Duration::from_millis(1500));
+
+    let refused = (400, json!({"error": "unsupported_token_type"}));
+    for (path, faults, tries) in [
+        ("/auth/revoke", vec![busy.clone(), busy.clone(), busy], 3),
+        ("/auth/revoke", vec![refused], 1),
+        (
+            "/.well-known/openid-configuration",
+            vec![(200, json!("what?"))],
+            1,
+        ),
+    ] {
+        let (output, visits) = logout(path, &faults).await;
+        assert!(stderr(&output).contains("signed out on this machine, but ChatGPT did not confirm it"));
+        assert_eq!(visits.len(), tries, "{path} {faults:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_registration_belongs_to_the_service_that_issued_it() {
+    let (one, two) = (OpenAi::start().await, OpenAi::start().await);
+    let home = one.home("").await;
+    one.fail("/auth/token", &[(400, json!({"error": "invalid_grant"}))]);
+    let (output, _) = one.login(&home, &[], "client-1").await;
+    assert!(stderr(&output).contains("did not complete the sign-in"));
+
+    let (output, asked) = two.login(&home, &[], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(asked["client_id"], "dynamic_agent_client");
+
+    let (output, asked) = one.login(&home, &[], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(asked["client_id"], "dynamic_agent_client");
+    let revoked = two.forms("/auth/revoke");
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0]["token"], "refresh-1");
+}
+
+#[tokio::test]
+async fn answers_from_elsewhere_end_the_sign_in() {
+    let openai = OpenAi::start().await;
+    let home = openai.connected("").await;
+    for (name, value, reason) in [
+        (
+            "iss",
+            "https://issuer.invalid",
+            "the answer came from another sign-in service",
+        ),
+        (
+            "client_id",
+            "client-2",
+            "the answer belongs to another registration",
+        ),
+        ("error", "access_denied", "the sign-in was refused: access_denied"),
+    ] {
+        let (child, form) = openai.open_login(&home, &[]).await;
+        let answer = [("code", "the-code"), ("state", &form["state"]), (name, value)];
+        let back = Url::parse_with_params(&form["redirect_uri"], answer).unwrap();
+        let page = reqwest::get(back).await.unwrap().text().await.unwrap();
+        assert!(page.contains("The sign-in failed"), "{page}");
+        let output = child.wait_with_output().await.unwrap();
+        assert!(stderr(&output).contains(reason), "{}", stderr(&output));
+    }
+    assert_eq!(openai.forms("/auth/token").len(), 1);
+
+    let (child, form) = openai.open_login(&home, &[]).await;
+    let mut back = come_back(&form, "client-1");
+    back.query_pairs_mut().append_pair("iss", &openai.url);
+    reqwest::get(back).await.unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[tokio::test]
+async fn every_sign_in_has_secrets_of_its_own() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let (_, first) = openai.login(&home, &[], "client-1").await;
+    let (_, second) = openai.login(&home, &[], "client-1").await;
+    let grants = openai.forms("/auth/token");
+    let secrets = [
+        &first["state"],
+        &first["nonce"],
+        &grants[0]["code_verifier"],
+        &second["state"],
+        &second["nonce"],
+        &grants[1]["code_verifier"],
+    ];
+    assert!(secrets.iter().all(|s| s.len() >= 43), "{secrets:?}");
+    assert_eq!(secrets.iter().collect::<HashSet<_>>().len(), 6, "{secrets:?}");
+}
+
+#[tokio::test]
+async fn the_page_that_waits_for_the_browser_copes_with_any_request() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let (child, form) = openai.open_login(&home, &[]).await;
+    let request = |target: &str, cookie: &[u8]| {
+        let head = format!("GET {target} HTTP/1.1\r\ncookie: ");
+        [head.as_bytes(), cookie, b"\r\n\r\n"].concat()
+    };
+    assert_eq!(send_raw(&form, b"GET /").await, "");
+
+    let most = 64 * 1024;
+    let padding = most - request("/", b"").len();
+    let answer = send_raw(&form, &request("/", &vec![b'x'; padding])).await;
+    assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+    assert_eq!(send_raw(&form, &request("/", &vec![b'x'; padding + 1])).await, "");
+
+    let back = come_back(&form, "client-1");
+    let target = format!("{}?{}", back.path(), back.query().unwrap());
+    let answer = send_raw(&form, &request(&target, b"name=Andr\xe9")).await;
+    assert!(answer.contains("You are signed in"), "{answer:?}");
+    assert!(child.wait_with_output().await.unwrap().status.success());
+}
+
+#[tokio::test]
+async fn an_account_file_that_cannot_be_read_is_not_taken_for_a_missing_one() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    fs::create_dir_all(home.paths().account_file("chatgpt")).unwrap();
+    let output = home.rh(&["logout"]).await;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("cannot read"), "{}", stderr(&output));
+}
+
+/// A plugin directory named `name` whose entry registers what `body` says.
+fn provider_plugin(home: &Home, name: &str, manifest: &str, body: &str) -> Value {
+    let plugin = home.project().join(name);
+    fs::create_dir(&plugin).unwrap();
+    fs::write(
+        plugin.join("rholet.toml"),
+        format!("name = \"{name}\"\n{manifest}"),
+    )
+    .unwrap();
+    let code = format!(
+        r#"import {{ definePlugin }} from "@rholet/sdk";
+        export default definePlugin((rholet) => {{
+          const provider = (id, auth) => rholet.providers.register({{
+            id,
+            auth: {{
+              type: "oauth",
+              display_name: id,
+              issuer: "https://issuer.invalid",
+              resource: "https://api.openai.com/v1",
+              scope: "openid",
+              registration_client_id: "dynamic_agent_client",
+              ...auth,
+            }},
+            async *stream() {{}},
+          }});
+          {body}
+        }});"#
+    );
+    fs::write(plugin.join("index.ts"), code).unwrap();
+    json!({"path": plugin})
+}
+
+#[tokio::test]
+async fn a_provider_can_look_around_while_it_declares_its_sign_in() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let body = r#"
+        rholet.log.info("declaring");
+        rholet.ui.notify("using the preview");
+        provider("draft", {}).dispose();
+        provider("final", { display_name: rholet.env("HOME") ? "Final" : "Homeless" });
+    "#;
+    let plugin = provider_plugin(&home, "looker", "", body);
+    home.configure(&json!({"plugins": {"chatgpt": {"enabled": false}, "looker": plugin}}).to_string());
+    let (output, _) = openai.login(&home, &[], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Signed in to Final"));
+    assert!(stderr(&output).contains("rh: looker: using the preview\n"));
+}
+
+#[tokio::test]
+async fn a_provider_that_is_off_or_needs_configuration_does_not_sign_in() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let manifest = "activate = \"demand\"\nproviders = [\"lazy\"]\nneeds_config = true";
+    let plugin = provider_plugin(&home, "lazy", manifest, r#"provider("lazy", {});"#);
+    let configure = |change: Value| {
+        let mut plugins = json!({"chatgpt": {"enabled": false}, "lazy": plugin});
+        merge_json(&mut plugins, json!({"lazy": change}));
+        home.configure(&json!({"plugins": plugins}).to_string());
+    };
+    for change in [
+        json!({}),
+        json!({"config": {}}),
+        json!({"config": {"team": "a"}, "enabled": false}),
+    ] {
+        configure(change);
+        let output = home.rh(&["login", "--no-browser", "lazy"]).await;
+        assert!(
+            stderr(&output).contains("no plugin provides the account of lazy"),
+            "{}",
+            stderr(&output)
+        );
+        let output = home.rh(&["login", "--no-browser"]).await;
+        assert!(
+            stderr(&output).contains("no provider with an account sign-in is installed"),
+            "{}",
+            stderr(&output)
+        );
+    }
+    configure(json!({"config": {"team": "a"}}));
+    let (output, _) = openai.login(&home, &[], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+}
+
+#[tokio::test]
+async fn an_invalid_declaration_is_explained_and_does_not_block_other_providers() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let body = r#"provider("bad", { scope: undefined }); provider("good", {});"#;
+    let plugin = provider_plugin(&home, "pair", "", body);
+    home.configure(&json!({"plugins": {"pair": plugin}}).to_string());
+    let reason = "the account sign-in of bad is invalid: missing field `scope`";
+    let output = home.rh(&["login", "--no-browser", "bad"]).await;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("the account sign-in of bad is invalid"));
+    assert!(stderr(&output).contains("missing field `scope`"));
+    let (output, _) = openai.login(&home, &["good"], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains(reason), "{}", stderr(&output));
+}
+
+#[tokio::test]
+async fn the_memory_limit_of_plugins_holds_during_a_sign_in() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let filling = |name: &str, mebibytes: u32| {
+        let body = format!(
+            r#"provider("{name}", {{}});
+            const all = [];
+            for (let i = 0; i < {mebibytes}; i++) all.push("x".repeat(1024 * 1024 + i));"#
+        );
+        provider_plugin(&home, name, "", &body)
+    };
+    let plugins = json!({"greedy": filling("greedy", 64), "modest": filling("modest", 8)});
+    home.configure(&json!({"limits": {"js_memory_mb": 32}, "plugins": plugins}).to_string());
+    let (output, _) = openai.login(&home, &["modest"], "client-1").await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = home.rh(&["login", "--no-browser", "greedy"]).await;
+    assert!(
+        stderr(&output).contains("plugin greedy was stopped: out of memory"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[tokio::test]
+async fn a_provider_that_asks_for_a_prompt_of_its_own_keeps_it() {
+    let openai = OpenAi::start().await;
+    let home = openai.home("").await;
+    let body = r#"provider("own", { required_scope: "plan", authorization_params: { prompt: "login" } });"#;
+    let plugin = provider_plugin(&home, "own", "", body);
+    home.configure(&json!({"plugins": {"chatgpt": {"enabled": false}, "own": plugin}}).to_string());
+    let (output, _) = openai.login(&home, &[], "client-1").await;
+    assert!(stderr(&output).contains("was not allowed"), "{}", stderr(&output));
+    let (_, asked) = openai.login(&home, &[], "client-1").await;
+    assert_eq!((&*asked["client_id"], &*asked["prompt"]), ("client-1", "login"));
 }

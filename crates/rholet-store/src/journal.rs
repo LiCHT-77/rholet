@@ -26,16 +26,17 @@ impl Journal {
             .with_context(|| format!("cannot open {}", path.display()))?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
-        let complete = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        if complete < text.len() {
-            file.set_len(complete as u64)?;
+        let complete = complete_lines(&text);
+        let len = complete.len() as u64;
+        if complete.len() < text.len() {
+            file.set_len(len)?;
         }
-        let (generation, events) = parse_with_generation(&text[..complete], path)?;
+        let (generation, events) = parse_with_generation(complete, path)?;
         Ok((
             Self {
                 file,
                 path: path.to_owned(),
-                len: complete as u64,
+                len,
                 compacted_len: 0,
                 generation,
             },
@@ -85,8 +86,8 @@ impl Journal {
         let mut file = File::open(path)?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)?;
-        let complete = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let generation = text[..complete]
+        let complete = complete_lines(&text);
+        let generation = complete
             .split(|b| *b == b'\n')
             .find(|line| !line.is_empty())
             .and_then(generation_header)
@@ -99,10 +100,7 @@ impl Journal {
         let mut events = Vec::new();
         let mut bytes = 1024;
         let mut has_more = false;
-        for line in text[..complete]
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-        {
+        for line in complete.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
             if generation_header(line).is_some() {
                 continue;
             }
@@ -112,11 +110,7 @@ impl Journal {
                 continue;
             }
             let cost = line.len() + 1;
-            if !events.is_empty() && (events.len() >= limit || bytes + cost > byte_budget) {
-                has_more = true;
-                break;
-            }
-            if events.len() >= limit {
+            if events.len() >= limit || (!events.is_empty() && bytes + cost > byte_budget) {
                 has_more = true;
                 break;
             }
@@ -163,6 +157,12 @@ impl Journal {
         }
         result
     }
+}
+
+/// Leaves out the start of a line that a crash cut off.
+fn complete_lines(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    &text[..end]
 }
 
 fn generation_header(line: &[u8]) -> Option<u64> {
@@ -290,8 +290,7 @@ pub fn compact_events(state: &SessionState, seq: u64, at: u64) -> Vec<EventEnvel
 
 pub fn summarize(path: &Path) -> Result<Option<SessionSummary>> {
     let text = std::fs::read(path)?;
-    let complete = text.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    let events = parse(&text[..complete], path)?;
+    let events = parse(complete_lines(&text), path)?;
     Ok(fold(&events).map(|state| SessionSummary {
         status: rholet_protocol::SessionStatus::Stopped,
         updated_at: events.last().map_or(0, |e| e.at),
@@ -443,5 +442,60 @@ mod tests {
         let (_, reopened) = Journal::open(&path).unwrap();
         assert_eq!(fold(&reopened), Some(state));
         assert!(journal.len() < before);
+    }
+
+    fn notice(seq: u64) -> EventEnvelope {
+        serde_json::from_value(serde_json::json!({"seq": seq, "at": seq, "type": "notice",
+            "notice": {"id": "n", "level": "info", "source": "t", "text": "x", "created_at": 1}}))
+        .unwrap()
+    }
+
+    #[test]
+    fn events_are_paged_by_count_and_size_and_skip_a_torn_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j");
+        let mut journal = Journal::open(&path).unwrap().0;
+        assert!(journal.is_empty());
+        let mut ends = Vec::new();
+        for event in [created(), notice(2), notice(4)] {
+            journal.append(&event).unwrap();
+            ends.push(std::fs::metadata(&path).unwrap().len() as usize);
+        }
+        assert!(!journal.is_empty());
+        let mut raw = OpenOptions::new().append(true).open(&path).unwrap();
+        raw.write_all(b"{\"seq\":5,\"at").unwrap();
+
+        let page = |after: Option<EventCursor>, limit, budget| {
+            let (events, has_more, generation, reset) =
+                Journal::events_after(&path, after, limit, budget).unwrap();
+            assert_eq!((generation, reset), (0, false));
+            (events.iter().map(|e| e.seq).collect::<Vec<_>>(), has_more)
+        };
+        let all = usize::MAX;
+        assert_eq!(page(None, 3, all), (vec![1, 2, 4], false));
+        assert_eq!(page(None, 2, all), (vec![1, 2], true));
+        assert_eq!(page(Some(EventCursor::new(0, 2)), 3, all), (vec![4], false));
+        assert_eq!(page(Some(EventCursor::new(0, 4)), 3, all), (vec![], false));
+        assert_eq!(page(None, 3, 1024 + ends[2]), (vec![1, 2, 4], false));
+        assert_eq!(page(None, 3, 1024 + ends[2] - 1), (vec![1, 2], true));
+        assert_eq!(page(None, 3, 1024 + ends[1]), (vec![1, 2], true));
+        assert_eq!(page(None, 3, 0), (vec![1], true));
+
+        assert_eq!(summarize(&path).unwrap().unwrap().updated_at, 4);
+    }
+
+    #[test]
+    fn a_cursor_from_before_a_compaction_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j");
+        let mut journal = Journal::open(&path).unwrap().0;
+        journal.rewrite(&[created(), notice(2)], 3).unwrap();
+        journal.append(&notice(3)).unwrap();
+        let replay = |generation| {
+            let after = Some(EventCursor::new(generation, 2));
+            Journal::events_after(&path, after, 10, usize::MAX).unwrap()
+        };
+        assert_eq!(replay(2), (vec![created(), notice(2), notice(3)], false, 3, true));
+        assert_eq!(replay(3), (vec![notice(3)], false, 3, false));
     }
 }

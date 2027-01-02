@@ -174,10 +174,6 @@ impl OAuthProvider {
     pub fn spec(&self) -> &OAuthSpec {
         &self.spec
     }
-
-    pub fn provider(&self) -> &str {
-        &self.provider
-    }
 }
 
 enum AccountAccess {
@@ -192,7 +188,7 @@ impl Account {
         match &self.session {
             Session::SignedOut => AccountAccess::SignedOut,
             Session::ScopeDeclined => AccountAccess::ScopeDeclined,
-            Session::SignedIn(tokens) if tokens.expires_at > now_ms() + RENEW_BEFORE_MS => {
+            Session::SignedIn(tokens) if !tokens.expired_at(now_ms() + RENEW_BEFORE_MS) => {
                 AccountAccess::Ready(Access {
                     id: self.subject.clone(),
                     client_id: self.client_id.clone(),
@@ -269,7 +265,7 @@ impl OAuthProvider {
         };
         let access = match self.account_access(account) {
             Err(AccountAccess::Renew) => match &account.session {
-                Session::SignedIn(tokens) if tokens.expires_at > now_ms() => Ok(Access {
+                Session::SignedIn(tokens) if !tokens.expired_at(now_ms()) => Ok(Access {
                     id: account.subject.clone(),
                     client_id: account.client_id.clone(),
                     token: tokens.access_token.clone(),

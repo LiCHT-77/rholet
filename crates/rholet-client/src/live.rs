@@ -39,3 +39,32 @@ impl Live {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_event_already_in_the_snapshot_is_not_applied_again() {
+        let meta =
+            serde_json::from_value(json!({"id": "s", "cwd": "/", "created_at": 1, "depth": 0})).unwrap();
+        let mut live = Live(Snapshot {
+            seq: 5,
+            status: rholet_protocol::SessionStatus::Idle,
+            state: rholet_protocol::SessionState::new(meta),
+            has_history: false,
+            history_before: None,
+        });
+        let notice = |seq: u64| {
+            serde_json::from_value(json!({"seq": seq, "at": 1, "type": "notice",
+                "notice": {"id": seq.to_string(), "level": "info", "source": "t", "text": "x", "created_at": 1}}))
+            .unwrap()
+        };
+        for seq in [4, 5, 6, 6, 8] {
+            live.apply(&notice(seq));
+        }
+        let applied: Vec<_> = live.0.state.notices.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!((applied, live.0.seq), (vec!["6", "8"], 8));
+    }
+}

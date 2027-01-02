@@ -212,17 +212,29 @@ fn grep(cwd: &Path, args: Grep, cancelled: &AtomicBool) -> OpResult {
         .build()
         .map_err(PluginError::new)?;
     let filter = args.glob.as_deref().map(matcher).transpose()?;
+    let absolute = args.glob.is_some_and(|glob| glob.starts_with('/'));
+    let searched = match root.parent() {
+        Some(parent) if root.is_file() => parent,
+        _ => &root,
+    };
+    let selected = |path: &Path| {
+        filter.as_ref().is_none_or(|filter| {
+            let below = |base| path.strip_prefix(base).is_ok_and(|path| filter.is_match(path));
+            if absolute {
+                filter.is_match(path)
+            } else {
+                below(searched) || below(cwd)
+            }
+        })
+    };
     let mut matches = Vec::new();
     for entry in walk(&root).flatten() {
         if cancelled.load(Ordering::Relaxed) {
             return Err(PluginError::aborted());
         }
         let path = entry.path();
-        let relative = path.strip_prefix(&root).unwrap_or(path);
         if !entry.file_type().is_some_and(|t| t.is_file())
-            || filter
-                .as_ref()
-                .is_some_and(|f| !f.is_match(relative) && !f.is_match(path))
+            || !selected(path)
             || entry.metadata().is_ok_and(|m| m.len() > MAX_GREP_FILE)
         {
             continue;
@@ -291,6 +303,86 @@ mod tests {
         );
         let args = json!({"pattern": "fn", "path": ".", "ignore_case": false, "limit": 1});
         assert_eq!(call(dir.path(), "fs.grep", args).unwrap()["truncated"], true);
+    }
+
+    #[test]
+    fn grep_searches_only_the_files_its_glob_selects() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("tests/project");
+        fs::create_dir_all(project.join("src/tests")).unwrap();
+        for file in ["src/a.rs", "src/a.md", "src/tests/b.rs"] {
+            fs::write(project.join(file), "needle\n").unwrap();
+        }
+        let found = |path: &str, glob: &str| {
+            let args =
+                json!({"pattern": "needle", "path": path, "glob": glob, "ignore_case": false, "limit": 10});
+            let result = call(&project, "fs.grep", args).unwrap();
+            let matches = result["matches"].as_array().unwrap().iter();
+            matches
+                .map(|m| m["path"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found(".", "*.rs"), ["src/a.rs", "src/tests/b.rs"]);
+        assert_eq!(found(".", "src/*.rs"), ["src/a.rs"]);
+        assert_eq!(found("src/a.rs", "*.rs"), ["src/a.rs"]);
+        assert!(found("src/a.md", "*.rs").is_empty());
+        let absolute = format!("{}/src/*.rs", project.display());
+        assert_eq!(found("src", &absolute), ["src/a.rs"]);
+        assert_eq!(found(".", "**/tests/**"), ["src/tests/b.rs"]);
+        assert_eq!(found("src", "**/src/*.rs"), ["src/a.rs"]);
+        assert_eq!(found("src", "src/*.rs"), ["src/a.rs"]);
+        assert_eq!(found("src", "tests/*.rs"), ["src/tests/b.rs"]);
+        assert!(found("src/a.rs", "**/tests/**").is_empty());
+    }
+
+    #[test]
+    fn grep_skips_files_over_ten_mebibytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = 10 * 1024 * 1024;
+        for (name, size) in [("at.txt", limit), ("over.txt", limit + 1)] {
+            let mut text = b"needle\n".to_vec();
+            text.resize(size, b'x');
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let args = json!({"pattern": "needle", "path": ".", "ignore_case": false, "limit": 10});
+        assert_eq!(
+            call(dir.path(), "fs.grep", args).unwrap()["matches"],
+            json!([{"path": "at.txt", "line": 1, "text": "needle"}])
+        );
+    }
+
+    #[test]
+    fn a_search_nobody_waits_for_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0");
+        fs::write(&file, "x\n".repeat(5 * 1024 * 1024)).unwrap();
+        for i in 1..2000 {
+            fs::hard_link(&file, dir.path().join(i.to_string())).unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let args = json!({"pattern": "needle", "path": ".", "ignore_case": false, "limit": 1});
+        let search = super::call(dir.path(), "fs.grep", args);
+        let gave_up = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(200), search)
+                .await
+                .is_err()
+        });
+        assert!(gave_up);
+        let stopping = std::time::Instant::now();
+        drop(runtime);
+        assert!(stopping.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stat_tells_a_missing_file_from_one_it_cannot_look_at() {
+        let dir = fixture();
+        std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+        let stat = |path: &str| call(dir.path(), "fs.stat", json!({"path": path}));
+        assert_eq!(stat("missing").unwrap(), Value::Null);
+        assert!(stat("loop").unwrap_err().message.contains("loop: "));
     }
 
     #[test]

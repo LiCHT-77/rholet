@@ -5,7 +5,7 @@ use crate::{
     transpile::transpile,
 };
 use futures_util::{FutureExt, future::BoxFuture};
-use rquickjs::{CatchResultExt, Context, Ctx, Function, Module, Object, Promise, Runtime};
+use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Function, Module, Object, Promise, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -217,6 +217,14 @@ struct Instance {
     resources: Resources,
 }
 
+impl Instance {
+    fn fail_calls(&self, error: &PluginError) {
+        for (_, reply) in self.calls.borrow_mut().drain() {
+            let _ = reply.send(Err(error.clone()));
+        }
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
         self.ops.get_mut().drain().for_each(|(_, op)| op.abort());
@@ -286,7 +294,10 @@ impl Engine {
         let result = instance.context.with(|ctx| {
             let result = f(ctx.clone());
             while let Err(e) = ctx.drain_jobs() {
-                tracing::warn!(plugin = instance.name, "a job failed: {e:?}");
+                match e.into_value(&ctx) {
+                    Ok(error) if error.is_uncatchable_error() => self.stopped(instance, &error),
+                    error => tracing::warn!(plugin = instance.name, "a job failed: {error:?}"),
+                }
             }
             result
         });
@@ -297,11 +308,21 @@ impl Engine {
                 self.busy.as_secs_f32()
             ));
             tracing::error!("{error}");
-            for (_, reply) in instance.calls.borrow_mut().drain() {
-                let _ = reply.send(Err(error.clone()));
-            }
+            instance.fail_calls(&error);
         }
         result
+    }
+
+    /// An error that JavaScript cannot catch, such as running out of memory, ends its code
+    /// without settling the promises that calls wait for.
+    fn stopped(&self, instance: &Instance, error: &rquickjs::Value<'_>) {
+        if self.interrupted.get() {
+            return;
+        }
+        let reason = error.as_exception().and_then(|e| e.message()).unwrap_or_default();
+        let error = PluginError::new(format!("plugin {} was stopped: {reason}", instance.name));
+        tracing::error!("{error}");
+        instance.fail_calls(&error);
     }
 
     async fn load(self: &Rc<Self>, spec: PluginSpec, info: Value) -> OpResult<()> {
@@ -438,17 +459,17 @@ impl Engine {
                     .get::<_, Object>("__bridge")
                     .and_then(|b| b.get::<_, Function>(function))
                     .and_then(|f| f.call::<_, ()>(args));
-                if let Err(e) = result.catch(&ctx) {
-                    tracing::warn!(plugin = instance.name, "{function} failed: {e}");
+                match result.catch(&ctx) {
+                    Err(CaughtError::Exception(e)) => self.stopped(instance, &e),
+                    Err(e) => tracing::warn!(plugin = instance.name, "{function} failed: {e}"),
+                    Ok(()) => {}
                 }
             });
         }));
         if let Err(panic) = result {
             let error = panic_error(panic);
             tracing::error!(plugin = instance.name, "{error}");
-            for (_, reply) in instance.calls.borrow_mut().drain() {
-                let _ = reply.send(Err(error.clone()));
-            }
+            instance.fail_calls(&error);
         }
     }
 
