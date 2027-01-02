@@ -1,17 +1,17 @@
 use crate::{
-    args::{OnApproval, Run},
+    args::{OnApproval, Run, SessionOptions},
     sessions::{create_params, exit_code, send},
     stdio::{print, print_answer, read_prompt},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
-    Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, Event, ExecStatus, NoticeLevel,
-    SessionStatus, TurnOutcome,
+    Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, Event, EventEnvelope, ExecStatus,
+    NoticeLevel, PromptId, SessionStatus, TurnId, TurnOutcome,
     method::{ApprovalParams, ElicitationParams, PromptResult, WaitParams, WaitResult, session as methods},
 };
-use serde_json::{Value, json};
-use std::process::ExitCode;
+use serde_json::{Map, Value, json};
+use std::{ops::ControlFlow, process::ExitCode};
 
 async fn stop_created_session(endpoint: &Endpoint, session: &SessionConnection, id: &str) -> Result<()> {
     let snapshot: rholet_protocol::Snapshot = session.rpc.call(methods::GET, json!({})).await?;
@@ -30,73 +30,33 @@ async fn stop_created_session(endpoint: &Endpoint, session: &SessionConnection, 
     Ok(())
 }
 
+fn settings_patch(options: &SessionOptions) -> Map<String, Value> {
+    let mut patch = Map::new();
+    if let Some(model) = &options.model {
+        patch.insert("model".into(), model.clone().into());
+    }
+    if let Some(effort) = &options.effort {
+        patch.insert("effort".into(), effort.clone().into());
+    }
+    patch
+}
+
 pub async fn run(endpoint: &Endpoint, args: Run, remote: bool) -> Result<ExitCode> {
     let prompt = read_prompt(&args.prompt)?;
     let broker = endpoint.connect().await?;
-    let model_update = args.new.model.clone();
-    let effort_update = args.new.effort.clone();
+    let patch = settings_patch(&args.new);
     let (id, created) = match args.session {
         Some(session) => (session, false),
         None => (broker.create(create_params(args.new, remote)?).await?.0, true),
     };
-    let mut session = broker.attach(&id).await?;
-    if !created && (model_update.is_some() || effort_update.is_some()) {
-        let mut patch = serde_json::Map::new();
-        if let Some(model) = model_update {
-            patch.insert("model".into(), model.into());
-        }
-        if let Some(effort) = effort_update {
-            patch.insert("effort".into(), effort.into());
-        }
+    let session = broker.attach(&id).await?;
+    if !created && !patch.is_empty() {
         session
             .rpc
             .call::<Value>(methods::UPDATE, Value::Object(patch))
             .await?;
     }
-    let mut live = Live::subscribe(&session.rpc).await?;
-    let mut target_turn = None;
-
-    let cancel_elicitation = async |elicitation: &Elicitation| -> Result<()> {
-        if !args.json {
-            let what = match elicitation.mode {
-                ElicitationMode::Form { .. } => "display the input form",
-                ElicitationMode::Url { .. } => "ask to open a web page",
-            };
-            eprintln!("rh run cannot {what}; cancelling it: {}", elicitation.message);
-        }
-        let params = ElicitationParams {
-            elicitation_id: elicitation.id.clone(),
-            action: ElicitationAction::Cancel,
-        };
-        // Another client may have been faster.
-        let _ = session
-            .rpc
-            .call::<Value>(methods::ELICITATION_RESPOND, params)
-            .await;
-        Ok(())
-    };
-
-    let answer = async |approval: &Approval| -> Result<()> {
-        let decision = match args.on_approval {
-            OnApproval::Wait => {
-                eprintln!(
-                    "waiting for approval: {}\n  rh approve {id} {}",
-                    approval.title, approval.id
-                );
-                return Ok(());
-            }
-            OnApproval::Allow => Decision::Allow,
-            OnApproval::Deny => Decision::Deny,
-        };
-        let params = ApprovalParams {
-            approval_id: approval.id.clone(),
-            decision,
-            reason: None,
-        };
-        // Another client may have been faster.
-        let _ = session.rpc.call::<Value>(methods::APPROVAL_RESPOND, params).await;
-        Ok(())
-    };
+    let live = Live::subscribe(&session.rpc).await?;
 
     let sent = match send(&session, prompt).await {
         Ok(sent) => sent,
@@ -118,105 +78,181 @@ pub async fn run(endpoint: &Endpoint, args: Run, remote: bool) -> Result<ExitCod
         PromptResult::Queued { prompt_id } => prompt_id,
     };
 
-    let outcome = loop {
-        let notification = session
-            .notifications
-            .recv()
-            .await
-            .context("the connection closed")?;
-        let event = match Update::read(notification)? {
-            Some(Update::Event(event)) => event,
-            Some(Update::Lagged) => {
-                let old = std::mem::replace(&mut live, Live::subscribe(&session.rpc).await?);
-                if let Some(message) = live
-                    .0
-                    .state
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.prompt_id.as_ref() == Some(&prompt_id))
-                {
-                    target_turn = message.turn_id.clone();
-                }
-                if let Some(outcome) = target_turn
-                    .as_ref()
-                    .and_then(|turn| live.0.state.turn_outcomes.get(turn))
-                {
-                    break Some(outcome.clone());
-                }
-                if matches!(live.0.status, SessionStatus::Idle | SessionStatus::Failed) {
-                    let waited: WaitResult = session
-                        .rpc
-                        .call(
-                            methods::WAIT,
-                            WaitParams {
-                                prompt_id: Some(prompt_id.clone()),
-                            },
-                        )
-                        .await?;
-                    break waited.outcome;
-                }
-                for approval in &live.0.state.approvals {
-                    if !old.0.state.approvals.contains(approval) {
-                        answer(approval).await?;
-                    }
-                }
-                if target_turn.is_some() {
-                    for elicitation in &live.0.state.elicitations {
-                        cancel_elicitation(elicitation).await?;
-                    }
-                }
-                continue;
-            }
-            Some(Update::Closed) => anyhow::bail!("the session was stopped"),
-            None => continue,
-        };
-        live.apply(&event);
-        if args.json {
-            print(json!(event))?;
-        }
-        match event.event {
-            Event::PromptDequeued {
-                prompt_id: id,
-                turn_id,
-            } if id == prompt_id => {
-                target_turn = turn_id;
-                if target_turn.is_none() {
-                    break Some(TurnOutcome::Cancelled);
-                }
-            }
-            Event::ToolStarted { run } if !args.json => eprintln!("[{}] {}", run.name, run.title),
-            Event::Notice { notice } if !args.json && notice.level != NoticeLevel::Info => {
-                eprintln!("{}: {}", notice.source, notice.text);
-            }
-            Event::ApprovalRequested { approval } => answer(&approval).await?,
-            Event::ElicitationRequested { elicitation } if target_turn.is_some() => {
-                cancel_elicitation(&elicitation).await?;
-            }
-            Event::TurnFinished { turn_id, outcome } if target_turn.as_ref() == Some(&turn_id) => {
-                break Some(outcome);
-            }
-            Event::PersistenceFailed { error } => break Some(TurnOutcome::Failed { error }),
-            _ => {}
-        }
+    let mut prompt = QueuedPrompt {
+        session,
+        session_id: id,
+        live,
+        id: prompt_id,
+        turn: None,
+        json: args.json,
+        on_approval: args.on_approval,
     };
-
-    let waited: WaitResult = session
-        .rpc
-        .call(
-            methods::WAIT,
-            WaitParams {
-                prompt_id: Some(prompt_id),
-            },
-        )
-        .await?;
+    let outcome = prompt.follow().await?;
+    let waited = prompt.wait().await?;
     if !args.json
         && let (Some(TurnOutcome::Completed), Some(text)) = (&waited.outcome, waited.text)
     {
         print_answer(&text)?;
     }
     if created {
-        stop_created_session(endpoint, &session, &id).await?;
+        stop_created_session(endpoint, &prompt.session, &prompt.session_id).await?;
     }
     exit_code(waited.outcome.or(outcome))
+}
+
+/// The prompt of this run, followed from the queue to the end of its turn.
+struct QueuedPrompt {
+    session: SessionConnection,
+    session_id: String,
+    live: Live,
+    id: PromptId,
+    /// Unknown until the prompt leaves the queue.
+    turn: Option<TurnId>,
+    json: bool,
+    on_approval: OnApproval,
+}
+
+impl QueuedPrompt {
+    async fn follow(&mut self) -> Result<Option<TurnOutcome>> {
+        loop {
+            let notification = self
+                .session
+                .notifications
+                .recv()
+                .await
+                .context("the connection closed")?;
+            let step = match Update::read(notification)? {
+                Some(Update::Event(event)) => self.on_event(*event).await?,
+                Some(Update::Lagged) => self.catch_up().await?,
+                Some(Update::Closed) => bail!("the session was stopped"),
+                None => continue,
+            };
+            if let ControlFlow::Break(outcome) = step {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    async fn on_event(&mut self, event: EventEnvelope) -> Result<ControlFlow<Option<TurnOutcome>>> {
+        self.live.apply(&event);
+        if self.json {
+            print(json!(event))?;
+        } else {
+            report_progress(&event.event);
+        }
+        match event.event {
+            Event::PromptDequeued { prompt_id, turn_id } if prompt_id == self.id => {
+                self.turn = turn_id;
+                if self.turn.is_none() {
+                    return Ok(ControlFlow::Break(Some(TurnOutcome::Cancelled)));
+                }
+            }
+            Event::ApprovalRequested { approval } => self.answer(&approval).await,
+            Event::ElicitationRequested { elicitation } if self.turn.is_some() => {
+                self.cancel_elicitation(&elicitation).await;
+            }
+            Event::TurnFinished { turn_id, outcome } if self.turn.as_ref() == Some(&turn_id) => {
+                return Ok(ControlFlow::Break(Some(outcome)));
+            }
+            Event::PersistenceFailed { error } => {
+                return Ok(ControlFlow::Break(Some(TurnOutcome::Failed { error })));
+            }
+            _ => {}
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Takes a fresh snapshot after events were dropped and acts on what they would have told.
+    async fn catch_up(&mut self) -> Result<ControlFlow<Option<TurnOutcome>>> {
+        let fresh = Live::subscribe(&self.session.rpc).await?;
+        let old = std::mem::replace(&mut self.live, fresh);
+        let state = &self.live.0.state;
+        if let Some(message) = state
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.prompt_id.as_ref() == Some(&self.id))
+        {
+            self.turn = message.turn_id.clone();
+        }
+        if let Some(outcome) = self.turn.as_ref().and_then(|turn| state.turn_outcomes.get(turn)) {
+            return Ok(ControlFlow::Break(Some(outcome.clone())));
+        }
+        if matches!(self.live.0.status, SessionStatus::Idle | SessionStatus::Failed) {
+            return Ok(ControlFlow::Break(self.wait().await?.outcome));
+        }
+        for approval in &state.approvals {
+            if !old.0.state.approvals.contains(approval) {
+                self.answer(approval).await;
+            }
+        }
+        if self.turn.is_some() {
+            for elicitation in &state.elicitations {
+                self.cancel_elicitation(elicitation).await;
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    async fn wait(&self) -> Result<WaitResult> {
+        let params = WaitParams {
+            prompt_id: Some(self.id.clone()),
+        };
+        Ok(self.session.rpc.call(methods::WAIT, params).await?)
+    }
+
+    async fn answer(&self, approval: &Approval) {
+        let decision = match self.on_approval {
+            OnApproval::Wait => {
+                eprintln!(
+                    "waiting for approval: {}\n  rh approve {} {}",
+                    approval.title, self.session_id, approval.id
+                );
+                return;
+            }
+            OnApproval::Allow => Decision::Allow,
+            OnApproval::Deny => Decision::Deny,
+        };
+        let params = ApprovalParams {
+            approval_id: approval.id.clone(),
+            decision,
+            reason: None,
+        };
+        // Another client may have been faster.
+        let _ = self
+            .session
+            .rpc
+            .call::<Value>(methods::APPROVAL_RESPOND, params)
+            .await;
+    }
+
+    async fn cancel_elicitation(&self, elicitation: &Elicitation) {
+        if !self.json {
+            let what = match elicitation.mode {
+                ElicitationMode::Form { .. } => "display the input form",
+                ElicitationMode::Url { .. } => "ask to open a web page",
+            };
+            eprintln!("rh run cannot {what}; cancelling it: {}", elicitation.message);
+        }
+        let params = ElicitationParams {
+            elicitation_id: elicitation.id.clone(),
+            action: ElicitationAction::Cancel,
+        };
+        // Another client may have been faster.
+        let _ = self
+            .session
+            .rpc
+            .call::<Value>(methods::ELICITATION_RESPOND, params)
+            .await;
+    }
+}
+
+fn report_progress(event: &Event) {
+    match event {
+        Event::ToolStarted { run } => eprintln!("[{}] {}", run.name, run.title),
+        Event::Notice { notice } if notice.level != NoticeLevel::Info => {
+            eprintln!("{}: {}", notice.source, notice.text);
+        }
+        _ => {}
+    }
 }

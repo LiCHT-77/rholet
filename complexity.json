@@ -8,7 +8,6 @@
   "complexity": {
     "crates/rh/src/acp.rs forward_event": 24,
     "crates/rh/src/acp.rs missed_events": 20,
-    "crates/rh/src/run.rs run": 40,
     "plugins/anthropic/index.ts readStream": 18,
     "plugins/chatgpt/index.ts readStream": 23,
     "plugins/mcp/server.ts Server::request": 20,
