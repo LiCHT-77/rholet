@@ -1,6 +1,6 @@
 use crate::{
-    args::{OnApproval, Run, SessionOptions},
-    sessions::{exit_code, send},
+    args::{OnApproval, Run},
+    sessions::{create_params, exit_code, send},
     stdio::{print, print_answer, read_prompt},
 };
 use anyhow::{Context, Result};
@@ -8,10 +8,7 @@ use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
     Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, Event, ExecStatus, NoticeLevel,
     SessionStatus, TurnOutcome,
-    method::{
-        ApprovalParams, CreateParams, ElicitationParams, PromptResult, WaitParams, WaitResult,
-        session as methods,
-    },
+    method::{ApprovalParams, ElicitationParams, PromptResult, WaitParams, WaitResult, session as methods},
 };
 use serde_json::{Value, json};
 use std::process::ExitCode;
@@ -33,18 +30,14 @@ async fn stop_created_session(endpoint: &Endpoint, session: &SessionConnection, 
     Ok(())
 }
 
-pub async fn run(
-    endpoint: &Endpoint,
-    args: Run,
-    create: impl FnOnce(SessionOptions) -> Result<CreateParams>,
-) -> Result<ExitCode> {
+pub async fn run(endpoint: &Endpoint, args: Run, remote: bool) -> Result<ExitCode> {
     let prompt = read_prompt(&args.prompt)?;
     let broker = endpoint.connect().await?;
     let model_update = args.new.model.clone();
     let effort_update = args.new.effort.clone();
     let (id, created) = match args.session {
         Some(session) => (session, false),
-        None => (broker.create(create(args.new)?).await?.0, true),
+        None => (broker.create(create_params(args.new, remote)?).await?.0, true),
     };
     let mut session = broker.attach(&id).await?;
     if !created && (model_update.is_some() || effort_update.is_some()) {

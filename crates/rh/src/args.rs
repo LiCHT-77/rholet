@@ -72,6 +72,22 @@ pub struct ApprovalTarget {
 
 #[derive(Subcommand)]
 pub enum Command {
+    #[command(flatten)]
+    Session(SessionCommand),
+    /// Serve the Agent Client Protocol on stdin and stdout
+    Acp,
+    /// Speak JSON-RPC on stdin and stdout, with the broker or with one session
+    Connect { session: Option<String> },
+    #[command(flatten)]
+    Local(LocalCommand),
+    /// Print a shell completion script
+    Completions { shell: clap_complete::Shell },
+    #[command(hide = true)]
+    SessionHost { session: String },
+}
+
+#[derive(Subcommand)]
+pub enum SessionCommand {
     /// Open a session, by default the latest one of this directory
     #[command(visible_alias = "a")]
     Attach { session: Option<String> },
@@ -110,28 +126,8 @@ pub enum Command {
         #[arg(long)]
         snapshot: bool,
     },
-    /// List open approvals
-    Approvals {
-        session: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Allow a tool call that waits for approval
-    Approve {
-        #[command(flatten)]
-        target: ApprovalTarget,
-        /// Also allow calls like it for the rest of the session
-        #[arg(long)]
-        always: bool,
-    },
-    /// Refuse a tool call that waits for approval
-    Deny {
-        #[command(flatten)]
-        target: ApprovalTarget,
-        /// Told to the model
-        #[arg(long)]
-        reason: Option<String>,
-    },
+    #[command(flatten)]
+    Approval(ApprovalCommand),
     /// Cancel the running turn
     Cancel {
         session: String,
@@ -156,10 +152,36 @@ pub enum Command {
         #[arg(required = true)]
         sessions: Vec<String>,
     },
-    /// Serve the Agent Client Protocol on stdin and stdout
-    Acp,
-    /// Speak JSON-RPC on stdin and stdout, with the broker or with one session
-    Connect { session: Option<String> },
+}
+
+#[derive(Subcommand)]
+pub enum ApprovalCommand {
+    /// List open approvals
+    Approvals {
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Allow a tool call that waits for approval
+    Approve {
+        #[command(flatten)]
+        target: ApprovalTarget,
+        /// Also allow calls like it for the rest of the session
+        #[arg(long)]
+        always: bool,
+    },
+    /// Refuse a tool call that waits for approval
+    Deny {
+        #[command(flatten)]
+        target: ApprovalTarget,
+        /// Told to the model
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LocalCommand {
     /// Accept WebSocket clients
     Serve {
         #[arg(long, default_value = "127.0.0.1:7433")]
@@ -200,10 +222,19 @@ pub enum Command {
     /// Inspect the configuration
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Print a shell completion script
-    Completions { shell: clap_complete::Shell },
-    #[command(hide = true)]
-    SessionHost { session: String },
+}
+
+impl LocalCommand {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Serve { .. } => "rh serve",
+            Self::Plugin(_) => "rh plugin",
+            Self::Login { .. } => "rh login",
+            Self::Logout { .. } => "rh logout",
+            Self::Trust { .. } => "rh trust",
+            Self::Config(_) => "rh config",
+        }
+    }
 }
 
 #[derive(Subcommand)]
