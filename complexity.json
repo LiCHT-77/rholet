@@ -15,7 +15,6 @@
     "crates/rholet-session/src/mcp.rs Session::call_mcp": 19,
     "crates/rholet-session/src/ops.rs Session::call": 29,
     "crates/rholet-session/src/ops.rs Session::call_sync": 29,
-    "crates/rholet-session/src/server.rs handle": 33,
     "crates/rholet-session/src/turn.rs Session::generate": 22,
     "plugins/anthropic/index.ts readStream": 18,
     "plugins/chatgpt/index.ts readStream": 23,
@@ -25,9 +24,7 @@
   },
   "fan_out": {
     "crates/rh/src/main.rs": 18,
-    "crates/rholet-session/src/ops.rs": 19,
-    "crates/rholet-session/src/server.rs": 16,
-    "crates/rholet-session/src/session.rs": 16
+    "crates/rholet-session/src/ops.rs": 19
   },
   "cycles": []
 }

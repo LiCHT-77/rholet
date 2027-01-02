@@ -5,14 +5,13 @@ use crate::{
     mcp::handle::McpHandle,
     telemetry::{Attributes, Span, Telemetry},
 };
-use anyhow::Result;
 use rholet_client::{LocalBroker, Notification, RpcClient};
 use rholet_plugin::{PluginHost, PluginSpec, registry::Registry};
 use rholet_protocol::{
     ApprovalId, CallId, ChatMessage, ElicitationAction, ElicitationId, ExecId, MessageId, TurnId,
     method::ApprovalParams,
 };
-use rholet_store::{Config, Index, Paths};
+use rholet_store::{Config, Paths};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
@@ -99,8 +98,4 @@ impl Session {
             tracing::error!("cannot stop the sessions started by this one: {e:#}");
         }
     }
-}
-
-pub async fn write_index(session: Arc<Session>) -> Result<()> {
-    tokio::task::spawn_blocking(move || Index::open(&session.paths)?.upsert(&session.hub.summary())).await?
 }

@@ -8,6 +8,7 @@ mod mcp;
 mod ops;
 mod plugins;
 mod prompts;
+mod requests;
 mod schema;
 mod server;
 mod session;
