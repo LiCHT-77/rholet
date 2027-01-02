@@ -1,17 +1,26 @@
 mod common;
 
-use base64::Engine as _;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Home, eventually};
+use rholet_protocol::{SessionId, TurnOutcome, method::session::UPDATE};
 use serde_json::{Value, json};
-use std::fs;
-use std::process::Stdio;
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::{
+    fs,
+    os::unix,
+    process::{self, Stdio},
+    result,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time,
+};
 
 struct Acp {
-    child: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
-    stdout: BufReader<tokio::process::ChildStdout>,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
     next_id: u64,
     updates: Vec<Value>,
     permission_requests: Vec<Value>,
@@ -30,12 +39,12 @@ impl Acp {
         Self::start_command(home.command(&["acp"]), elicitation).await
     }
 
-    async fn start_command(mut command: std::process::Command, elicitation: Value) -> Self {
+    async fn start_command(mut command: process::Command, elicitation: Value) -> Self {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = tokio::process::Command::from(command).spawn().unwrap();
+        let mut child = Command::from(command).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let mut acp = Self {
@@ -88,7 +97,7 @@ impl Acp {
     async fn read_message(&mut self) -> Value {
         loop {
             let mut line = String::new();
-            let read = tokio::time::timeout(Duration::from_secs(10), self.stdout.read_line(&mut line))
+            let read = time::timeout(Duration::from_secs(10), self.stdout.read_line(&mut line))
                 .await
                 .expect("timed out waiting for an ACP message")
                 .unwrap();
@@ -129,7 +138,7 @@ impl Acp {
         }
     }
 
-    async fn wait_response(&mut self, id: u64) -> std::result::Result<Value, Value> {
+    async fn wait_response(&mut self, id: u64) -> result::Result<Value, Value> {
         loop {
             let message = self.read_message().await;
             if message["method"] == "session/update" {
@@ -287,10 +296,7 @@ async fn acp_reports_no_location_in_the_unknown_home_of_a_remote() {
     let home = Home::new("").await;
     let mut server = home.command(&["serve", "--listen", "127.0.0.1:0"]);
     server.stdout(Stdio::piped());
-    let mut server = tokio::process::Command::from(server)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut server = Command::from(server).kill_on_drop(true).spawn().unwrap();
     let mut url = String::new();
     BufReader::new(server.stdout.take().unwrap())
         .read_line(&mut url)
@@ -427,7 +433,7 @@ async fn acp_large_image_prompt_survives_subscription_lag() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;
     let session = acp.new_session(&home).await;
-    let data = base64::engine::general_purpose::STANDARD.encode(vec![0; 9 * 1024 * 1024]);
+    let data = STANDARD.encode(vec![0; 9 * 1024 * 1024]);
 
     let response = acp
         .prompt_blocks(
@@ -486,7 +492,7 @@ async fn acp_symlinked_cwd_lists_loads_and_resumes() {
     let home = Home::new("").await;
     let mut acp = Acp::start(&home).await;
     let link = home.path("project-link");
-    std::os::unix::fs::symlink(home.project(), &link).unwrap();
+    unix::fs::symlink(home.project(), &link).unwrap();
     let response = acp
         .call("session/new", json!({"cwd": link, "mcpServers": []}))
         .await;
@@ -633,7 +639,7 @@ async fn acp_close_cancels_a_waiting_approval() {
 
     acp.call("session/close", json!({"sessionId": session})).await;
 
-    let id: rholet_protocol::SessionId = session.as_str().into();
+    let id: SessionId = session.as_str().into();
     let client = home.attach(&id).await;
     assert!(
         client.state().approvals.is_empty(),
@@ -641,10 +647,7 @@ async fn acp_close_cancels_a_waiting_approval() {
         client.state().approvals
     );
     assert!(
-        matches!(
-            client.state().last_outcome.as_ref(),
-            Some(rholet_protocol::TurnOutcome::Cancelled)
-        ),
+        matches!(client.state().last_outcome.as_ref(), Some(TurnOutcome::Cancelled)),
         "{:?}",
         client.state().last_outcome
     );
@@ -770,15 +773,12 @@ async fn acp_changes_the_model_within_a_session() {
 
     // External model update notifies ACP clients via config_option_update.
     acp.updates.clear();
-    let id: rholet_protocol::SessionId = session.as_str().into();
+    let id: SessionId = session.as_str().into();
     let client = home.attach(&id).await;
     client
         .session
         .rpc
-        .call::<Value>(
-            rholet_protocol::method::session::UPDATE,
-            json!({"model": "anthropic/external"}),
-        )
+        .call::<Value>(UPDATE, json!({"model": "anthropic/external"}))
         .await
         .unwrap();
     loop {
@@ -882,7 +882,7 @@ async fn acp_is_notified_when_reload_clears_the_model() {
         serde_json::to_string(&config).unwrap(),
     )
     .unwrap();
-    let id: rholet_protocol::SessionId = session.as_str().into();
+    let id: SessionId = session.as_str().into();
     let client = home.attach(&id).await;
     client.call("config.reload", json!({})).await;
 

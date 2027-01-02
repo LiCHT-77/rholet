@@ -1,4 +1,5 @@
-use crate::{args::PluginCommand, stdio::print};
+use crate::args;
+use crate::stdio;
 use anyhow::{Context, Result, ensure};
 use rholet_plugin::{SDK_TYPES, catalog, install};
 use rholet_store::{Config, Paths, config::set_plugin_enabled};
@@ -36,23 +37,23 @@ const TSCONFIG: &str = r#"{
 }
 "#;
 
-pub fn run(paths: &Paths, command: PluginCommand) -> Result<()> {
+pub fn run(paths: &Paths, command: args::PluginCommand) -> Result<()> {
     match command {
-        PluginCommand::List { json } => list(paths, json),
-        PluginCommand::Install { source } => {
+        args::PluginCommand::List { json } => list(paths, json),
+        args::PluginCommand::Install { source } => {
             let spec = install::install(paths, &source)?;
-            print(format!("installed {} {}", spec.manifest.name, spec.manifest.version).trim_end())
+            stdio::print(format!("installed {} {}", spec.manifest.name, spec.manifest.version).trim_end())
         }
-        PluginCommand::Update { name } => {
+        args::PluginCommand::Update { name } => {
             for (name, before, after) in install::update(paths, name.as_deref())? {
-                print(format!("{name} {before} -> {after}"))?;
+                stdio::print(format!("{name} {before} -> {after}"))?;
             }
             Ok(())
         }
-        PluginCommand::Remove { name } => install::remove(paths, &name),
-        PluginCommand::Enable { name } => toggle(paths, &name, true),
-        PluginCommand::Disable { name } => toggle(paths, &name, false),
-        PluginCommand::New { dir } => scaffold(&dir),
+        args::PluginCommand::Remove { name } => install::remove(paths, &name),
+        args::PluginCommand::Enable { name } => toggle(paths, &name, true),
+        args::PluginCommand::Disable { name } => toggle(paths, &name, false),
+        args::PluginCommand::New { dir } => scaffold(&dir),
     }
 }
 
@@ -72,12 +73,12 @@ fn list(paths: &Paths, as_json: bool) -> Result<()> {
         })
         .collect();
     if as_json {
-        print(json!(rows))?;
+        stdio::print(json!(rows))?;
     } else {
         for row in rows {
             let field = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
             let state = if row["enabled"] == true { "on" } else { "off" };
-            print(format!(
+            stdio::print(format!(
                 "{:<14} {state:<3} {:<9} {}",
                 field("name"),
                 field("source"),
@@ -114,7 +115,7 @@ fn scaffold(dir: &Path) -> Result<()> {
     fs::write(dir.join("index.ts"), TEMPLATE)?;
     fs::write(dir.join("tsconfig.json"), TSCONFIG)?;
     fs::write(dir.join("rholet-sdk.d.ts"), SDK_TYPES)?;
-    print(format!(
+    stdio::print(format!(
         "created {0}; install it with: rh plugin install {0}",
         dir.display()
     ))

@@ -1,24 +1,27 @@
 //! What tools print while they run.
 
-use crate::hub::Hub;
+use crate::hub;
 use rholet_protocol::{CallId, Event, MAX_LIVE_OUTPUT, keep_tail};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::{
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    time,
+};
 
 const OUTPUT_INTERVAL: Duration = Duration::from_millis(40);
 
 pub struct Outputs {
-    hub: Arc<Hub>,
+    hub: Arc<hub::Hub>,
     buffers: Mutex<HashMap<CallId, String>>,
     flushes: UnboundedSender<CallId>,
 }
 
 impl Outputs {
-    pub fn start(hub: Arc<Hub>) -> Arc<Self> {
+    pub fn start(hub: Arc<hub::Hub>) -> Arc<Self> {
         let (flushes, due) = mpsc::unbounded_channel();
         let outputs = Arc::new(Self {
             hub,
@@ -48,7 +51,7 @@ impl Outputs {
         while let Some(call_id) = due.recv().await {
             let outputs = self.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(OUTPUT_INTERVAL).await;
+                time::sleep(OUTPUT_INTERVAL).await;
                 let text = outputs.buffers.lock().unwrap().remove(&call_id);
                 let _ = outputs.hub.commit_if(|s| {
                     let running = s.tool(&call_id).is_some_and(|run| !run.status.is_finished());

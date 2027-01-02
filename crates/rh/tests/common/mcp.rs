@@ -10,6 +10,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{broadcast, watch},
+    time,
 };
 
 pub const MODERN: &str = "2026-07-28";
@@ -284,7 +285,7 @@ impl Stub {
             if asked.len() >= count {
                 return asked.last().unwrap().clone();
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
         panic!("{method} was asked {} times", self.asked(method).len());
     }

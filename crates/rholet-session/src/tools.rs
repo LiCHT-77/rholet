@@ -1,11 +1,9 @@
-use crate::{
-    approvals::Approvals,
-    hub::Hub,
-    output::Outputs,
-    plugins::Plugins,
-    schema,
-    telemetry::{ErrorStatus, Span, SpanStatus, Telemetry, attrs, utf16_len},
-};
+use crate::approvals;
+use crate::hub;
+use crate::output;
+use crate::plugins;
+use crate::schema;
+use crate::telemetry;
 use rholet_plugin::{
     OpResult, PluginError,
     registry::{Entry, Kind},
@@ -14,9 +12,9 @@ use rholet_protocol::{
     Approval, ApprovalId, Block, CallId, Decision, Event, NoticeLevel, Role, ToolResult, ToolRun, ToolStatus,
     TurnId, now_ms,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Deserialize)]
@@ -38,7 +36,6 @@ impl Serialize for ToolCall {
     where
         S: serde::Serializer,
     {
-        use serde::ser::SerializeStruct;
         let mut call = serializer.serialize_struct("ToolCall", 4)?;
         call.serialize_field("type", "tool_call")?;
         call.serialize_field("id", &self.id)?;
@@ -87,22 +84,22 @@ fn message(status: ToolStatus, text: impl Into<String>) -> Finished {
 }
 
 pub struct Tools {
-    hub: Arc<Hub>,
-    plugins: Arc<Plugins>,
-    approvals: Arc<Approvals>,
-    outputs: Arc<Outputs>,
-    telemetry: Telemetry,
+    hub: Arc<hub::Hub>,
+    plugins: Arc<plugins::Plugins>,
+    approvals: Arc<approvals::Approvals>,
+    outputs: Arc<output::Outputs>,
+    telemetry: telemetry::Telemetry,
 }
 
 impl Tools {
     pub fn new(
-        hub: Arc<Hub>,
-        plugins: Arc<Plugins>,
-        approvals: Arc<Approvals>,
-        telemetry: Telemetry,
+        hub: Arc<hub::Hub>,
+        plugins: Arc<plugins::Plugins>,
+        approvals: Arc<approvals::Approvals>,
+        telemetry: telemetry::Telemetry,
     ) -> Self {
         Self {
-            outputs: Outputs::start(hub.clone()),
+            outputs: output::Outputs::start(hub.clone()),
             hub,
             plugins,
             approvals,
@@ -134,9 +131,11 @@ impl Tools {
         cancel: &CancellationToken,
     ) -> OpResult<ToolResult> {
         let parent = turn_id.and_then(|turn_id| self.telemetry.turn_context(turn_id));
-        let telemetry = self
-            .telemetry
-            .start_child(parent, "rholet.tool", attrs(json!({"tool": call.name})));
+        let telemetry = self.telemetry.start_child(
+            parent,
+            "rholet.tool",
+            telemetry::attrs(json!({"tool": call.name})),
+        );
         let tool = self.plugins.find(Kind::Tool, &call.name);
         let mut access = json!({"kind": "other"});
         let mut ready = Err(message(
@@ -426,7 +425,7 @@ impl Tools {
                 s.tools
                     .iter()
                     .map(|run| (run.call_id.as_str(), run))
-                    .collect::<std::collections::HashMap<_, _>>()
+                    .collect::<HashMap<_, _>>()
             });
             let start = match turn_id {
                 Some(turn_id) => {
@@ -486,7 +485,7 @@ impl Tools {
 }
 
 fn finish_tool_telemetry(
-    telemetry: Span,
+    telemetry: telemetry::Span,
     status: ToolStatus,
     content: &[Block],
     journal_error: Option<&str>,
@@ -498,33 +497,33 @@ fn finish_tool_telemetry(
     let output_chars = content
         .iter()
         .map(|block| match block {
-            Block::Text { text } | Block::Thinking { text, .. } => utf16_len(text),
+            Block::Text { text } | Block::Thinking { text, .. } => telemetry::utf16_len(text),
             Block::ToolCall { input, .. } => {
-                serde_json::to_string(input).map_or(0, |input| utf16_len(&input))
+                serde_json::to_string(input).map_or(0, |input| telemetry::utf16_len(&input))
             }
             Block::Image { .. } => 0,
         })
         .sum::<usize>();
-    let end = attrs(json!({
+    let end = telemetry::attrs(json!({
         "status": status_name,
         "output.chars": output_chars,
     }));
     let status = if let Some(message) = journal_error {
-        SpanStatus::Error {
-            error: Some(ErrorStatus {
+        telemetry::SpanStatus::Error {
+            error: Some(telemetry::ErrorStatus {
                 name: "journal_error".into(),
                 message: message.chars().take(500).collect(),
             }),
         }
     } else if matches!(status, ToolStatus::Failed | ToolStatus::Interrupted) {
-        SpanStatus::Error {
-            error: Some(ErrorStatus {
+        telemetry::SpanStatus::Error {
+            error: Some(telemetry::ErrorStatus {
                 name: "tool_error".into(),
                 message: format!("the tool finished as {status_name}"),
             }),
         }
     } else {
-        SpanStatus::Ok
+        telemetry::SpanStatus::Ok
     };
     telemetry.finish(end, status);
 }

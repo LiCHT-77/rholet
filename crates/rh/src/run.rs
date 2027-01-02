@@ -1,20 +1,18 @@
-use crate::{
-    args::{OnApproval, Run, SessionOptions},
-    sessions::{create_params, exit_code, send},
-    stdio::{print, print_answer, read_prompt},
-};
+use crate::args;
+use crate::sessions;
+use crate::stdio;
 use anyhow::{Context, Result, bail};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
     Approval, Decision, Elicitation, ElicitationAction, ElicitationMode, Event, EventEnvelope, ExecStatus,
-    NoticeLevel, PromptId, SessionStatus, TurnId, TurnOutcome,
+    NoticeLevel, PromptId, SessionStatus, Snapshot, TurnId, TurnOutcome,
     method::{ApprovalParams, ElicitationParams, PromptResult, WaitParams, WaitResult, session as methods},
 };
 use serde_json::{Map, Value, json};
-use std::{ops::ControlFlow, process::ExitCode};
+use std::{mem, ops::ControlFlow, process::ExitCode};
 
 async fn stop_created_session(endpoint: &Endpoint, session: &SessionConnection, id: &str) -> Result<()> {
-    let snapshot: rholet_protocol::Snapshot = session.rpc.call(methods::GET, json!({})).await?;
+    let snapshot: Snapshot = session.rpc.call(methods::GET, json!({})).await?;
     if snapshot
         .state
         .execs
@@ -30,7 +28,7 @@ async fn stop_created_session(endpoint: &Endpoint, session: &SessionConnection, 
     Ok(())
 }
 
-fn settings_patch(options: &SessionOptions) -> Map<String, Value> {
+fn settings_patch(options: &args::SessionOptions) -> Map<String, Value> {
     let mut patch = Map::new();
     if let Some(model) = &options.model {
         patch.insert("model".into(), model.clone().into());
@@ -41,13 +39,16 @@ fn settings_patch(options: &SessionOptions) -> Map<String, Value> {
     patch
 }
 
-pub async fn run(endpoint: &Endpoint, args: Run, remote: bool) -> Result<ExitCode> {
-    let prompt = read_prompt(&args.prompt)?;
+pub async fn run(endpoint: &Endpoint, args: args::Run, remote: bool) -> Result<ExitCode> {
+    let prompt = stdio::read_prompt(&args.prompt)?;
     let broker = endpoint.connect().await?;
     let patch = settings_patch(&args.new);
     let (id, created) = match args.session {
         Some(session) => (session, false),
-        None => (broker.create(create_params(args.new, remote)?).await?.0, true),
+        None => (
+            broker.create(sessions::create_params(args.new, remote)?).await?.0,
+            true,
+        ),
     };
     let session = broker.attach(&id).await?;
     if !created && !patch.is_empty() {
@@ -58,7 +59,7 @@ pub async fn run(endpoint: &Endpoint, args: Run, remote: bool) -> Result<ExitCod
     }
     let live = Live::subscribe(&session.rpc).await?;
 
-    let sent = match send(&session, prompt).await {
+    let sent = match sessions::send(&session, prompt).await {
         Ok(sent) => sent,
         Err(error) => {
             if created {
@@ -69,11 +70,11 @@ pub async fn run(endpoint: &Endpoint, args: Run, remote: bool) -> Result<ExitCod
     };
     let prompt_id = match sent {
         PromptResult::Command { output, .. } => {
-            print(output)?;
+            stdio::print(output)?;
             if created {
                 stop_created_session(endpoint, &session, &id).await?;
             }
-            return exit_code(None);
+            return sessions::exit_code(None);
         }
         PromptResult::Queued { prompt_id } => prompt_id,
     };
@@ -92,12 +93,12 @@ pub async fn run(endpoint: &Endpoint, args: Run, remote: bool) -> Result<ExitCod
     if !args.json
         && let (Some(TurnOutcome::Completed), Some(text)) = (&waited.outcome, waited.text)
     {
-        print_answer(&text)?;
+        stdio::print_answer(&text)?;
     }
     if created {
         stop_created_session(endpoint, &prompt.session, &prompt.session_id).await?;
     }
-    exit_code(waited.outcome.or(outcome))
+    sessions::exit_code(waited.outcome.or(outcome))
 }
 
 /// The prompt of this run, followed from the queue to the end of its turn.
@@ -109,7 +110,7 @@ struct QueuedPrompt {
     /// Unknown until the prompt leaves the queue.
     turn: Option<TurnId>,
     json: bool,
-    on_approval: OnApproval,
+    on_approval: args::OnApproval,
 }
 
 impl QueuedPrompt {
@@ -136,7 +137,7 @@ impl QueuedPrompt {
     async fn on_event(&mut self, event: EventEnvelope) -> Result<ControlFlow<Option<TurnOutcome>>> {
         self.live.apply(&event);
         if self.json {
-            print(json!(event))?;
+            stdio::print(json!(event))?;
         } else {
             report_progress(&event.event);
         }
@@ -165,7 +166,7 @@ impl QueuedPrompt {
     /// Takes a fresh snapshot after events were dropped and acts on what they would have told.
     async fn catch_up(&mut self) -> Result<ControlFlow<Option<TurnOutcome>>> {
         let fresh = Live::subscribe(&self.session.rpc).await?;
-        let old = std::mem::replace(&mut self.live, fresh);
+        let old = mem::replace(&mut self.live, fresh);
         let state = &self.live.0.state;
         if let Some(message) = state
             .messages
@@ -203,15 +204,15 @@ impl QueuedPrompt {
 
     async fn answer(&self, approval: &Approval) {
         let decision = match self.on_approval {
-            OnApproval::Wait => {
+            args::OnApproval::Wait => {
                 eprintln!(
                     "waiting for approval: {}\n  rh approve {} {}",
                     approval.title, self.session_id, approval.id
                 );
                 return;
             }
-            OnApproval::Allow => Decision::Allow,
-            OnApproval::Deny => Decision::Deny,
+            args::OnApproval::Allow => Decision::Allow,
+            args::OnApproval::Deny => Decision::Deny,
         };
         let params = ApprovalParams {
             approval_id: approval.id.clone(),

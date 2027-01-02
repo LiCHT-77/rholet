@@ -1,13 +1,24 @@
 use futures_util::future::BoxFuture;
-use rholet_plugin::{HostOps, Limits, OpResult, PluginError, PluginHost, PluginSpec};
+use rholet_plugin::{
+    HostOps, Limits, OpResult, PluginError, PluginHost, PluginSpec,
+    install::{install, remove, update},
+};
 use rholet_protocol::PluginSource;
+use rholet_store::Paths;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs,
+    fs, net,
+    os::unix,
     path::Path,
+    process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -91,7 +102,7 @@ impl Fixture {
 
 async fn until_gone(pid: &str) {
     for _ in 0..500 {
-        let state = std::process::Command::new("ps")
+        let state = Command::new("ps")
             .args(["-o", "stat=", "-p", pid])
             .output()
             .unwrap()
@@ -99,7 +110,7 @@ async fn until_gone(pid: &str) {
         if state.is_empty() || state.starts_with(b"Z") {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("process {pid} still runs");
 }
@@ -172,7 +183,7 @@ async fn errors_reach_plugins_with_a_name_and_the_host_as_they_were_thrown() {
         }"#,
     );
     f.load("p.ts").await.unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
     let closed = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let caught = async |method: &str, args: Value| f.call("p", method, args).await.unwrap();
@@ -211,7 +222,7 @@ async fn plugins_create_read_and_remove_files() {
     f.write("old.txt", "");
     let kept = tempfile::tempdir().unwrap();
     fs::write(kept.path().join("kept.txt"), "").unwrap();
-    std::os::unix::fs::symlink(kept.path(), f.dir.path().join("link")).unwrap();
+    unix::fs::symlink(kept.path(), f.dir.path().join("link")).unwrap();
     f.load("p.ts").await.unwrap();
     assert_eq!(
         f.call("p", "go", Value::Null).await.unwrap(),
@@ -286,7 +297,7 @@ async fn a_plugin_that_runs_out_of_memory_fails_the_call_instead_of_hanging() {
     );
     f.load("p.ts").await.unwrap();
     let in_time = async |call: BoxFuture<'_, OpResult>| {
-        tokio::time::timeout(Duration::from_secs(20), call)
+        time::timeout(Duration::from_secs(20), call)
             .await
             .expect("the call answers instead of hanging")
     };
@@ -312,7 +323,7 @@ async fn a_panicking_host_operation_fails_the_call_instead_of_hanging() {
          }",
     );
     f.load("p.ts").await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(1), f.call("p", "panic", Value::Null))
+    let result = time::timeout(Duration::from_secs(1), f.call("p", "panic", Value::Null))
         .await
         .expect("the call answers instead of hanging");
     let error = result.unwrap_err();
@@ -342,7 +353,7 @@ async fn cancellation_reaches_the_signal_and_an_unresponsive_handler_is_abandone
         let cancel = CancellationToken::new();
         let started = Instant::now();
         let (result, ()) = tokio::join!(f.call_with("p", method, Value::Null, cancel.clone()), async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            time::sleep(Duration::from_millis(50)).await;
             cancel.cancel();
         });
         assert!(result.unwrap_err().is_abort());
@@ -359,7 +370,7 @@ async fn unloading_fails_calls_in_flight_and_a_reload_reads_the_file_again() {
     );
     f.load("p.ts").await.unwrap();
     let (result, _) = tokio::join!(f.call("p", "hang", Value::Null), async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        time::sleep(Duration::from_millis(50)).await;
         f.host.unload("p").await
     });
     assert!(result.unwrap_err().message.contains("unloaded"));
@@ -425,7 +436,7 @@ async fn a_process_that_ignores_the_request_to_stop_is_killed() {
     );
     f.load("p.ts").await.unwrap();
     let options = json!({"shell": "trap '' TERM; echo on; while :; do sleep 0.1; done", "timeoutMs": 500});
-    let result = tokio::time::timeout(Duration::from_secs(20), f.call("p", "run", options))
+    let result = time::timeout(Duration::from_secs(20), f.call("p", "run", options))
         .await
         .expect("the process is killed")
         .unwrap();
@@ -486,8 +497,7 @@ async fn output_cut_inside_a_character_is_still_text() {
 
 #[tokio::test]
 async fn http_streams_server_sent_events() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -496,7 +506,7 @@ async fn http_streams_server_sent_events() {
         socket.write_all(head.as_bytes()).await.unwrap();
         for part in [": note\nevent: a\nda", "ta: 1\ndata: 2\r\n\r\n", "data: end"] {
             socket.write_all(part.as_bytes()).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
     });
     let f = Fixture::new();
@@ -519,8 +529,8 @@ async fn http_streams_server_sent_events() {
     );
 }
 
-fn paths_in(dir: &Path) -> rholet_store::Paths {
-    rholet_store::Paths {
+fn paths_in(dir: &Path) -> Paths {
+    Paths {
         config_dir: dir.join("c"),
         data_dir: dir.join("d"),
         state_dir: dir.join("s"),
@@ -530,7 +540,6 @@ fn paths_in(dir: &Path) -> rholet_store::Paths {
 
 #[test]
 fn a_plugin_cannot_take_the_place_of_another_or_leave_the_plugin_directory() {
-    use rholet_plugin::install::{install, remove};
     let dir = tempfile::tempdir().unwrap();
     let paths = paths_in(dir.path());
     let source = |file: &str| {
@@ -575,7 +584,7 @@ fn installs_updates_and_removes_plugins_from_git_and_from_disk() {
     let paths = paths_in(dir.path());
     let repo = dir.path().join("repo");
     let git = |args: &[&str]| {
-        let status = std::process::Command::new("git")
+        let status = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-C"])
             .arg(&repo)
             .args(args)
@@ -606,7 +615,6 @@ fn installs_updates_and_removes_plugins_from_git_and_from_disk() {
             .manifest
             .version
     };
-    use rholet_plugin::install::{install, remove, update};
     assert_eq!(install(&paths, &url).unwrap().manifest.name, "hello");
     assert!(install(&paths, &url).is_err());
     commit("2.0.0");
@@ -619,7 +627,7 @@ fn installs_updates_and_removes_plugins_from_git_and_from_disk() {
     assert!(update(&paths, Some("hello")).unwrap().is_empty());
     assert_eq!(version(), "1.0.0");
     let broken = paths.plugins_dir().join("broken");
-    std::os::unix::fs::symlink(dir.path().join("gone"), &broken).unwrap();
+    unix::fs::symlink(dir.path().join("gone"), &broken).unwrap();
     assert!(update(&paths, Some("hello")).unwrap().is_empty());
     let error = update(&paths, Some("broken")).unwrap_err();
     assert!(error.to_string().starts_with("cannot open plugin"), "{error}");

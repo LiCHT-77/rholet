@@ -1,6 +1,7 @@
 //! Validation for the form-mode elicitation subset shared by ACP v1 and v2.
 
 use serde_json::{Map, Value};
+use std::fmt;
 
 const OBJECT_KEYS: &[&str] = &["type", "title", "description", "properties", "required", "_meta"];
 const STRING_KEYS: &[&str] = &[
@@ -42,7 +43,7 @@ const FORMATS: &[&str] = &["email", "uri", "date", "date-time"];
 /// `_meta` key marking a field satisfied either by itself or by a companion free-text field.
 pub const REQUIRED_ALTERNATIVE_META: &str = "rholet:required-alternative";
 
-fn error(path: &str, message: impl std::fmt::Display) -> String {
+fn error(path: &str, message: impl fmt::Display) -> String {
     format!("{path}: {message}")
 }
 
@@ -622,8 +623,8 @@ pub fn validate_content(schema: &Value, content: &Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
+    use super::{normalize_url, validate_content, validate_message, validate_schema};
+    use serde_json::{Value, json};
 
     fn schema() -> Value {
         json!({

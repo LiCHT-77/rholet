@@ -1,14 +1,12 @@
-use crate::{
-    auth,
-    config::{Endpoint, HttpEndpoint, ServerConfig},
-    http::{self, RoutedClient, RoutingHeaders},
-};
+use crate::auth;
+use crate::config;
+use crate::http;
 use futures_util::future::{self, BoxFuture};
 use rholet_store::Paths;
 use rmcp::{
     model::{
         ClientCapabilities, ClientConfig, ClientRequest, ClientResult, CustomRequest, ElicitResult,
-        ErrorData, Implementation, NotificationMetaObject, PaginatedRequestParams, ProgressToken,
+        ErrorCode, ErrorData, Implementation, NotificationMetaObject, PaginatedRequestParams, ProgressToken,
         ProtocolVersion, RequestId, ServerNotification, ServerRequest, ServerResult,
     },
     service::{
@@ -37,7 +35,9 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
-    sync::{Notify, mpsc, oneshot, watch},
+    runtime::Handle,
+    sync::{self, Notify, mpsc, oneshot, watch},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -198,11 +198,7 @@ impl Service<RoleClient> for Client {
                 let answer = self.elicit(to_json(&request.params), context.ct).await?;
                 Ok(ClientResult::ElicitResult(answer))
             }
-            _ => Err(ErrorData::new(
-                rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-                "not supported",
-                None,
-            )),
+            _ => Err(ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "not supported", None)),
         }
     }
 
@@ -259,7 +255,7 @@ pub struct Connection {
     peer: Peer<RoleClient>,
     server: Value,
     timeout: Duration,
-    events: tokio::sync::Mutex<mpsc::Receiver<Event>>,
+    events: sync::Mutex<mpsc::Receiver<Event>>,
     next_elicitation: Arc<AtomicU64>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<ElicitResult>>>>,
     progress: Arc<Mutex<HashMap<ProgressToken, Watcher>>>,
@@ -268,7 +264,7 @@ pub struct Connection {
     stopped: watch::Receiver<bool>,
 }
 
-fn configured_version(config: &ServerConfig) -> Result<Option<ProtocolVersion>, ConnectError> {
+fn configured_version(config: &config::ServerConfig) -> Result<Option<ProtocolVersion>, ConnectError> {
     let Some(version) = &config.protocol_version else {
         return Ok(None);
     };
@@ -299,13 +295,13 @@ fn lifecycle(version: Option<&ProtocolVersion>) -> ClientLifecycleMode {
 impl Connection {
     pub async fn open(
         name: &str,
-        config: &ServerConfig,
+        config: &config::ServerConfig,
         features: ClientFeatures,
         cwd: &Path,
         paths: &Paths,
     ) -> Result<Self, ConnectError> {
         let opening = Self::open_untimed(name, config, features, cwd, paths);
-        tokio::time::timeout(config.timeout(), opening)
+        time::timeout(config.timeout(), opening)
             .await
             .map_err(|_| ConnectError::Failed("it did not answer in time".into()))?
     }
@@ -316,7 +312,7 @@ impl Connection {
     /// for the SDK to notice; the first connection goes on meanwhile, as it may just be slow.
     async fn open_untimed(
         name: &str,
-        config: &ServerConfig,
+        config: &config::ServerConfig,
         features: ClientFeatures,
         cwd: &Path,
         paths: &Paths,
@@ -331,7 +327,7 @@ impl Connection {
             half if half < PROBE_TIMEOUT => half,
             _ => Duration::MAX,
         };
-        let Ok(opened) = tokio::time::timeout(patience, &mut probe).await else {
+        let Ok(opened) = time::timeout(patience, &mut probe).await else {
             let legacy = Box::pin(open(Some(&NEWEST_LEGACY)));
             let (first, other) = future::select(probe, legacy).await.factor_first();
             return match first {
@@ -353,7 +349,7 @@ impl Connection {
 
     async fn open_with(
         name: &str,
-        config: &ServerConfig,
+        config: &config::ServerConfig,
         features: ClientFeatures,
         cwd: &Path,
         paths: &Paths,
@@ -381,11 +377,11 @@ impl Connection {
         let mode = lifecycle(version);
         let stop = CancellationToken::new();
         let service = match &config.endpoint {
-            Endpoint::Stdio { .. } => {
+            config::Endpoint::Stdio { .. } => {
                 let transport = spawn(name, &config.endpoint, cwd)?;
                 serve_client_with_lifecycle_and_ct(client, transport, mode, stop.clone()).await?
             }
-            Endpoint::Http(server) => {
+            config::Endpoint::Http(server) => {
                 let transport = http_transport(paths, server).await?;
                 serve_client_with_lifecycle_and_ct(client, transport, mode, stop.clone()).await?
             }
@@ -405,7 +401,7 @@ impl Connection {
             peer,
             server,
             timeout: config.timeout(),
-            events: tokio::sync::Mutex::new(inbox),
+            events: sync::Mutex::new(inbox),
             next_elicitation,
             waiting,
             progress,
@@ -475,7 +471,7 @@ impl Connection {
             _ => return None,
         };
         let timeout = self.timeout;
-        let listed = tokio::time::timeout(timeout, listing).await;
+        let listed = time::timeout(timeout, listing).await;
         Some(listed.unwrap_or(Err(ServiceError::Timeout { timeout })))
     }
 
@@ -520,7 +516,7 @@ impl Connection {
         };
         let answer = handle.await_response();
         let longest = timeout.saturating_mul(MAX_PROGRESS_EXTENSIONS);
-        let limit = tokio::time::sleep(longest);
+        let limit = time::sleep(longest);
         tokio::pin!(answer, limit);
         // The server does not say which request a question belongs to, but never to a later one.
         let may_ask_user = || {
@@ -534,7 +530,7 @@ impl Connection {
                     return answer;
                 }
                 () = alive.notified() => {}
-                () = tokio::time::sleep(timeout) => {
+                () = time::sleep(timeout) => {
                     if !may_ask_user() {
                         return Err(ServiceError::Timeout { timeout });
                     }
@@ -543,7 +539,7 @@ impl Connection {
                     if !may_ask_user() {
                         return Err(ServiceError::Timeout { timeout });
                     }
-                    limit.set(tokio::time::sleep(longest));
+                    limit.set(time::sleep(longest));
                 }
             }
         }
@@ -596,7 +592,7 @@ fn encode(method: String, params: Value, headers: BTreeMap<String, String>) -> C
     }
     let params = if params.is_null() { json!({}) } else { params };
     let mut request = CustomRequest::new(method, Some(params));
-    request.extensions.insert(RoutingHeaders(headers));
+    request.extensions.insert(http::RoutingHeaders(headers));
     ClientRequest::CustomRequest(request)
 }
 
@@ -615,7 +611,7 @@ impl Drop for Abandoned<'_> {
         if self.answered {
             return;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Ok(runtime) = Handle::try_current() else {
             return;
         };
         let id = self.request.clone();
@@ -632,8 +628,8 @@ impl Drop for Abandoned<'_> {
     }
 }
 
-fn spawn(name: &str, endpoint: &Endpoint, cwd: &Path) -> Result<TokioChildProcess, ConnectError> {
-    let Endpoint::Stdio {
+fn spawn(name: &str, endpoint: &config::Endpoint, cwd: &Path) -> Result<TokioChildProcess, ConnectError> {
+    let config::Endpoint::Stdio {
         command,
         args,
         env,
@@ -665,8 +661,8 @@ fn spawn(name: &str, endpoint: &Endpoint, cwd: &Path) -> Result<TokioChildProces
 
 async fn http_transport(
     paths: &Paths,
-    server: &HttpEndpoint,
-) -> Result<StreamableHttpClientTransport<AuthClient<RoutedClient>>, ConnectError> {
+    server: &config::HttpEndpoint,
+) -> Result<StreamableHttpClientTransport<AuthClient<http::RoutedClient>>, ConnectError> {
     let mut headers = HashMap::new();
     for (name, value) in &server.headers {
         if http::is_sent_anyway(name, value).map_err(ConnectError::Failed)? {
@@ -685,13 +681,17 @@ async fn http_transport(
         config = config.auth_header(token);
     }
     let client = http::client().map_err(|e| ConnectError::Failed(e.to_string()))?;
-    let client = AuthClient::new(RoutedClient(client), credentials.manager);
+    let client = AuthClient::new(http::RoutedClient(client), credentials.manager);
     Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ClientFeatures, Connection, EVENT_BUFFER, Event, Outcome, Request};
+    use rholet_store::Paths;
+    use serde_json::json;
+    use std::{path::Path, time::Duration};
+    use tokio::time;
 
     /// Starts a server that runs `when_ready` after the greeting and `on_line` for what follows.
     async fn connect(when_ready: &str, on_line: &str) -> Connection {
@@ -748,14 +748,14 @@ done"#
             _ = asked_user(&connection) => {}
         }
 
-        tokio::time::pause();
+        time::pause();
         let unrelated = tokio::select! {
             outcome = &mut asking => panic!("{outcome:?}"),
             outcome = connection.request(request("resources/read")) => outcome,
-            () = tokio::time::sleep(Duration::from_secs(1000)) => panic!("the other request never ends"),
+            () = time::sleep(Duration::from_secs(1000)) => panic!("the other request never ends"),
         };
         assert!(unrelated.is_err(), "{unrelated:?}");
-        let waiting = tokio::time::timeout(Duration::from_secs(1000), asking).await;
+        let waiting = time::timeout(Duration::from_secs(1000), asking).await;
         assert!(waiting.is_err(), "{waiting:?}");
     }
 
@@ -769,7 +769,7 @@ done"#
         let connection = connect("", &on_line).await;
         let answer = async {
             let id = asked_user(&connection).await;
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            time::sleep(Duration::from_millis(1500)).await;
             connection.respond(id, json!({"action": "decline"})).unwrap();
         };
         let (outcome, ()) = tokio::join!(connection.request(request("tools/call")), answer);
@@ -781,9 +781,9 @@ done"#
         let flood = r#"i=0; while [ $i -lt 1100 ]; do say '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'; i=$((i+1)); done"#;
         let connection = connect(flood, "").await;
         while connection.events.lock().await.len() < EVENT_BUFFER {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            time::sleep(Duration::from_millis(5)).await;
         }
-        let closed = tokio::time::timeout(Duration::from_secs(10), connection.close()).await;
+        let closed = time::timeout(Duration::from_secs(10), connection.close()).await;
         assert!(closed.is_ok());
     }
 }

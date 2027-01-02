@@ -1,10 +1,11 @@
-use crate::error::{OpResult, PluginError};
+use crate::error;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     any::Any,
     cell::{Cell, RefCell},
     collections::HashMap,
+    env,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -23,7 +24,7 @@ pub struct Rid {
     pub rid: u32,
 }
 
-pub fn parse<T: DeserializeOwned>(args: Value) -> OpResult<T> {
+pub fn parse<T: DeserializeOwned>(args: Value) -> error::OpResult<T> {
     Ok(serde_json::from_value(args)?)
 }
 
@@ -46,21 +47,21 @@ impl Resources {
         rid
     }
 
-    pub fn get<T: Any>(&self, rid: u32, closed: &str) -> OpResult<Rc<T>> {
+    pub fn get<T: Any>(&self, rid: u32, closed: &str) -> error::OpResult<Rc<T>> {
         let resource = self.0.open.borrow().get(&rid).cloned();
         resource
             .and_then(|resource| resource.downcast().ok())
-            .ok_or_else(|| PluginError::new(closed))
+            .ok_or_else(|| error::PluginError::new(closed))
     }
 
-    pub fn close(&self, args: Value) -> OpResult {
+    pub fn close(&self, args: Value) -> error::OpResult {
         self.0.open.borrow_mut().remove(&parse::<Rid>(args)?.rid);
         Ok(Value::Null)
     }
 }
 
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    match (path.strip_prefix("~/"), std::env::home_dir()) {
+    match (path.strip_prefix("~/"), env::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => cwd.join(path),
     }

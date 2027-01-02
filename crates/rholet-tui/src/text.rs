@@ -1,7 +1,9 @@
+use crate::hyperlink;
 use ratatui::text::{Line, Span};
 use regex::Regex;
 use std::{
-    iter::Peekable,
+    iter::{self, Peekable},
+    mem,
     str::Chars,
     sync::{Arc, OnceLock},
 };
@@ -56,7 +58,7 @@ fn strip_controls(text: &str) -> String {
 fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
     let plain = strip_controls(text);
     if !plain.contains('\t') {
-        return crate::hyperlink::strip_internal_markers(plain);
+        return hyperlink::strip_internal_markers(plain);
     }
 
     let mut out = String::with_capacity(plain.len());
@@ -69,7 +71,7 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
                 column += segment.width();
                 out.push_str(segment);
                 let width = tab_width(column);
-                out.extend(std::iter::repeat_n(' ', width));
+                out.extend(iter::repeat_n(' ', width));
                 column += width;
                 segment_start = index + 1;
             }
@@ -82,7 +84,7 @@ fn plain_with_tabs(text: &str, tab_width: impl Fn(usize) -> usize) -> String {
         }
     }
     out.push_str(&plain[segment_start..]);
-    crate::hyperlink::strip_internal_markers(out)
+    hyperlink::strip_internal_markers(out)
 }
 
 pub(crate) fn url_pattern() -> &'static Regex {
@@ -191,7 +193,7 @@ fn flush_wrapped(
     links: &[TextLink],
     input_end: usize,
 ) {
-    let rendered = Line::from(std::mem::replace(line, vec![Span::raw(rest.to_owned())]));
+    let rendered = Line::from(mem::replace(line, vec![Span::raw(rest.to_owned())]));
     let row_links = slice_links(links, copy.input_start, input_end, copy.copied_prefix_width);
     lines.push(MappedLine {
         line: rendered,
@@ -199,8 +201,8 @@ fn flush_wrapped(
             prefix_width,
             copied_prefix_width: copy.copied_prefix_width,
             continuation: copy.continuation,
-            leading: std::mem::take(&mut copy.leading),
-            text: std::mem::take(&mut copy.text),
+            leading: mem::take(&mut copy.leading),
+            text: mem::take(&mut copy.text),
             links: row_links,
         },
     });
@@ -333,7 +335,13 @@ pub fn wrap(spans: Vec<Span<'static>>, width: usize, first: &str, rest: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        TextLink, plain, plain_with_tab_stops, wrap, wrap_mapped, wrap_mapped_with_copy_prefix,
+        wrap_mapped_with_copy_prefix_and_links,
+    };
+    use crate::hyperlink;
+    use ratatui::text::{Line, Span};
+    use std::sync::Arc;
 
     #[test]
     fn plain_preserves_regional_tags_in_flags() {
@@ -361,7 +369,7 @@ mod tests {
 
     #[test]
     fn plain_removes_internal_hyperlink_marker_sequences() {
-        let marker = crate::hyperlink::hyperlink_marker(3);
+        let marker = hyperlink::hyperlink_marker(3);
         assert_eq!(plain(&format!("a{marker}b")), "ab");
     }
 
@@ -448,10 +456,7 @@ mod tests {
             .flat_map(|line| line.copy.links.iter().map(|link| &link.url))
             .collect();
         assert!(urls.len() > 1);
-        assert!(
-            urls.windows(2)
-                .all(|pair| std::sync::Arc::ptr_eq(pair[0], pair[1]))
-        );
+        assert!(urls.windows(2).all(|pair| Arc::ptr_eq(pair[0], pair[1])));
     }
 
     #[test]

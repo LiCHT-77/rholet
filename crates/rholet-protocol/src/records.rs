@@ -1,11 +1,11 @@
-use crate::{ApprovalId, CallId, ElicitationId, ExecId, MessageId, NoticeId, PromptId, SessionId, TurnId};
+use crate::ids;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::AddAssign};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
-    pub id: SessionId,
+    pub id: ids::SessionId,
     pub cwd: String,
     pub created_at: u64,
     #[serde(default)]
@@ -22,7 +22,7 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_from_config: Option<bool>,
     #[serde(default)]
-    pub parent: Option<SessionId>,
+    pub parent: Option<ids::SessionId>,
     #[serde(default)]
     pub depth: u32,
 }
@@ -63,7 +63,7 @@ pub enum Block {
         data: String,
     },
     ToolCall {
-        id: CallId,
+        id: ids::CallId,
         name: String,
         input: Value,
     },
@@ -78,7 +78,7 @@ pub struct Usage {
     pub cache_write_tokens: u64,
 }
 
-impl std::ops::AddAssign for Usage {
+impl AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
@@ -89,16 +89,16 @@ impl std::ops::AddAssign for Usage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
-    pub id: MessageId,
+    pub id: ids::MessageId,
     pub role: Role,
     pub blocks: Vec<Block>,
     pub created_at: u64,
     /// The queued prompt this user message was made from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_id: Option<PromptId>,
+    pub prompt_id: Option<ids::PromptId>,
     /// The turn in which this message was consumed or generated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<TurnId>,
+    pub turn_id: Option<ids::TurnId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,7 +167,7 @@ impl ToolStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolRun {
-    pub call_id: CallId,
+    pub call_id: ids::CallId,
     pub name: String,
     pub input: Value,
     pub title: String,
@@ -198,7 +198,7 @@ impl ExecStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Exec {
-    pub id: ExecId,
+    pub id: ids::ExecId,
     pub pid: u32,
     /// The command or shell script shown to users. Environment variables are deliberately not
     /// recorded because they commonly contain secrets.
@@ -220,9 +220,9 @@ pub struct Exec {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
-    pub id: ApprovalId,
+    pub id: ids::ApprovalId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_id: Option<CallId>,
+    pub call_id: Option<ids::CallId>,
     pub title: String,
     #[serde(default)]
     pub detail: String,
@@ -241,9 +241,9 @@ pub enum Decision {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Elicitation {
-    pub id: ElicitationId,
+    pub id: ids::ElicitationId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_id: Option<CallId>,
+    pub call_id: Option<ids::CallId>,
     pub message: String,
     #[serde(flatten)]
     pub mode: ElicitationMode,
@@ -283,7 +283,7 @@ impl ElicitationAction {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueuedPrompt {
-    pub id: PromptId,
+    pub id: ids::PromptId,
     pub blocks: Vec<Block>,
 }
 
@@ -340,7 +340,7 @@ pub enum NoticeLevel {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Notice {
-    pub id: NoticeId,
+    pub id: ids::NoticeId,
     pub level: NoticeLevel,
     pub source: String,
     pub text: String,
@@ -349,7 +349,7 @@ pub struct Notice {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
-    pub call_id: CallId,
+    pub call_id: ids::CallId,
     pub name: String,
     pub content: Vec<Block>,
     pub is_error: bool,
@@ -364,13 +364,13 @@ pub struct HistoryPage {
     pub has_more: bool,
     /// Pass this message id as `before` to fetch the next older page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_before: Option<MessageId>,
+    pub next_before: Option<ids::MessageId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum ModelMessage {
-    User { id: MessageId, blocks: Vec<Block> },
-    Assistant { id: MessageId, blocks: Vec<Block> },
+    User { id: ids::MessageId, blocks: Vec<Block> },
+    Assistant { id: ids::MessageId, blocks: Vec<Block> },
     Tool { results: Vec<ToolResult> },
 }

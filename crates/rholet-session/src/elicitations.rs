@@ -1,4 +1,5 @@
-use crate::{args::text, hub::Hub};
+use crate::args;
+use crate::hub;
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
     CallId, Elicitation, ElicitationAction, ElicitationId, ElicitationMode, ErrorObject, Event, RpcResult,
@@ -18,13 +19,13 @@ enum Slot {
 }
 
 pub struct Elicitations {
-    hub: Arc<Hub>,
+    hub: Arc<hub::Hub>,
     shutdown: CancellationToken,
     slots: Mutex<HashMap<ElicitationId, Slot>>,
 }
 
 impl Elicitations {
-    pub fn new(hub: Arc<Hub>, shutdown: CancellationToken) -> Self {
+    pub fn new(hub: Arc<hub::Hub>, shutdown: CancellationToken) -> Self {
         Self {
             hub,
             shutdown,
@@ -33,7 +34,7 @@ impl Elicitations {
     }
 
     pub async fn ask(&self, args: Value) -> OpResult {
-        let message = text(&args, "message")?;
+        let message = args::text(&args, "message")?;
         let mode = match (args.get("requested_schema"), args["url"].as_str()) {
             (Some(schema), None) => {
                 validate_schema(schema).map_err(PluginError::new)?;

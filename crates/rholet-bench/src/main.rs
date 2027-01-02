@@ -8,7 +8,8 @@ use rholet_protocol::{
 use rholet_store::{Paths, lock};
 use serde_json::{Value, json};
 use std::{
-    fs,
+    env, fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -328,7 +329,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let rh = match &args.rh {
         Some(path) => fs::canonicalize(path)?,
-        None => std::env::current_exe()?.with_file_name("rh"),
+        None => env::current_exe()?.with_file_name("rh"),
     };
     ensure!(rh.is_file(), "{} does not exist; pass --rh", rh.display());
     let home = tempfile::Builder::new().prefix("rhb").tempdir()?;
@@ -372,7 +373,6 @@ async fn main() -> Result<()> {
 }
 
 fn write_wrapper(home: &Path, rh: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let path = home.join("rh");
     let vars = [
         ("CONFIG_HOME", "config"),

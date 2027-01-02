@@ -1,11 +1,11 @@
-use crate::transpile::transpile;
+use crate::transpile;
 use rquickjs::{
     Ctx, Error, Module, Result,
     loader::{ImportAttributes, Loader, Resolver},
     module::Declared,
 };
 use std::{
-    fs,
+    fs, iter,
     path::{Component, Path, PathBuf},
 };
 
@@ -89,7 +89,7 @@ fn normalize(path: &Path) -> PathBuf {
 /// TypeScript sources import `./x.js` to mean `./x.ts`, and may leave the extension out.
 fn candidates(target: &Path) -> Vec<PathBuf> {
     let appended = |ext: &str| PathBuf::from(format!("{}.{ext}", target.display()));
-    std::iter::once(target.to_owned())
+    iter::once(target.to_owned())
         .chain(
             EXTENSIONS
                 .iter()
@@ -119,7 +119,7 @@ impl Loader for PluginModules {
         let code = if name.ends_with(".json") {
             format!("export default {source}")
         } else {
-            transpile(Path::new(name), &source).map_err(fail)?
+            transpile::transpile(Path::new(name), &source).map_err(fail)?
         };
         Module::declare(ctx.clone(), name, code)
     }

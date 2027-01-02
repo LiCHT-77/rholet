@@ -1,4 +1,5 @@
-use crate::{args::text, hub::Hub};
+use crate::args;
+use crate::hub;
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
     Approval, ApprovalId, Decision, ErrorObject, Event, RpcResult, method::ApprovalParams, now_ms,
@@ -17,13 +18,13 @@ enum Slot {
 }
 
 pub struct Approvals {
-    hub: Arc<Hub>,
+    hub: Arc<hub::Hub>,
     shutdown: CancellationToken,
     slots: Mutex<HashMap<ApprovalId, Slot>>,
 }
 
 impl Approvals {
-    pub fn new(hub: Arc<Hub>, shutdown: CancellationToken) -> Self {
+    pub fn new(hub: Arc<hub::Hub>, shutdown: CancellationToken) -> Self {
         Self {
             hub,
             shutdown,
@@ -35,7 +36,7 @@ impl Approvals {
         let approval = Approval {
             id: ApprovalId::generate(),
             call_id: None,
-            title: text(&args, "title")?,
+            title: args::text(&args, "title")?,
             detail: args["detail"].as_str().unwrap_or_default().into(),
             reason: args["reason"].as_str().unwrap_or_default().into(),
             created_at: now_ms(),

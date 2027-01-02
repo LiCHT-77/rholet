@@ -4,9 +4,9 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -30,7 +30,7 @@ const COMPACT_TELEMETRY_BYTES: usize = 8 * 1024;
 struct Inner {
     writer: Mutex<Option<Writer>>,
     turns: Mutex<HashMap<String, SpanContext>>,
-    path: std::path::PathBuf,
+    path: PathBuf,
 }
 
 struct Writer {
@@ -347,7 +347,7 @@ fn unfinished_turn(inner: &Inner) -> Option<UnfinishedTurn> {
     unfinished
 }
 
-fn open_writer(path: &Path) -> std::io::Result<Writer> {
+fn open_writer(path: &Path) -> io::Result<Writer> {
     let mut file = OpenOptions::new()
         .read(true)
         .append(true)
@@ -367,7 +367,7 @@ fn open_writer(path: &Path) -> std::io::Result<Writer> {
     Ok(Writer { file, len })
 }
 
-fn complete_len(file: &mut File, len: u64) -> std::io::Result<u64> {
+fn complete_len(file: &mut File, len: u64) -> io::Result<u64> {
     if len == 0 {
         return Ok(0);
     }
@@ -413,7 +413,7 @@ fn write_record(inner: &Arc<Inner>, record: Value) {
     }
 }
 
-fn compact(inner: &Inner, writer: &mut Writer) -> std::io::Result<()> {
+fn compact(inner: &Inner, writer: &mut Writer) -> io::Result<()> {
     let bytes = fs::read(&inner.path)?;
     let keep = bytes.len().saturating_sub(COMPACT_TELEMETRY_BYTES);
     let start = bytes[keep..]
@@ -600,7 +600,9 @@ pub fn bounded_error(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Attributes, MAX_TELEMETRY_BYTES, SpanStatus, Telemetry, attrs};
+    use serde_json::{Value, json};
+    use std::fs;
 
     #[test]
     fn spans_and_metrics_are_content_free_json_lines() {
@@ -613,7 +615,7 @@ mod tests {
         span.record_metric("counter", "rholet.test.count", "token", 3.0, Attributes::new());
         span.finish(attrs(json!({"done": true})), SpanStatus::Ok);
 
-        let lines: Vec<Value> = std::fs::read_to_string(path)
+        let lines: Vec<Value> = fs::read_to_string(path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -637,13 +639,13 @@ mod tests {
     fn a_torn_final_line_is_dropped_when_the_log_reopens() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("telemetry.jsonl");
-        std::fs::write(&path, "{\"type\":\"schema\"}\n{\"type\":\"span\"").unwrap();
+        fs::write(&path, "{\"type\":\"schema\"}\n{\"type\":\"span\"").unwrap();
         let telemetry = Telemetry::open(&path);
         telemetry
             .start_root("rholet.test", Attributes::new())
             .finish(Attributes::new(), SpanStatus::Ok);
 
-        let lines: Vec<Value> = std::fs::read_to_string(&path)
+        let lines: Vec<Value> = fs::read_to_string(&path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -665,7 +667,7 @@ mod tests {
             span.finish(Attributes::new(), SpanStatus::Ok);
         }
 
-        let raw = std::fs::read_to_string(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.len() < MAX_TELEMETRY_BYTES as usize + 2048);
         let lines: Vec<Value> = raw
             .lines()

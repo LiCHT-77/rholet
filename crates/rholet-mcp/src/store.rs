@@ -1,25 +1,28 @@
 use async_trait::async_trait;
+use aws_lc_rs::digest::{self, SHA256};
 use rholet_store::{Paths, paths::create_private_dir};
 use rmcp::transport::auth::{AuthError, CredentialRefreshGuard, CredentialStore, StoredCredentials};
 use std::{
+    fmt,
     fs::{self, OpenOptions},
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
+use tokio::task;
 
 /// The sign-in for one address, shared by all sessions of this user.
 #[derive(Clone)]
 pub struct CredentialFile(PathBuf);
 
-fn failed(e: impl std::fmt::Display) -> AuthError {
+fn failed(e: impl fmt::Display) -> AuthError {
     AuthError::InternalError(format!("cannot use the stored sign-in: {e}"))
 }
 
 impl CredentialFile {
     pub fn new(paths: &Paths, address: &str, client_id: Option<&str>) -> Self {
         let key = format!("{address}\n{}", client_id.unwrap_or_default());
-        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes());
+        let digest = digest::digest(&SHA256, key.as_bytes());
         let name: String = digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
         Self(paths.state_dir.join("mcp").join(format!("{name}.json")))
     }
@@ -75,7 +78,7 @@ impl CredentialStore for CredentialFile {
             .mode(0o600)
             .open(self.0.with_extension("lock"))
             .map_err(failed)?;
-        let lock = tokio::task::spawn_blocking(move || lock.lock().map(|()| lock))
+        let lock = task::spawn_blocking(move || lock.lock().map(|()| lock))
             .await
             .map_err(failed)?
             .map_err(failed)?;
@@ -85,9 +88,11 @@ impl CredentialStore for CredentialFile {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::CredentialFile;
+    use rholet_store::Paths;
+    use rmcp::transport::auth::CredentialStore;
     use serde_json::json;
-    use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
     use tokio::time::timeout;
 
     #[tokio::test]

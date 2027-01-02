@@ -1,8 +1,5 @@
-use crate::{
-    Approval, ApprovalId, Block, CallId, ChatMessage, Decision, DeltaKind, Elicitation, ElicitationAction,
-    ElicitationId, Exec, ExecId, ExecStatus, MessageId, Notice, PluginInfo, PromptId, QueuedPrompt,
-    SessionMeta, ToolRun, ToolStatus, TurnId, TurnOutcome,
-};
+use crate::ids;
+use crate::records;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,7 +13,7 @@ fn is_false(value: &bool) -> bool {
 pub enum Event {
     #[serde(rename = "session.created")]
     #[strum(serialize = "session.created")]
-    SessionCreated { meta: SessionMeta },
+    SessionCreated { meta: records::SessionMeta },
     #[serde(rename = "session.updated")]
     #[strum(serialize = "session.updated")]
     SessionUpdated {
@@ -37,64 +34,73 @@ pub enum Event {
     },
     #[serde(rename = "turn.started")]
     #[strum(serialize = "turn.started")]
-    TurnStarted { turn_id: TurnId },
+    TurnStarted { turn_id: ids::TurnId },
     #[serde(rename = "turn.finished")]
     #[strum(serialize = "turn.finished")]
-    TurnFinished { turn_id: TurnId, outcome: TurnOutcome },
+    TurnFinished {
+        turn_id: ids::TurnId,
+        outcome: records::TurnOutcome,
+    },
     #[serde(rename = "prompt.queued")]
     #[strum(serialize = "prompt.queued")]
-    PromptQueued { prompt: QueuedPrompt },
+    PromptQueued { prompt: records::QueuedPrompt },
     #[serde(rename = "prompt.dequeued")]
     #[strum(serialize = "prompt.dequeued")]
     PromptDequeued {
-        prompt_id: PromptId,
+        prompt_id: ids::PromptId,
         /// The turn that consumed the prompt. Absent when the prompt was dropped before running.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn_id: Option<TurnId>,
+        turn_id: Option<ids::TurnId>,
     },
     #[serde(rename = "message.started")]
     #[strum(serialize = "message.started")]
-    MessageStarted { message: ChatMessage },
+    MessageStarted { message: records::ChatMessage },
     #[serde(rename = "message.block")]
     #[strum(serialize = "message.block")]
-    MessageBlock { message_id: MessageId, block: Block },
+    MessageBlock {
+        message_id: ids::MessageId,
+        block: records::Block,
+    },
     #[serde(rename = "message.delta")]
     #[strum(serialize = "message.delta")]
     MessageDelta {
-        message_id: MessageId,
-        kind: DeltaKind,
+        message_id: ids::MessageId,
+        kind: records::DeltaKind,
         text: String,
     },
     #[serde(rename = "message.finished")]
     #[strum(serialize = "message.finished")]
-    MessageFinished { message: ChatMessage },
+    MessageFinished { message: records::ChatMessage },
     #[serde(rename = "message.discarded")]
     #[strum(serialize = "message.discarded")]
-    MessageDiscarded { message_id: MessageId },
+    MessageDiscarded { message_id: ids::MessageId },
     #[serde(rename = "tool.started")]
     #[strum(serialize = "tool.started")]
-    ToolStarted { run: ToolRun },
+    ToolStarted { run: records::ToolRun },
     #[serde(rename = "tool.status")]
     #[strum(serialize = "tool.status")]
-    ToolStatusChanged { call_id: CallId, status: ToolStatus },
+    ToolStatusChanged {
+        call_id: ids::CallId,
+        status: records::ToolStatus,
+    },
     #[serde(rename = "tool.output")]
     #[strum(serialize = "tool.output")]
-    ToolOutput { call_id: CallId, text: String },
+    ToolOutput { call_id: ids::CallId, text: String },
     #[serde(rename = "tool.finished")]
     #[strum(serialize = "tool.finished")]
     ToolFinished {
-        call_id: CallId,
-        status: ToolStatus,
-        content: Vec<Block>,
+        call_id: ids::CallId,
+        status: records::ToolStatus,
+        content: Vec<records::Block>,
     },
     #[serde(rename = "exec.started")]
     #[strum(serialize = "exec.started")]
-    ExecStarted { exec: Exec },
+    ExecStarted { exec: records::Exec },
     #[serde(rename = "exec.finished")]
     #[strum(serialize = "exec.finished")]
     ExecFinished {
-        exec_id: ExecId,
-        status: ExecStatus,
+        exec_id: ids::ExecId,
+        status: records::ExecStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,25 +109,25 @@ pub enum Event {
     },
     #[serde(rename = "approval.requested")]
     #[strum(serialize = "approval.requested")]
-    ApprovalRequested { approval: Approval },
+    ApprovalRequested { approval: records::Approval },
     #[serde(rename = "approval.resolved")]
     #[strum(serialize = "approval.resolved")]
     ApprovalResolved {
-        approval_id: ApprovalId,
-        decision: Decision,
+        approval_id: ids::ApprovalId,
+        decision: records::Decision,
     },
     #[serde(rename = "elicitation.requested")]
     #[strum(serialize = "elicitation.requested")]
-    ElicitationRequested { elicitation: Elicitation },
+    ElicitationRequested { elicitation: records::Elicitation },
     #[serde(rename = "elicitation.resolved")]
     #[strum(serialize = "elicitation.resolved")]
     ElicitationResolved {
-        elicitation_id: ElicitationId,
-        action: ElicitationAction,
+        elicitation_id: ids::ElicitationId,
+        action: records::ElicitationAction,
     },
     #[serde(rename = "plugin.updated")]
     #[strum(serialize = "plugin.updated")]
-    PluginUpdated { plugin: PluginInfo },
+    PluginUpdated { plugin: records::PluginInfo },
     #[serde(rename = "plugin.state")]
     #[strum(serialize = "plugin.state")]
     PluginStateChanged {
@@ -135,7 +141,7 @@ pub enum Event {
     CommandsChanged,
     #[serde(rename = "notice")]
     #[strum(serialize = "notice")]
-    Notice { notice: Notice },
+    Notice { notice: records::Notice },
     /// A durable write failed. This event is deliberately volatile: after a restart the session
     /// is again the last state that was fully written to the journal.
     #[serde(rename = "persistence.failed")]

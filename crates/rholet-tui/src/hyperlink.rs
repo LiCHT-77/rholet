@@ -272,9 +272,22 @@ impl<B: Backend> Backend for HyperlinkBackend<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use ratatui::backend::{CrosstermBackend, TestBackend};
-    use std::{cell::Cell as Counter, io::Write, rc::Rc};
+    use super::{
+        HyperlinkBackend, OSC8_END, begin_hyperlink_frame, coalesce_cells, finish_hyperlink_frame, hyperlink,
+        hyperlink_marker, register_hyperlink, split_marker,
+    };
+    use ratatui::{
+        backend::{Backend, ClearType, CrosstermBackend, TestBackend},
+        buffer::Cell,
+        layout::{Position, Size},
+    };
+    use std::{
+        cell::Cell as Counter,
+        io::{self, Write},
+        rc::Rc,
+        sync::Arc,
+    };
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn markers_are_zero_width_and_round_trip() {
@@ -406,7 +419,7 @@ mod tests {
 
     #[test]
     fn everything_but_links_goes_to_the_terminal_unchanged() {
-        let sent = |action: fn(&mut Terminal) -> std::io::Result<()>| {
+        let sent = |action: fn(&mut Terminal) -> io::Result<()>| {
             let mut bytes = Vec::new();
             action(&mut HyperlinkBackend::new(CrosstermBackend::new(&mut bytes))).unwrap();
             String::from_utf8(bytes).unwrap()
@@ -427,11 +440,11 @@ mod tests {
     struct FlushCounter(Rc<Counter<usize>>);
 
     impl Write for FlushCounter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             Ok(bytes.len())
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             self.0.set(self.0.get() + 1);
             Ok(())
         }

@@ -123,9 +123,12 @@ impl Wire {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Wire;
     use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, BufReader, BufWriter, duplex, empty};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader, BufWriter, duplex, empty},
+        time,
+    };
 
     #[tokio::test(start_paused = true)]
     async fn a_message_is_not_left_in_the_buffer_of_the_writer() {
@@ -133,7 +136,7 @@ mod tests {
         let wire = Wire::from_io(empty(), BufWriter::new(near));
         wire.tx.send("hello".into()).await.unwrap();
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(60), BufReader::new(far).read_line(&mut line))
+        time::timeout(Duration::from_secs(60), BufReader::new(far).read_line(&mut line))
             .await
             .expect("the message was sent")
             .unwrap();

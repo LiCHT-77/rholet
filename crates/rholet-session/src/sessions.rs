@@ -1,9 +1,7 @@
 //! Host operations on other sessions.
 
-use crate::{
-    args::{failed, parse, text},
-    hub::Hub,
-};
+use crate::args;
+use crate::hub;
 use rholet_client::{LocalBroker, Notification, RpcClient, check_compatible_session};
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
@@ -18,22 +16,22 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
-use tokio::sync::mpsc;
+use tokio::sync::{self, mpsc};
 
 struct Connection {
     plugin: String,
     rpc: RpcClient,
-    notifications: Arc<tokio::sync::Mutex<mpsc::Receiver<Notification>>>,
+    notifications: Arc<sync::Mutex<mpsc::Receiver<Notification>>>,
 }
 
 pub struct Connections {
-    hub: Arc<Hub>,
+    hub: Arc<hub::Hub>,
     broker: LocalBroker,
     open: Mutex<HashMap<u32, Connection>>,
 }
 
 impl Connections {
-    pub fn new(hub: Arc<Hub>, broker: LocalBroker) -> Self {
+    pub fn new(hub: Arc<hub::Hub>, broker: LocalBroker) -> Self {
         Self {
             hub,
             broker,
@@ -54,9 +52,9 @@ impl Connections {
 
     pub async fn call(&self, plugin: String, op: &str, args: Value) -> OpResult {
         match op {
-            "list" => Ok(json!(self.broker.list().await.map_err(failed)?)),
+            "list" => Ok(json!(self.broker.list().await.map_err(args::failed)?)),
             "create" => {
-                let params: CreateParams = parse(args)?;
+                let params: CreateParams = args::parse(args)?;
                 let cwd = params
                     .cwd
                     .unwrap_or_else(|| self.hub.read(|s| s.meta.cwd.clone()));
@@ -64,25 +62,26 @@ impl Connections {
                     cwd: Some(cwd),
                     ..params
                 };
-                let id = self.broker.create(params).await.map_err(failed)?;
+                let id = self.broker.create(params).await.map_err(args::failed)?;
                 Ok(json!({"session_id": id}))
             }
             "stop" | "delete" | "connect" => {
-                let id = text(&args, "session_id")?.as_str().into();
+                let id = args::text(&args, "session_id")?.as_str().into();
                 if op == "stop" {
-                    return Ok(json!(self.broker.stop(&id).await.map_err(failed)?));
+                    return Ok(json!(self.broker.stop(&id).await.map_err(args::failed)?));
                 }
                 if op == "delete" {
-                    return Ok(json!(self.broker.delete(&id).await.map_err(failed)?));
+                    return Ok(json!(self.broker.delete(&id).await.map_err(args::failed)?));
                 }
-                let (rpc, notifications) = RpcClient::new(self.broker.connect(&id).await.map_err(failed)?);
+                let (rpc, notifications) =
+                    RpcClient::new(self.broker.connect(&id).await.map_err(args::failed)?);
                 check_compatible_session(&rpc, &id)
                     .await
                     .map_err(|e| PluginError::new(e.message))?;
                 let connection = Connection {
                     plugin,
                     rpc,
-                    notifications: Arc::new(tokio::sync::Mutex::new(notifications)),
+                    notifications: Arc::new(sync::Mutex::new(notifications)),
                 };
                 static NEXT: AtomicU32 = AtomicU32::new(1);
                 let rid = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -90,7 +89,7 @@ impl Connections {
                 Ok(rid.into())
             }
             "call" => {
-                let method = text(&args, "method")?;
+                let method = args::text(&args, "method")?;
                 let rpc = self.connection(&plugin, &args, |c| c.rpc.clone())?;
                 let result = rpc.call(&method, args["params"].clone()).await;
                 result.map_err(|e: ErrorObject| PluginError::new(e.message))

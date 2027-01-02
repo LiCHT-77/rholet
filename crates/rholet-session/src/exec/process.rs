@@ -1,6 +1,7 @@
 use rholet_protocol::{Exec, ExecStatus};
 use std::{
-    fs::File,
+    fs::{self, File},
+    io,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -32,7 +33,7 @@ impl ExecProcess {
     }
 
     pub fn recovered(info: Exec) -> Self {
-        let output_bytes = std::fs::metadata(&info.log_path).map_or(0, |meta| meta.len());
+        let output_bytes = fs::metadata(&info.log_path).map_or(0, |meta| meta.len());
         let group = info.pid as i32;
         Self {
             info: Mutex::new(info),
@@ -61,7 +62,7 @@ impl ExecProcess {
         self.version.send_modify(|version| *version += 1);
     }
 
-    pub fn note_log_error(&self, error: std::io::Error) {
+    pub fn note_log_error(&self, error: io::Error) {
         let mut info = self.info.lock().unwrap();
         if info.log_error.is_none() {
             info.log_error = Some(format!("the output log could not be written: {error}"));

@@ -1,11 +1,11 @@
 //! Host operations of the MCP plugin.
 
-use crate::{
-    args::{failed, parse},
-    hub::Hub,
-};
+use crate::args;
+use crate::hub;
+use futures_util::future;
 use rholet_mcp::{
     AppCsp, AppHost, ClientFeatures, ConnectError, Connection, Endpoint, HttpEndpoint, ServerConfig, SignIn,
+    sign_out,
 };
 use rholet_plugin::{OpResult, PluginError};
 use rholet_store::Paths;
@@ -20,6 +20,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::time;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -75,13 +76,13 @@ struct Handle {
 
 /// The connections, sign-ins and app pages that plugins hold open.
 pub struct Mcp {
-    hub: Arc<Hub>,
+    hub: Arc<hub::Hub>,
     paths: Paths,
     open: Mutex<HashMap<u32, Handle>>,
 }
 
 impl Mcp {
-    pub fn new(hub: Arc<Hub>, paths: Paths) -> Self {
+    pub fn new(hub: Arc<hub::Hub>, paths: Paths) -> Self {
         Self {
             hub,
             paths,
@@ -136,10 +137,10 @@ impl Mcp {
 
     pub async fn call(&self, plugin: String, op: &str, args: Value) -> OpResult {
         match op {
-            "connect" => self.connect(plugin, parse(args)?).await,
+            "connect" => self.connect(plugin, args::parse(args)?).await,
             "request" => {
                 let connection = self.connection(&plugin, &args)?;
-                let outcome = connection.request(parse(args)?).await;
+                let outcome = connection.request(args::parse(args)?).await;
                 Ok(json!(outcome.map_err(PluginError::new)?))
             }
             "next_event" => {
@@ -148,7 +149,7 @@ impl Mcp {
             }
             "respond" => {
                 let connection = self.connection(&plugin, &args)?;
-                let Respond { id, result } = parse(args)?;
+                let Respond { id, result } = args::parse(args)?;
                 connection.respond(id, result).map_err(PluginError::new)?;
                 Ok(Value::Null)
             }
@@ -160,29 +161,29 @@ impl Mcp {
                 Ok(Value::Null)
             }
             "sign_in" => {
-                let StartSignIn { server, challenge } = parse(args)?;
+                let StartSignIn { server, challenge } = args::parse(args)?;
                 let challenge = challenge.filter(|challenge| !challenge.is_empty());
                 let sign_in = SignIn::start(&self.paths, http(&server)?, challenge.as_deref()).await;
-                let sign_in = sign_in.map_err(failed)?;
+                let sign_in = sign_in.map_err(args::failed)?;
                 let url = sign_in.url().to_owned();
                 let rid = self.keep(plugin, Resource::SignIn(sign_in.into()));
                 Ok(json!({"rid": rid, "url": url}))
             }
             "sign_in_finished" => {
                 let sign_in = self.sign_in(&plugin, &args)?;
-                sign_in.finish().await.map_err(failed)?;
+                sign_in.finish().await.map_err(args::failed)?;
                 Ok(Value::Null)
             }
             "sign_in_paste" => {
                 let address = args["address"].as_str().unwrap_or_default();
                 let sign_in = self.sign_in(&plugin, &args)?;
-                sign_in.paste(address).map_err(failed)?;
+                sign_in.paste(address).map_err(args::failed)?;
                 Ok(Value::Null)
             }
             "sign_out" => {
-                let server: ServerConfig = parse(args["server"].clone())?;
-                let removed = rholet_mcp::sign_out(&self.paths, http(&server)?);
-                Ok(removed.map_err(failed)?.into())
+                let server: ServerConfig = args::parse(args["server"].clone())?;
+                let removed = sign_out(&self.paths, http(&server)?);
+                Ok(removed.map_err(args::failed)?.into())
             }
             _ => match op.strip_prefix("apps_") {
                 Some(op) => self.call_apps(plugin, op, args).await,
@@ -209,16 +210,16 @@ impl Mcp {
     async fn call_apps(&self, plugin: String, op: &str, args: Value) -> OpResult {
         match op {
             "open" => {
-                let apps = AppHost::start().await.map_err(failed)?;
+                let apps = AppHost::start().await.map_err(args::failed)?;
                 let url = apps.url();
                 let rid = self.keep(plugin, Resource::Apps(apps.into()));
                 Ok(json!({"rid": rid, "url": url}))
             }
             "sandbox" => {
                 let apps = self.apps(&plugin, &args)?;
-                let mut csp: AppCsp = parse(args["csp"].clone())?;
+                let mut csp: AppCsp = args::parse(args["csp"].clone())?;
                 let refused = csp.sanitize();
-                let url = apps.sandbox(&csp).map_err(failed)?;
+                let url = apps.sandbox(&csp).map_err(args::failed)?;
                 Ok(json!({"url": url, "csp": csp, "refused": refused}))
             }
             "close_sandbox" => {
@@ -245,8 +246,8 @@ impl Mcp {
             Resource::Connection(connection) => Some(connection.close()),
             _ => None,
         });
-        let closing = futures_util::future::join_all(closing);
-        if tokio::time::timeout(CLOSE_TIMEOUT, closing).await.is_err() {
+        let closing = future::join_all(closing);
+        if time::timeout(CLOSE_TIMEOUT, closing).await.is_err() {
             tracing::warn!("some MCP servers did not stop in time");
         }
     }

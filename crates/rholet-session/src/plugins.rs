@@ -1,10 +1,9 @@
-use crate::{
-    hub::Hub,
-    lane::EventLanes,
-    mcp::Mcp,
-    sessions::Connections,
-    settings::{apply_config_defaults, load_config},
-};
+use crate::hub;
+use crate::lane;
+use crate::mcp;
+use crate::sessions;
+use crate::settings;
+use futures_util::future;
 use rholet_plugin::{
     Activate, HostOps, Limits, OpResult, PluginError, PluginHost, PluginSpec, catalog,
     registry::{Entry, Kind, Offer, Registry},
@@ -15,12 +14,12 @@ use rholet_protocol::{
 use rholet_store::{Config, Paths};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::Path,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{self, RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 
 fn info(spec: &PluginSpec, state: PluginState) -> PluginInfo {
@@ -39,28 +38,28 @@ pub enum CommandResult {
 }
 
 pub struct Plugins {
-    hub: Arc<Hub>,
+    hub: Arc<hub::Hub>,
     paths: Paths,
-    connections: Arc<Connections>,
-    mcp: Arc<Mcp>,
+    connections: Arc<sessions::Connections>,
+    mcp: Arc<mcp::Mcp>,
     ops: Weak<dyn HostOps>,
     shutdown: CancellationToken,
     config: Mutex<Arc<Config>>,
     specs: Mutex<BTreeMap<String, PluginSpec>>,
     registry: Mutex<Registry>,
     host: Mutex<Option<PluginHost>>,
-    loading: tokio::sync::Mutex<()>,
+    loading: sync::Mutex<()>,
     reload_lock: RwLock<()>,
-    pub lanes: EventLanes,
+    pub lanes: lane::EventLanes,
 }
 
 impl Plugins {
     pub fn new(
-        hub: Arc<Hub>,
+        hub: Arc<hub::Hub>,
         paths: Paths,
         config: Config,
-        connections: Arc<Connections>,
-        mcp: Arc<Mcp>,
+        connections: Arc<sessions::Connections>,
+        mcp: Arc<mcp::Mcp>,
         ops: Weak<dyn HostOps>,
         shutdown: CancellationToken,
     ) -> Self {
@@ -140,7 +139,7 @@ impl Plugins {
 
     pub fn refresh_catalog(&self) -> anyhow::Result<()> {
         let cwd = self.hub.read(|s| s.meta.cwd.clone());
-        let (config, untrusted) = load_config(&self.paths, Path::new(&cwd))?;
+        let (config, untrusted) = settings::load_config(&self.paths, Path::new(&cwd))?;
         if let Some(dir) = untrusted {
             let text = format!("ignoring the project config in {dir}; run `rh trust {dir}` to use it");
             if !self.hub.read(|s| s.notices.iter().any(|n| n.text == text)) {
@@ -251,7 +250,7 @@ impl Plugins {
             specs.retain(|s| wanted(s) && self.plugin_state(&s.manifest.name) == Some(PluginState::Inactive));
             specs
         };
-        futures_util::future::join_all(missing().into_iter().map(|spec| self.load(spec))).await;
+        future::join_all(missing().into_iter().map(|spec| self.load(spec))).await;
     }
 
     pub async fn activate_startup(&self) {
@@ -356,8 +355,7 @@ impl Plugins {
             }
             let config = self.config();
             let specs: Vec<_> = self.specs.lock().unwrap().values().cloned().collect();
-            let catalog: std::collections::HashSet<_> =
-                specs.iter().map(|spec| spec.manifest.name.clone()).collect();
+            let catalog: HashSet<_> = specs.iter().map(|spec| spec.manifest.name.clone()).collect();
             for spec in &specs {
                 let enabled = config
                     .plugins
@@ -385,7 +383,7 @@ impl Plugins {
             spec.manifest.activate == Activate::Startup || was_active.contains(&spec.manifest.name)
         })
         .await;
-        apply_config_defaults(&self.hub, &self.config()).map_err(ErrorObject::internal)?;
+        settings::apply_config_defaults(&self.hub, &self.config()).map_err(ErrorObject::internal)?;
         Ok(())
     }
 
@@ -625,6 +623,6 @@ impl Plugins {
                     }
                 }
             });
-        futures_util::future::join_all(lists).await.concat()
+        future::join_all(lists).await.concat()
     }
 }

@@ -1,28 +1,34 @@
-use crate::{
-    acp,
-    args::{Args, Command, SessionCommand},
-    connect, local, run,
-    sessions::{self, create_params},
-    stdio::read_text,
-};
+use crate::acp;
+use crate::args;
+use crate::connect;
+use crate::local;
+use crate::run;
+use crate::sessions;
+use crate::stdio;
 use anyhow::Result;
 use clap::{CommandFactory, Parser};
 use rholet_client::{Endpoint, LocalBroker};
+use rholet_session::run as run_session;
 use rholet_store::Paths;
-use rholet_tui::resume::{ProgramResume, TOKEN_ENV};
+use rholet_tui::{
+    resume::{ProgramResume, TOKEN_ENV},
+    run as run_tui,
+};
 use std::{
-    io::{ErrorKind, Write},
+    env,
+    io::{self, ErrorKind, Write},
     process::ExitCode,
 };
+use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
 
 fn take_program_resume_token() -> Option<String> {
-    let token = std::env::var(TOKEN_ENV).ok().filter(|token| !token.is_empty());
-    if std::env::var_os(TOKEN_ENV).is_some() {
+    let token = env::var(TOKEN_ENV).ok().filter(|token| !token.is_empty());
+    if env::var_os(TOKEN_ENV).is_some() {
         // SAFETY: this runs before the runtime starts, while the process is still single-threaded.
         #[allow(unsafe_code)]
         unsafe {
-            std::env::remove_var(TOKEN_ENV);
+            env::remove_var(TOKEN_ENV);
         }
     }
     token
@@ -30,8 +36,8 @@ fn take_program_resume_token() -> Option<String> {
 
 pub fn main() -> ExitCode {
     let resume_token = take_program_resume_token();
-    let args = Args::parse();
-    let level = if matches!(args.command, Some(Command::SessionHost { .. })) {
+    let args = args::Args::parse();
+    let level = if matches!(args.command, Some(args::Command::SessionHost { .. })) {
         "info"
     } else {
         "error"
@@ -39,11 +45,11 @@ pub fn main() -> ExitCode {
     let filter = EnvFilter::try_from_env("RHOLET_LOG").unwrap_or_else(|_| EnvFilter::new(level));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(io::stderr)
         .with_ansi(false)
         .init();
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("a runtime starts");
@@ -53,23 +59,23 @@ pub fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e)
-            if e.downcast_ref::<std::io::Error>()
+            if e.downcast_ref::<io::Error>()
                 .is_some_and(|e| e.kind() == ErrorKind::BrokenPipe) =>
         {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "rh: {e:#}");
+            let _ = writeln!(io::stderr(), "rh: {e:#}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn program_resume(token: Option<String>, args: &Args) -> Option<ProgramResume> {
+fn program_resume(token: Option<String>, args: &args::Args) -> Option<ProgramResume> {
     let websocket_token_in_env = args
         .token
         .as_ref()
-        .is_some_and(|token| std::env::var("RHOLET_TOKEN").ok().as_ref() == Some(token));
+        .is_some_and(|token| env::var("RHOLET_TOKEN").ok().as_ref() == Some(token));
     Some(ProgramResume::new(
         token?,
         "rh".into(),
@@ -77,7 +83,7 @@ fn program_resume(token: Option<String>, args: &Args) -> Option<ProgramResume> {
     ))
 }
 
-fn program_resume_options(args: &Args, websocket_token_in_env: bool) -> Option<Vec<String>> {
+fn program_resume_options(args: &args::Args, websocket_token_in_env: bool) -> Option<Vec<String>> {
     let mut options = Vec::new();
     if let Some(remote) = &args.remote {
         // A WebSocket token cannot go in argv. It can only resume when the terminal keeps RHOLET_TOKEN.
@@ -92,9 +98,9 @@ fn program_resume_options(args: &Args, websocket_token_in_env: bool) -> Option<V
     Some(options)
 }
 
-async fn dispatch(args: Args, resume_token: Option<String>) -> Result<ExitCode> {
+async fn dispatch(args: args::Args, resume_token: Option<String>) -> Result<ExitCode> {
     let paths = Paths::from_env()?;
-    let exe = std::env::current_exe()?;
+    let exe = env::current_exe()?;
     let local = LocalBroker::new(paths.clone(), exe.clone());
     let remote = args.remote.is_some();
     let resume = program_resume(resume_token, &args);
@@ -108,21 +114,23 @@ async fn dispatch(args: Args, resume_token: Option<String>) -> Result<ExitCode> 
             let id = endpoint
                 .connect()
                 .await?
-                .create(create_params(args.new, remote)?)
+                .create(sessions::create_params(args.new, remote)?)
                 .await?;
-            rholet_tui::run(endpoint, id, resume).await?;
+            run_tui(endpoint, id, resume).await?;
         }
-        Some(Command::Session(command)) => return session_command(endpoint, command, remote, resume).await,
-        Some(Command::Acp) => acp::run(endpoint).await?,
-        Some(Command::Connect { session }) => connect::connect(&endpoint, session).await?,
-        Some(Command::Local(command)) => local::run(&paths, local, command, remote).await?,
-        Some(Command::Completions { shell }) => {
+        Some(args::Command::Session(command)) => {
+            return session_command(endpoint, command, remote, resume).await;
+        }
+        Some(args::Command::Acp) => acp::run(endpoint).await?,
+        Some(args::Command::Connect { session }) => connect::connect(&endpoint, session).await?,
+        Some(args::Command::Local(command)) => local::run(&paths, local, command, remote).await?,
+        Some(args::Command::Completions { shell }) => {
             let mut script = Vec::new();
-            clap_complete::generate(shell, &mut Args::command(), "rh", &mut script);
-            std::io::stdout().write_all(&script)?;
+            clap_complete::generate(shell, &mut args::Args::command(), "rh", &mut script);
+            io::stdout().write_all(&script)?;
         }
-        Some(Command::SessionHost { session }) => {
-            rholet_session::run(paths, session.as_str().into(), exe).await?
+        Some(args::Command::SessionHost { session }) => {
+            run_session(paths, session.as_str().into(), exe).await?
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -130,46 +138,48 @@ async fn dispatch(args: Args, resume_token: Option<String>) -> Result<ExitCode> 
 
 async fn session_command(
     endpoint: Endpoint,
-    command: SessionCommand,
+    command: args::SessionCommand,
     remote: bool,
     resume: Option<ProgramResume>,
 ) -> Result<ExitCode> {
     match command {
-        SessionCommand::Attach { session } => {
+        args::SessionCommand::Attach { session } => {
             let id = sessions::choose(&endpoint, session, remote).await?;
-            rholet_tui::run(endpoint, id, resume).await?;
+            run_tui(endpoint, id, resume).await?;
         }
-        SessionCommand::New { new, prompt } => {
-            sessions::start(&endpoint, create_params(new, remote)?, &prompt).await?
+        args::SessionCommand::New { new, prompt } => {
+            sessions::start(&endpoint, sessions::create_params(new, remote)?, &prompt).await?
         }
-        SessionCommand::Run(run) => return run::run(&endpoint, run, remote).await,
-        SessionCommand::List { json } => sessions::list(&endpoint, json).await?,
-        SessionCommand::Send { session, wait, text } => {
-            return sessions::send_and_report(&endpoint, &session, read_text(&text)?, wait).await;
+        args::SessionCommand::Run(run) => return run::run(&endpoint, run, remote).await,
+        args::SessionCommand::List { json } => sessions::list(&endpoint, json).await?,
+        args::SessionCommand::Send { session, wait, text } => {
+            return sessions::send_and_report(&endpoint, &session, stdio::read_text(&text)?, wait).await;
         }
-        SessionCommand::Show { session, json } => sessions::show(&endpoint, &session, json).await?,
-        SessionCommand::Events { session, snapshot } => {
+        args::SessionCommand::Show { session, json } => sessions::show(&endpoint, &session, json).await?,
+        args::SessionCommand::Events { session, snapshot } => {
             sessions::events(&endpoint, &session, snapshot).await?
         }
-        SessionCommand::Approval(command) => sessions::approval(&endpoint, command).await?,
-        SessionCommand::Cancel { session, all } => sessions::cancel(&endpoint, &session, all).await?,
-        SessionCommand::Call {
+        args::SessionCommand::Approval(command) => sessions::approval(&endpoint, command).await?,
+        args::SessionCommand::Cancel { session, all } => sessions::cancel(&endpoint, &session, all).await?,
+        args::SessionCommand::Call {
             session,
             method,
             params,
         } => sessions::call(&endpoint, &session, &method, &params).await?,
-        SessionCommand::Stop { sessions } => sessions::stop(&endpoint, &sessions).await?,
-        SessionCommand::Rm { sessions } => sessions::remove(&endpoint, &sessions).await?,
+        args::SessionCommand::Stop { sessions } => sessions::stop(&endpoint, &sessions).await?,
+        args::SessionCommand::Rm { sessions } => sessions::remove(&endpoint, &sessions).await?,
     }
     Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::program_resume_options;
+    use crate::args;
+    use clap::Parser;
 
     fn options(args: &[&str]) -> Option<Vec<String>> {
-        program_resume_options(&Args::parse_from(args), false)
+        program_resume_options(&args::Args::parse_from(args), false)
     }
 
     #[test]
@@ -206,7 +216,7 @@ mod tests {
         assert_eq!(options(&["rh", "--remote", "ws://devbox"]), None);
         assert_eq!(options(&["rh", "--remote", "wss://devbox"]), None);
         assert_eq!(
-            program_resume_options(&Args::parse_from(["rh", "--remote", "ws://devbox"]), true).unwrap(),
+            program_resume_options(&args::Args::parse_from(["rh", "--remote", "ws://devbox"]), true).unwrap(),
             ["--remote", "ws://devbox"]
         );
     }

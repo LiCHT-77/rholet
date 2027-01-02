@@ -1,18 +1,18 @@
-use crate::{
-    args::{parse, text},
-    codemode, schema,
-    session::Session,
-    settings,
-};
+use crate::args;
+use crate::codemode;
+use crate::schema;
+use crate::session;
+use crate::settings;
 use futures_util::future::BoxFuture;
 use rholet_auth::ProviderAuth;
+use rholet_mcp::verify_skill_file;
 use rholet_plugin::{HostOps, OpResult, PluginError};
 use rholet_protocol::{CallId, Event, NoticeLevel, TurnId, method::UpdateParams};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{env, sync::Arc};
 
 fn log(plugin: &str, args: &Value) -> OpResult<()> {
-    let text = text(args, "text")?;
+    let text = args::text(args, "text")?;
     match args["level"].as_str() {
         Some("error") => tracing::error!(plugin, "{text}"),
         Some("warn") => tracing::warn!(plugin, "{text}"),
@@ -22,7 +22,7 @@ fn log(plugin: &str, args: &Value) -> OpResult<()> {
     Ok(())
 }
 
-impl HostOps for Session {
+impl HostOps for session::Session {
     fn call(self: Arc<Self>, plugin: String, op: String, args: Value) -> BoxFuture<'static, OpResult> {
         Box::pin(async move {
             match op.split_once('.').unwrap_or_default() {
@@ -44,10 +44,10 @@ impl HostOps for Session {
         match op {
             "log" => log(plugin, &args)?,
             "notify" => {
-                let level: NoticeLevel = parse(args["level"].clone())?;
-                self.hub.notify(plugin, level, text(&args, "text")?);
+                let level: NoticeLevel = args::parse(args["level"].clone())?;
+                self.hub.notify(plugin, level, args::text(&args, "text")?);
             }
-            "env" => return Ok(std::env::var(text(&args, "name")?).ok().into()),
+            "env" => return Ok(env::var(args::text(&args, "name")?).ok().into()),
             "register" | "unregister" | "tools.list" | "commands.list" => {
                 return call_registry(self, plugin, op, args);
             }
@@ -55,19 +55,20 @@ impl HostOps for Session {
                 return call_state(self, plugin, op, args);
             }
             "turn.open_calls" => {
-                self.turns.active(&TurnId(text(&args, "turn_id")?))?;
+                self.turns.active(&TurnId(args::text(&args, "turn_id")?))?;
                 return Ok(json!(self.tools.open_calls()));
             }
             "schema.validate" => {
-                let result = schema::validate_as(&text(&args, "what")?, &args["schema"], &args["value"]);
+                let result =
+                    schema::validate_as(&args::text(&args, "what")?, &args["schema"], &args["value"]);
                 return Ok(json!(result.err()));
             }
             "mcp.verify_skill_file" => {
-                let result = rholet_mcp::verify_skill_file(&args["skill"], &args["contents"]);
+                let result = verify_skill_file(&args["skill"], &args["contents"]);
                 return Ok(json!(result.err()));
             }
             "events.emit" => {
-                let (name, payload) = (text(&args, "name")?, args["payload"].clone());
+                let (name, payload) = (args::text(&args, "name")?, args["payload"].clone());
                 let _ = self.hub.commit(Event::Custom {
                     plugin: plugin.into(),
                     name,
@@ -76,12 +77,12 @@ impl HostOps for Session {
             }
             "tool.output" => self
                 .tools
-                .output(CallId(text(&args, "call_id")?), &text(&args, "text")?),
+                .output(CallId(args::text(&args, "call_id")?), &args::text(&args, "text")?),
             "stream.event" => {
                 let stream = args["stream_id"].as_u64().unwrap_or_default() as u32;
                 self.turns
                     .streams
-                    .receive(stream, parse(args["event"].clone())?)?;
+                    .receive(stream, args::parse(args["event"].clone())?)?;
             }
             "sessions.close" => self.connections.close(plugin, &args),
             _ => return Err(PluginError::new(format!("unknown operation: {op}"))),
@@ -90,9 +91,9 @@ impl HostOps for Session {
     }
 }
 
-fn call_registry(session: &Session, plugin: &str, op: &str, args: Value) -> OpResult {
+fn call_registry(session: &session::Session, plugin: &str, op: &str, args: Value) -> OpResult {
     match op {
-        "register" => return Ok(session.plugins.register(plugin, parse(args)?)?.into()),
+        "register" => return Ok(session.plugins.register(plugin, args::parse(args)?)?.into()),
         "unregister" => session
             .plugins
             .unregister(plugin, args["id"].as_u64().unwrap_or_default() as u32),
@@ -103,23 +104,23 @@ fn call_registry(session: &Session, plugin: &str, op: &str, args: Value) -> OpRe
     Ok(Value::Null)
 }
 
-fn call_state(session: &Session, plugin: &str, op: &str, args: Value) -> OpResult {
+fn call_state(session: &session::Session, plugin: &str, op: &str, args: Value) -> OpResult {
     match op {
         "messages" => return Ok(json!(session.hub.read(|s| s.model_messages()))),
         "session.meta" => return Ok(json!(session.hub.read(|s| s.meta.clone()))),
         "session.update" => {
-            let params: UpdateParams = parse(args)?;
+            let params: UpdateParams = args::parse(args)?;
             settings::update(&session.hub, params).map_err(|e| PluginError::new(e.message))?;
         }
         "state.get" => {
-            let key = text(&args, "key")?;
+            let key = args::text(&args, "key")?;
             return Ok(session
                 .hub
                 .read(|s| s.plugin_state.get(plugin).and_then(|p| p.get(&key)).cloned())
                 .into());
         }
         "state.set" => {
-            let (key, value) = (text(&args, "key")?, args["value"].clone());
+            let (key, value) = (args::text(&args, "key")?, args["value"].clone());
             session
                 .hub
                 .commit_if(|s| {
@@ -141,10 +142,10 @@ fn call_state(session: &Session, plugin: &str, op: &str, args: Value) -> OpResul
     Ok(Value::Null)
 }
 
-async fn account(session: &Session, args: Value) -> OpResult {
-    let name = text(&args, "name")?;
+async fn account(session: &session::Session, args: Value) -> OpResult {
+    let name = args::text(&args, "name")?;
     let entry = session.plugins.provider(&name).await?;
-    let auth: Option<ProviderAuth> = parse(entry.offer.spec["auth"].clone())?;
+    let auth: Option<ProviderAuth> = args::parse(entry.offer.spec["auth"].clone())?;
     let auth = auth.ok_or_else(|| PluginError::new(format!("the provider {name} has no account sign-in")))?;
     let connection = auth.connect(&session.paths, &name).map_err(PluginError::new)?;
     let access = connection.access().await;

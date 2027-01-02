@@ -1,20 +1,21 @@
-use crate::{
-    hub::Hub,
-    listeners::Listeners,
-    requests::connection,
-    session::Session,
-    settings::{apply_config_defaults, load_config},
-    telemetry::Telemetry,
-};
+use crate::hub;
+use crate::listeners;
+use crate::requests;
+use crate::session;
+use crate::settings;
+use crate::telemetry;
 use anyhow::{Context, Result, bail};
 use rholet_client::{LocalBroker, broker::StartReport};
 use rholet_plugin::Activate;
-use rholet_protocol::{Decision, Event, SessionId, ToolStatus, TurnId, TurnOutcome};
+use rholet_protocol::{
+    Block, Decision, ElicitationAction, Event, SessionId, ToolStatus, TurnId, TurnOutcome,
+};
 use rholet_store::{Index, Journal, Paths, SessionLock, journal::fold, paths::create_runtime_dir};
+use rustix::process;
 use serde_json::json;
 use std::{
     fs,
-    io::Write,
+    io::{self, Write},
     path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
@@ -22,8 +23,8 @@ use std::{
 use tokio::{
     net::UnixListener,
     signal::unix::{SignalKind, signal},
-    task::JoinSet,
-    time::timeout,
+    task::{self, JoinSet},
+    time::{self, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -32,7 +33,7 @@ const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub async fn run(paths: Paths, id: SessionId, exe: PathBuf) -> Result<()> {
     let report = |report: &StartReport| {
-        let mut stdout = std::io::stdout();
+        let mut stdout = io::stdout();
         let _ = writeln!(stdout, "{}", json!(report));
         let _ = stdout.flush();
     };
@@ -49,27 +50,28 @@ pub async fn run(paths: Paths, id: SessionId, exe: PathBuf) -> Result<()> {
     }
 }
 
-type Opened = (Arc<Session>, UnixListener, Option<TurnId>, SessionLock);
+type Opened = (Arc<session::Session>, UnixListener, Option<TurnId>, SessionLock);
 
 fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
     // Fails only for a process that already leads its group, and then there is nothing to leave.
-    let _ = rustix::process::setsid();
+    let _ = process::setsid();
     let Some(mut lock) = SessionLock::acquire(&paths.lock_file(id))? else {
         bail!("the session is already running")
     };
     let (journal, events) = Journal::open(&paths.journal_file(id))?;
     let state = fold(&events).context("the journal does not start with session.created")?;
-    let (config, _) = load_config(&paths, state.meta.cwd.as_ref())?;
+    let (config, _) = settings::load_config(&paths, state.meta.cwd.as_ref())?;
     let last = events.last().expect("a folded journal has events");
 
-    let hub = Hub::new(state, journal, last);
+    let hub = hub::Hub::new(state, journal, last);
     let broker = LocalBroker::new(paths.clone(), exe);
-    let telemetry = Telemetry::open(&paths.telemetry_file(id));
-    let session = Arc::new_cyclic(|session: &Weak<Session>| {
-        Session::new(hub, config, paths, broker, telemetry, session.clone())
+    let telemetry = telemetry::Telemetry::open(&paths.telemetry_file(id));
+    let session = Arc::new_cyclic(|session: &Weak<session::Session>| {
+        session::Session::new(hub, config, paths, broker, telemetry, session.clone())
     });
     session.plugins.refresh_catalog()?;
-    apply_config_defaults(&session.hub, &session.plugins.config()).map_err(|e| anyhow::anyhow!(e))?;
+    settings::apply_config_defaults(&session.hub, &session.plugins.config())
+        .map_err(|e| anyhow::anyhow!(e))?;
     let resumed = recover(&session);
     session.execs.recover();
 
@@ -84,7 +86,7 @@ fn open(paths: Paths, id: &SessionId, exe: PathBuf) -> Result<Opened> {
 
 const NEVER_RAN: &str = "the session process stopped before this ran";
 
-fn recover(session: &Session) -> Option<TurnId> {
+fn recover(session: &session::Session) -> Option<TurnId> {
     let state = session.hub.snapshot().state;
     let resumable: Vec<_> = session
         .tools
@@ -112,7 +114,7 @@ fn recover(session: &Session) -> Option<TurnId> {
     for elicitation in &state.elicitations {
         let _ = session.hub.commit(Event::ElicitationResolved {
             elicitation_id: elicitation.id.clone(),
-            action: rholet_protocol::ElicitationAction::Cancel,
+            action: ElicitationAction::Cancel,
         });
     }
     for run in state.tools.iter().filter(|run| !run.status.is_finished()) {
@@ -149,15 +151,20 @@ fn recover(session: &Session) -> Option<TurnId> {
     None
 }
 
-fn text_block(text: &str) -> rholet_protocol::Block {
-    rholet_protocol::Block::Text { text: text.into() }
+fn text_block(text: &str) -> Block {
+    Block::Text { text: text.into() }
 }
 
-async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<TurnId>, lock: SessionLock) {
+async fn serve(
+    session: Arc<session::Session>,
+    listener: UnixListener,
+    resumed: Option<TurnId>,
+    lock: SessionLock,
+) {
     let shutdown = session.shutdown.clone();
     let turns = tokio::spawn(session.turns.clone().run(resumed));
     let index = tokio::spawn(keep_index(session.clone()));
-    Listeners {
+    listeners::Listeners {
         hub: session.hub.clone(),
         plugins: session.plugins.clone(),
         shutdown: shutdown.clone(),
@@ -185,11 +192,11 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    connections.spawn(connection(session.clone(), stream, farewell.clone()));
+                    connections.spawn(requests::connection(session.clone(), stream, farewell.clone()));
                 }
                 Err(e) => {
                     tracing::error!("cannot accept a connection: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    time::sleep(Duration::from_millis(100)).await;
                 }
             },
             Some(_) = connections.join_next() => {}
@@ -224,11 +231,11 @@ async fn serve(session: Arc<Session>, listener: UnixListener, resumed: Option<Tu
     .await;
 }
 
-async fn write_index(session: Arc<Session>) -> Result<()> {
-    tokio::task::spawn_blocking(move || Index::open(&session.paths)?.upsert(&session.hub.summary())).await?
+async fn write_index(session: Arc<session::Session>) -> Result<()> {
+    task::spawn_blocking(move || Index::open(&session.paths)?.upsert(&session.hub.summary())).await?
 }
 
-async fn keep_index(session: Arc<Session>) {
+async fn keep_index(session: Arc<session::Session>) {
     loop {
         tokio::select! {
             _ = session.hub.index_dirty.notified() => {}
@@ -241,7 +248,7 @@ async fn keep_index(session: Arc<Session>) {
             tracing::error!("cannot update the index: {e:#}");
         }
         tokio::select! {
-            _ = tokio::time::sleep(INDEX_INTERVAL) => {}
+            _ = time::sleep(INDEX_INTERVAL) => {}
             () = session.shutdown.cancelled() => break,
         }
     }
@@ -249,8 +256,12 @@ async fn keep_index(session: Arc<Session>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rholet_protocol::{Block, EventEnvelope, PromptId, QueuedPrompt};
+    use super::open;
+    use rholet_protocol::{Block, Event, EventEnvelope, PromptId, QueuedPrompt, SessionId};
+    use rholet_store::{Journal, Paths};
+    use serde_json::json;
+    use std::{fs, hint, thread};
+    use tokio::task;
 
     #[tokio::test]
     async fn a_turn_can_be_cancelled_from_the_moment_it_is_visible() {
@@ -286,7 +297,7 @@ mod tests {
                 .wait_for(|state| state.turn.is_none().then_some(()))
                 .await;
             while session.turns.current().is_some() {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
             let prompt = QueuedPrompt {
                 id: PromptId::generate(),
@@ -294,19 +305,17 @@ mod tests {
             };
             session.hub.commit(Event::PromptQueued { prompt }).unwrap();
             let waiting = session.clone();
-            let cancelled = std::thread::spawn(move || {
+            let cancelled = thread::spawn(move || {
                 while waiting
                     .hub
                     .read(|state| state.turn.is_none() && state.turn_outcomes.len() == round)
                 {
-                    std::hint::spin_loop();
+                    hint::spin_loop();
                 }
                 waiting.prompts.cancel(false).unwrap() || waiting.hub.read(|state| state.turn.is_none())
             });
             session.turns.wake();
-            let cancelled = tokio::task::spawn_blocking(|| cancelled.join().unwrap())
-                .await
-                .unwrap();
+            let cancelled = task::spawn_blocking(|| cancelled.join().unwrap()).await.unwrap();
             assert!(cancelled, "round {round}");
         }
         turns.abort();

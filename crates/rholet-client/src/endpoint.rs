@@ -1,4 +1,6 @@
-use crate::{LocalBroker, Notification, RpcClient, Wire};
+use crate::broker;
+use crate::rpc;
+use crate::wire;
 use anyhow::{Context, Result, bail, ensure};
 use rholet_protocol::{
     ErrorObject, PROTOCOL_VERSION, RpcResult, SessionId, SessionSummary, keep_tail,
@@ -13,6 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::Command,
     sync::mpsc,
+    time,
 };
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -20,7 +23,7 @@ const MAX_COMPLAINTS: usize = 4096;
 
 #[derive(Clone)]
 pub enum Endpoint {
-    Local(LocalBroker),
+    Local(broker::LocalBroker),
     Ssh {
         destination: String,
         port: Option<u16>,
@@ -64,11 +67,11 @@ impl Endpoint {
         bail!("{url} must start with ssh://, ws:// or wss://")
     }
 
-    pub async fn open(&self) -> Result<(Wire, Arc<Mutex<String>>)> {
+    pub async fn open(&self) -> Result<(wire::Wire, Arc<Mutex<String>>)> {
         let complaints = Arc::new(Mutex::new(String::new()));
         let wire = match self {
             Self::Local(broker) => {
-                let (near, far) = Wire::pair();
+                let (near, far) = wire::Wire::pair();
                 let broker = broker.clone();
                 tokio::spawn(async move { broker.serve(far).await });
                 near
@@ -84,11 +87,11 @@ impl Endpoint {
                     .headers_mut()
                     .insert("authorization", format!("Bearer {token}").parse()?);
                 let connecting = tokio_tungstenite::connect_async(request);
-                let (socket, _) = tokio::time::timeout(Duration::from_secs(30), connecting)
+                let (socket, _) = time::timeout(Duration::from_secs(30), connecting)
                     .await
                     .context("timed out")?
                     .with_context(|| format!("cannot connect to {url}"))?;
-                Wire::from_websocket(socket)
+                wire::Wire::from_websocket(socket)
             }
         };
         Ok((wire, complaints))
@@ -96,12 +99,12 @@ impl Endpoint {
 
     pub async fn connect(&self) -> Result<Broker> {
         let (wire, complaints) = self.open().await?;
-        let (rpc, notifications) = RpcClient::new(wire);
+        let (rpc, notifications) = rpc::RpcClient::new(wire);
         let peer: DiscoverResult = match rpc.call(methods::DISCOVER, Empty {}).await {
             Ok(peer) => peer,
             Err(e) => {
                 // ssh explains itself on stderr just before or after it closes the pipe.
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                time::sleep(Duration::from_millis(50)).await;
                 bail!("{e}\n{}", complaints.lock().unwrap().trim_end())
             }
         };
@@ -115,7 +118,7 @@ impl Endpoint {
     }
 }
 
-fn ssh(destination: &str, port: Option<u16>, rh: &str, complaints: Arc<Mutex<String>>) -> Result<Wire> {
+fn ssh(destination: &str, port: Option<u16>, rh: &str, complaints: Arc<Mutex<String>>) -> Result<wire::Wire> {
     let mut command = Command::new("ssh");
     command.arg("-T").args(["-o", "ServerAliveInterval=15"]);
     if let Some(port) = port {
@@ -136,7 +139,7 @@ fn ssh(destination: &str, port: Option<u16>, rh: &str, complaints: Arc<Mutex<Str
         collect_complaints(stderr, &complaints).await;
         let _ = child.wait().await;
     });
-    Ok(Wire::from_io(stdout, stdin))
+    Ok(wire::Wire::from_io(stdout, stdin))
 }
 
 async fn collect_complaints(stderr: impl AsyncRead + Unpin, complaints: &Mutex<String>) {
@@ -151,14 +154,14 @@ async fn collect_complaints(stderr: impl AsyncRead + Unpin, complaints: &Mutex<S
 }
 
 pub struct Broker {
-    rpc: RpcClient,
-    notifications: mpsc::Receiver<Notification>,
+    rpc: rpc::RpcClient,
+    notifications: mpsc::Receiver<rpc::Notification>,
 }
 
 pub struct SessionConnection {
     pub id: SessionId,
-    pub rpc: RpcClient,
-    pub notifications: mpsc::Receiver<Notification>,
+    pub rpc: rpc::RpcClient,
+    pub notifications: mpsc::Receiver<rpc::Notification>,
 }
 
 impl Broker {
@@ -211,7 +214,7 @@ impl Broker {
 }
 
 /// Checks the protocol of an already-open session connection before any operation is sent to it.
-pub async fn check_compatible_session(rpc: &RpcClient, session_id: &SessionId) -> RpcResult<()> {
+pub async fn check_compatible_session(rpc: &rpc::RpcClient, session_id: &SessionId) -> RpcResult<()> {
     let peer: DiscoverResult = rpc.call(session::DISCOVER, Empty {}).await?;
     ensure_compatible(session_id, &peer)
 }
@@ -231,7 +234,9 @@ fn ensure_compatible(session_id: &SessionId, peer: &DiscoverResult) -> RpcResult
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Endpoint, collect_complaints, ensure_compatible};
+    use rholet_protocol::{ErrorObject, PROTOCOL_VERSION, SessionId, method::DiscoverResult};
+    use std::sync::Mutex;
 
     #[test]
     fn remote_urls_are_parsed_and_checked() {

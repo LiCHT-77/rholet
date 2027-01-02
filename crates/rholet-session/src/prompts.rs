@@ -1,8 +1,6 @@
-use crate::{
-    hub::Hub,
-    plugins::{CommandResult, Plugins},
-    turn::Turns,
-};
+use crate::hub;
+use crate::plugins;
+use crate::turn;
 use rholet_protocol::{
     ErrorObject, Event, PromptId, QueuedPrompt, RpcResult,
     method::{PromptParams, PromptResult},
@@ -45,15 +43,20 @@ impl Drop for SubmissionGuard<'_> {
 }
 
 pub struct Prompts {
-    hub: Arc<Hub>,
-    plugins: Arc<Plugins>,
-    turns: Arc<Turns>,
+    hub: Arc<hub::Hub>,
+    plugins: Arc<plugins::Plugins>,
+    turns: Arc<turn::Turns>,
     shutdown: CancellationToken,
     submissions: Mutex<Submissions>,
 }
 
 impl Prompts {
-    pub fn new(hub: Arc<Hub>, plugins: Arc<Plugins>, turns: Arc<Turns>, shutdown: CancellationToken) -> Self {
+    pub fn new(
+        hub: Arc<hub::Hub>,
+        plugins: Arc<plugins::Plugins>,
+        turns: Arc<turn::Turns>,
+        shutdown: CancellationToken,
+    ) -> Self {
         Self {
             hub,
             plugins,
@@ -114,13 +117,13 @@ impl Prompts {
                     return Err(cancelled());
                 }
                 match result? {
-                    CommandResult::Output(output) => {
+                    plugins::CommandResult::Output(output) => {
                         return Ok(PromptResult::Command {
                             name: name.into(),
                             output,
                         });
                     }
-                    CommandResult::Prompt(expanded) => text = expanded,
+                    plugins::CommandResult::Prompt(expanded) => text = expanded,
                 }
             }
         }

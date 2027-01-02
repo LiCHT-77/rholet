@@ -1,9 +1,20 @@
 mod common;
 
-use common::*;
-use rholet_protocol::{Event, ExecStatus, SessionStatus, ToolStatus, TurnOutcome};
+use common::{Home, eventually, exists, is_running, kill, long_sleep, pid_is_live};
+use rholet_protocol::{
+    Block, Event, ExecStatus, Role, SessionStatus, Snapshot, ToolStatus, TurnOutcome, method::CreateParams,
+};
+use rholet_store::{Journal, journal};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    time,
+};
 
 #[tokio::test]
 async fn a_turn_runs_on_after_the_last_client_left_and_a_new_one_sees_all_of_it() {
@@ -28,7 +39,7 @@ async fn a_turn_runs_on_after_the_last_client_left_and_a_new_one_sees_all_of_it(
     eventually("the command ran", async || home.read("made.txt").is_some()).await;
     let second = home.attach(&id).await;
     second.call("session.wait", json!({})).await;
-    let state: rholet_protocol::Snapshot = second.session.rpc.call("session.get", json!({})).await.unwrap();
+    let state: Snapshot = second.session.rpc.call("session.get", json!({})).await.unwrap();
     assert_eq!(state.state.final_text().unwrap(), "done: made\n(exit code 0)");
     assert_eq!(
         state.state.title(),
@@ -129,7 +140,7 @@ async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
         .await
         .unwrap();
     let id = broker
-        .create(rholet_protocol::method::CreateParams {
+        .create(CreateParams {
             cwd: Some(home.project().to_str().unwrap().to_owned()),
             ..Default::default()
         })
@@ -143,7 +154,7 @@ async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
     let prompt_event_len = 183;
     let empty_title_update_len = 66;
     let target_prompt_end = LIMIT_BYTES - 54;
-    let current_len = std::fs::metadata(home.paths().journal_file(&id)).unwrap().len() as usize;
+    let current_len = fs::metadata(home.paths().journal_file(&id)).unwrap().len() as usize;
     let padding = (target_prompt_end - prompt_event_len).saturating_sub(current_len + empty_title_update_len);
     session
         .rpc
@@ -159,7 +170,7 @@ async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
         )
         .await
         .unwrap();
-    let waited = tokio::time::timeout(
+    let waited = time::timeout(
         Duration::from_secs(10),
         session.rpc.call::<Value>("session.wait", json!({})),
     )
@@ -188,18 +199,15 @@ async fn a_journal_write_failure_is_visible_and_never_reaches_the_tool() {
     );
 
     home.ok(&["stop", id.as_str()]).await;
-    let (_, events) = rholet_store::Journal::open(&home.paths().journal_file(&id)).unwrap();
-    let persisted = rholet_store::journal::fold(&events).unwrap();
+    let (_, events) = Journal::open(&home.paths().journal_file(&id)).unwrap();
+    let persisted = journal::fold(&events).unwrap();
     assert_eq!(
         persisted.queue.len(),
         1,
         "the unconsumed prompt remains journaled"
     );
     assert!(
-        persisted
-            .messages
-            .iter()
-            .all(|m| m.role != rholet_protocol::Role::Assistant),
+        persisted.messages.iter().all(|m| m.role != Role::Assistant),
         "the assistant message that could not be saved is absent"
     );
 
@@ -217,7 +225,7 @@ async fn a_command_that_ends_after_a_journal_failure_is_reported_as_ended() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let broker = home.endpoint_with_file_size_limit(64).connect().await.unwrap();
     let id = broker
-        .create(rholet_protocol::method::CreateParams {
+        .create(CreateParams {
             cwd: Some(home.project().to_str().unwrap().to_owned()),
             ..Default::default()
         })
@@ -319,7 +327,7 @@ async fn prompts_are_correlated_with_the_turn_that_consumed_them() {
         .state()
         .messages
         .iter()
-        .filter(|m| m.role == rholet_protocol::Role::User)
+        .filter(|m| m.role == Role::User)
         .collect();
     assert_eq!(users.len(), 2);
     assert_eq!(users[0].prompt_id.as_ref().unwrap().as_str(), first);
@@ -355,7 +363,7 @@ async fn a_command_cut_off_by_a_crash_is_reported_and_not_repeated() {
     let mut client = home.attach(&id).await;
     assert_eq!(client.state().last_outcome, Some(TurnOutcome::Interrupted));
     assert_eq!(client.state().tools[0].status, ToolStatus::Interrupted);
-    let lines: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&id))
+    let lines: Vec<Value> = fs::read_to_string(home.paths().telemetry_file(&id))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -429,7 +437,7 @@ async fn cancelling_compaction_records_an_aborted_model_request() {
 
     client.call("session.cancel", json!({})).await;
     client.until_idle().await;
-    let lines: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&client.session.id))
+    let lines: Vec<Value> = fs::read_to_string(home.paths().telemetry_file(&client.session.id))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -525,7 +533,7 @@ async fn prompts_sent_during_a_turn_reach_the_model_in_that_turn() {
 async fn a_prompt_wakes_a_long_execution_without_stopping_it() {
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     client.prompt(r#"call bash {"command": "sleep 4"}"#).await;
     client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
     client.prompt("use the partial output").await;
@@ -552,7 +560,7 @@ async fn every_waiter_is_woken_when_an_execution_finishes() {
     let other = home.attach(&id).await;
 
     let params = || json!({"exec_id": exec_id, "timeout_ms": 2000});
-    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+    let (first, second) = time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             client.call("exec.wait", params()),
             other.call("exec.wait", params())
@@ -614,7 +622,7 @@ async fn background_children_stay_in_the_execution_and_stop_with_it() {
     let exec = client.state().execs[0].clone();
     eventually(
         "output from the background child still reached the log",
-        async || std::fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("bg-out")),
+        async || fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("bg-out")),
     )
     .await;
 
@@ -641,7 +649,7 @@ async fn cancelling_preserves_the_output_captured_before_the_stop() {
     client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
     eventually("the first output reached the log", async || {
         let exec = &client.state().execs[0];
-        std::fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("partial-before-cancel"))
+        fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("partial-before-cancel"))
     })
     .await;
     client.call("session.cancel", json!({})).await;
@@ -653,7 +661,7 @@ async fn cancelling_preserves_the_output_captured_before_the_stop() {
         .content
         .iter()
         .filter_map(|block| match block {
-            rholet_protocol::Block::Text { text } => Some(text.as_str()),
+            Block::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<String>();
@@ -672,7 +680,7 @@ async fn output_written_before_a_session_crash_is_readable_after_recovery() {
     client.until(|e| matches!(e, Event::ExecStarted { .. })).await;
     let exec = client.state().execs[0].clone();
     eventually("the output reached the log", async || {
-        std::fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("before-crash"))
+        fs::read_to_string(&exec.log_path).is_ok_and(|log| log.contains("before-crash"))
     })
     .await;
     kill(home.pid(&id), "KILL");
@@ -777,7 +785,6 @@ async fn cancelling_stops_the_command_and_leaves_a_usable_conversation() {
 
 #[tokio::test]
 async fn a_client_that_never_reads_does_not_hold_up_the_others() {
-    use tokio::{io::AsyncWriteExt, net::UnixStream};
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     let socket = home.paths().socket_file(&client.session.id);
@@ -787,22 +794,18 @@ async fn a_client_that_never_reads_does_not_hold_up_the_others() {
         .await
         .unwrap();
     let noise = r#"call bash {"command": "for i in $(seq 40); do head -c 60000 /dev/zero|tr '\\0' x; sleep 0.05; done"}"#;
-    let answer = tokio::time::timeout(Duration::from_secs(20), client.ask(noise))
+    let answer = time::timeout(Duration::from_secs(20), client.ask(noise))
         .await
         .unwrap();
     assert!(answer.contains("bytes omitted"));
     assert!(answer.contains("full output"));
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     client.call("session.get", json!({})).await;
     assert!(started.elapsed() < Duration::from_millis(500));
 }
 
 #[tokio::test]
 async fn a_client_that_reads_slowly_still_learns_that_the_session_was_stopped() {
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::UnixStream,
-    };
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     let id = client.session.id.clone();
@@ -817,7 +820,7 @@ async fn a_client_that_reads_slowly_still_learns_that_the_session_was_stopped() 
     let mut received = String::new();
     let stop = ["stop", id.as_str()];
     tokio::join!(home.ok(&stop), async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        time::sleep(Duration::from_millis(500)).await;
         slow.read_to_string(&mut received).await.unwrap();
     });
     let last: Value = serde_json::from_str(received.lines().last().unwrap()).unwrap();
@@ -826,7 +829,6 @@ async fn a_client_that_reads_slowly_still_learns_that_the_session_was_stopped() 
 
 #[tokio::test]
 async fn a_stopped_session_starts_again_while_a_client_of_the_old_process_does_not_read() {
-    use tokio::{io::AsyncWriteExt, net::UnixStream};
     let home = Home::new(r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#).await;
     let mut client = home.session().await;
     let id = client.session.id.clone();
@@ -900,7 +902,7 @@ async fn a_turn_ended_by_a_stop_is_recorded_once_and_as_interrupted() {
     home.ok(&["stop", id.as_str()]).await;
     home.attach(&id).await;
 
-    let records: Vec<Value> = std::fs::read_to_string(home.paths().telemetry_file(&id))
+    let records: Vec<Value> = fs::read_to_string(home.paths().telemetry_file(&id))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -923,10 +925,10 @@ async fn model_turn_and_tool_telemetry_are_recorded_without_content() {
 
     let path = home.paths().telemetry_file(&id);
     eventually("the turn telemetry settles", async || {
-        std::fs::read_to_string(&path).is_ok_and(|text| text.contains("\"name\":\"rholet.turn\""))
+        fs::read_to_string(&path).is_ok_and(|text| text.contains("\"name\":\"rholet.turn\""))
     })
     .await;
-    let raw = std::fs::read_to_string(&path).unwrap();
+    let raw = fs::read_to_string(&path).unwrap();
     let lines: Vec<Value> = raw
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())

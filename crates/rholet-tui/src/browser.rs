@@ -1,5 +1,7 @@
 use std::{
     process::{Command, Stdio},
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
     time::Duration,
 };
 
@@ -25,16 +27,16 @@ fn open_browser_with(opener: &str, url: &str) -> bool {
         Ok(child) => child,
         Err(_) => return false,
     };
-    let (done, wait) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let (done, wait) = mpsc::channel();
+    thread::spawn(move || {
         let _ = done.send(child.wait());
     });
     match wait.recv_timeout(Duration::from_millis(500)) {
         Ok(Ok(status)) => status.success(),
-        Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+        Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => false,
         // Some browsers hand the page to an existing instance only after a short foreground
         // process. A surviving opener is started; a quick nonzero exit is not.
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+        Err(RecvTimeoutError::Timeout) => true,
     }
 }
 

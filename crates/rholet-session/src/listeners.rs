@@ -1,10 +1,8 @@
 //! Delivers the events of the session to the plugins that listen to them.
 
-use crate::{
-    hub::Hub,
-    lane::{EventLane, EventLanePush},
-    plugins::Plugins,
-};
+use crate::hub;
+use crate::lane;
+use crate::plugins;
 use rholet_plugin::registry::Entry;
 use rholet_protocol::{EventEnvelope, NoticeLevel};
 use serde_json::json;
@@ -13,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct Listeners {
-    pub hub: Arc<Hub>,
-    pub plugins: Arc<Plugins>,
+    pub hub: Arc<hub::Hub>,
+    pub plugins: Arc<plugins::Plugins>,
     pub shutdown: CancellationToken,
 }
 
@@ -36,8 +34,8 @@ impl Listeners {
             tokio::spawn(self.clone().run(listener.clone(), lane.clone()));
         }
         match lane.push(event.clone()) {
-            EventLanePush::Queued => lane.overflow_notified.store(false, Ordering::Relaxed),
-            EventLanePush::VolatileDropped => {
+            lane::EventLanePush::Queued => lane.overflow_notified.store(false, Ordering::Relaxed),
+            lane::EventLanePush::VolatileDropped => {
                 tracing::debug!(
                     plugin = listener.plugin,
                     seq = event.seq,
@@ -45,7 +43,7 @@ impl Listeners {
                     "dropping a volatile event for a slow listener"
                 );
             }
-            EventLanePush::DurableOverflow(event) => {
+            lane::EventLanePush::DurableOverflow(event) => {
                 if event.event.kind() != "notice" && !lane.overflow_notified.swap(true, Ordering::Relaxed) {
                     self.hub.notify(
                         &listener.plugin,
@@ -59,13 +57,13 @@ impl Listeners {
                     );
                 }
             }
-            EventLanePush::Closed => {
+            lane::EventLanePush::Closed => {
                 tracing::warn!(plugin = listener.plugin, "cannot queue a plugin event");
             }
         }
     }
 
-    async fn run(self, listener: Entry, lane: Arc<EventLane>) {
+    async fn run(self, listener: Entry, lane: Arc<lane::EventLane>) {
         while let Some(event) = lane.next().await {
             if !self.plugins.is_registered(&listener) {
                 break;

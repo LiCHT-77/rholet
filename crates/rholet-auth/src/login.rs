@@ -1,9 +1,8 @@
-use crate::{
-    oauth::{Issuer, revoke},
-    spec::OAuthSpec,
-    store::{Account, Registration, Session, Store},
-};
+use crate::oauth;
+use crate::spec;
+use crate::store;
 use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::digest::{self, SHA256};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use reqwest::Url;
 use std::{collections::HashMap, time::Duration};
@@ -33,7 +32,7 @@ const RESERVED: &[&str] = &[
 enum Client {
     New,
     Pending(String),
-    Known(Account),
+    Known(store::Account),
 }
 
 impl Client {
@@ -49,9 +48,9 @@ impl Client {
 /// A sign-in that waits for the user to finish it in a browser.
 pub struct Login {
     provider: String,
-    spec: OAuthSpec,
-    store: Store,
-    issuer: Issuer,
+    spec: spec::OAuthSpec,
+    store: store::Store,
+    issuer: oauth::Issuer,
     client: Client,
     listener: TcpListener,
     redirect_uri: String,
@@ -93,7 +92,7 @@ async fn respond(mut stream: TcpStream, status: &str, text: &str) {
 
 /// Completes `params` with what the provider and the known account ask for.
 fn authorization_params(
-    spec: &OAuthSpec,
+    spec: &spec::OAuthSpec,
     client: &Client,
     host_id: String,
     mut params: Vec<(String, String)>,
@@ -133,7 +132,7 @@ fn authorization_params(
             if let Some(email) = &account.email {
                 suggest("login_hint", email);
             }
-            if matches!(account.session, Session::ScopeDeclined) {
+            if matches!(account.session, store::Session::ScopeDeclined) {
                 suggest("prompt", "consent");
             }
         }
@@ -145,8 +144,8 @@ impl Login {
     /// `another` connects a new account instead of a known one.
     pub async fn start(
         provider: &str,
-        spec: &OAuthSpec,
-        store: &Store,
+        spec: &spec::OAuthSpec,
+        store: &store::Store,
         issuer: Option<&str>,
         another: bool,
     ) -> Result<Self> {
@@ -170,7 +169,7 @@ impl Login {
             (None, Some(account)) => Client::Known(account),
             (None, None) => Client::New,
         };
-        let issuer = Issuer::discover(issuer)
+        let issuer = oauth::Issuer::discover(issuer)
             .await
             .context("cannot reach the sign-in service")?;
         let listener = match TcpListener::bind(("127.0.0.1", PORT)).await {
@@ -181,7 +180,7 @@ impl Login {
         };
         let redirect_uri = format!("http://{}{CALLBACK}", listener.local_addr()?);
         let (state, nonce, verifier) = (secret(), secret(), secret());
-        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes());
+        let digest = digest::digest(&SHA256, verifier.as_bytes());
         let challenge = BASE64_URL_SAFE_NO_PAD.encode(digest);
         let params = authorization_params(
             spec,
@@ -248,7 +247,7 @@ impl Login {
         }
         if self.spec.registration_client_id.is_some() && !matches!(self.client, Client::Known(_)) {
             let mut store = self.store.lock().await?;
-            store.host.pending = Some(Registration {
+            store.host.pending = Some(store::Registration {
                 issuer: self.issuer.issuer.clone(),
                 client_id: client_id.clone(),
             });
@@ -271,14 +270,14 @@ impl Login {
                 self.provider
             );
         }
-        let account = Account {
+        let account = store::Account {
             issuer: self.issuer.issuer,
             client_id,
             subject: identity.subject,
             email: identity.email.clone(),
             session: grant.into_session(self.spec.required_scope.as_deref(), None),
         };
-        let declined = matches!(account.session, Session::ScopeDeclined);
+        let declined = matches!(account.session, store::Session::ScopeDeclined);
         let replaced = {
             let mut store = self.store.lock().await?;
             let issuer = account.issuer.clone();
@@ -291,9 +290,9 @@ impl Login {
                 .filter(|old| old.issuer != issuer || old.client_id != client_id || old.subject != subject)
         };
         if let Some(old) = replaced
-            && let Session::SignedIn(tokens) = &old.session
+            && let store::Session::SignedIn(tokens) = &old.session
         {
-            let _ = revoke(&old.issuer, &old.client_id, &tokens.refresh_token).await;
+            let _ = oauth::revoke(&old.issuer, &old.client_id, &tokens.refresh_token).await;
         }
         ensure!(
             !declined,

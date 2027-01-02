@@ -1,9 +1,22 @@
 mod common;
 
-use common::*;
-use rholet_protocol::{Event, PluginState, ToolStatus, TurnOutcome};
+use common::{Client, Home, eventually, exists, is_running, long_sleep};
+use rholet_protocol::{
+    Block, ElicitationAction, ElicitationMode, Event, PluginState, ToolStatus, TurnOutcome,
+    method::CreateParams,
+};
 use serde_json::{Value, json};
-use std::fs;
+use std::{
+    collections::HashSet,
+    fs,
+    os::unix,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    time,
+};
 
 const AUTO: &str = r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#;
 
@@ -567,7 +580,7 @@ async fn a_broken_or_invalid_skill_does_not_hide_valid_ones() {
     .unwrap();
     let broken = home.project().join(".agents/skills/broken-skill");
     fs::create_dir_all(&broken).unwrap();
-    std::os::unix::fs::symlink("SKILL.md", broken.join("SKILL.md")).unwrap();
+    unix::fs::symlink("SKILL.md", broken.join("SKILL.md")).unwrap();
     home.write(
         ".agents/skills/empty-skill/SKILL.md",
         "---\nname: valid-skill\ndescription: # only a comment\n---\n\nInvalid instructions.\n",
@@ -613,7 +626,7 @@ async fn a_linked_skill_file_uses_the_package_directory_for_resources() {
         "---\nname: linked-skill\ndescription: Handles linked work. Use when the task is linked.\n---\n\nLinked instructions.\n",
     );
     home.write(".agents/skills/linked-skill/references/details.md", "details\n");
-    std::os::unix::fs::symlink(
+    unix::fs::symlink(
         "../../../shared/instructions.md",
         home.project().join(".agents/skills/linked-skill/SKILL.md"),
     )
@@ -640,7 +653,7 @@ async fn project_skill_links_cannot_escape_but_user_links_can() {
     .unwrap();
     let project_skills = home.project().join(".agents/skills");
     fs::create_dir_all(&project_skills).unwrap();
-    std::os::unix::fs::symlink(&outside_skill, project_skills.join("escape-skill")).unwrap();
+    unix::fs::symlink(&outside_skill, project_skills.join("escape-skill")).unwrap();
 
     let user_skill = home.path("central/user-skill");
     fs::create_dir_all(&user_skill).unwrap();
@@ -651,7 +664,7 @@ async fn project_skill_links_cannot_escape_but_user_links_can() {
     .unwrap();
     let user_skills = home.path("home/.agents/skills");
     fs::create_dir_all(&user_skills).unwrap();
-    std::os::unix::fs::symlink(&user_skill, user_skills.join("user-skill")).unwrap();
+    unix::fs::symlink(&user_skill, user_skills.join("user-skill")).unwrap();
 
     home.write(
         ".agents/skills/project-skill/SKILL.md",
@@ -661,7 +674,7 @@ async fn project_skill_links_cannot_escape_but_user_links_can() {
     let outside_resources = home.path("outside-resources");
     fs::create_dir_all(&outside_resources).unwrap();
     fs::write(outside_resources.join("secret.txt"), "secret\n").unwrap();
-    std::os::unix::fs::symlink(
+    unix::fs::symlink(
         &outside_resources,
         home.project().join(".agents/skills/project-skill/linked"),
     )
@@ -693,7 +706,7 @@ async fn an_explicitly_configured_shared_skill_root_is_still_scanned() {
     )
     .unwrap();
     fs::create_dir_all(home.project().join(".agents")).unwrap();
-    std::os::unix::fs::symlink(&shared, home.project().join(".agents/skills")).unwrap();
+    unix::fs::symlink(&shared, home.project().join(".agents/skills")).unwrap();
     let config = json!({
         "plugins": {
             "permissions": {"config": {"mode": "auto"}},
@@ -767,7 +780,7 @@ async fn the_openai_plugin_also_serves_other_endpoints() {
             "done: 1\talpha"
         );
     }
-    let ids: std::collections::HashSet<_> = client.state().tools.iter().map(|t| &t.call_id).collect();
+    let ids: HashSet<_> = client.state().tools.iter().map(|t| &t.call_id).collect();
     assert_eq!(ids.len(), 2);
     let messages = home.model.request(2)["messages"].clone();
     assert_eq!(messages[0]["role"], "system");
@@ -841,7 +854,7 @@ async fn permissions_allow_ask_and_refuse_by_rule() {
     let rules = r#"{"plugins":{"permissions":{"config":{"allow":["bash(echo *)"],"deny":["bash(rm *)","read(secret*)"]}}}}"#;
     let home = Home::new(rules).await;
     home.write("secret.txt", "s");
-    std::os::unix::fs::symlink("/etc", home.project().join("etc")).unwrap();
+    unix::fs::symlink("/etc", home.project().join("etc")).unwrap();
     let mut client = home.session().await;
     let mut verdict = async |call: &str| {
         client.prompt(call).await;
@@ -960,7 +973,7 @@ async fn external_plugins_replace_tools_providers_and_the_loop() {
     assert_eq!(client.ask("hi").await, "1 messages, 0 tools");
     assert_eq!(
         client.state().tools[0].content,
-        [rholet_protocol::Block::Text {
+        [Block::Text {
             text: "mine x".into()
         }]
     );
@@ -1056,7 +1069,7 @@ async fn config_reload_unloads_plugins_activated_while_it_waits() {
     home.configure(r#"{"plugins":{"slow":{"enabled":false,"path":"slow.ts"}}}"#);
     let rpc = client.session.rpc.clone();
     let reload = tokio::spawn(async move { rpc.call::<Value>("config.reload", json!({})).await });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     assert!(!reload.is_finished(), "reload must wait for the plugin to load");
     home.write("release", "");
     reload.await.unwrap().unwrap();
@@ -1116,10 +1129,10 @@ async fn config_reload_blocks_prompts_until_plugins_are_reloaded() {
 
     let rpc = client.session.rpc.clone();
     let prompt = tokio::spawn(async move { rpc.call::<Value>("session.prompt", json!({"text":"hi"})).await });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    time::sleep(Duration::from_millis(50)).await;
     assert!(!prompt.is_finished(), "prompt must wait for the plugin reload");
     client.call("session.cancel", json!({"clear_queue": false})).await;
-    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(1), prompt)
+    let cancelled = time::timeout(Duration::from_secs(1), prompt)
         .await
         .expect("a waiting prompt can be cancelled")
         .unwrap()
@@ -1239,7 +1252,7 @@ async fn inherited_config_defaults_stay_reloadable_in_created_sessions() {
     let home = Home::new(r#"{"model":"bench/one","effort":"low"}"#).await;
     let broker = home.broker().await;
     let id = broker
-        .create(rholet_protocol::method::CreateParams {
+        .create(CreateParams {
             cwd: Some(home.project().to_str().unwrap().to_owned()),
             model: Some("bench/one".into()),
             effort: Some("low".into()),
@@ -1705,14 +1718,14 @@ async fn a_runaway_plugin_leaves_the_session_responsive() {
     .await;
     let spin = async { client.error("command.run", json!({"name": "spin"})).await };
     let probe = async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let started = std::time::Instant::now();
+        time::sleep(Duration::from_millis(300)).await;
+        let started = Instant::now();
         client.call("session.get", json!({})).await;
         started.elapsed()
     };
     let (error, latency) = tokio::join!(spin, probe);
     assert!(error.message.contains("interrupted"));
-    assert!(latency < std::time::Duration::from_millis(200), "{latency:?}");
+    assert!(latency < Duration::from_millis(200), "{latency:?}");
 }
 
 #[tokio::test]
@@ -2014,11 +2027,11 @@ async fn a_slow_mcp_server_does_not_hold_up_new_prompts() {
     let mut client = home.session().await;
     client.prompt("first").await;
     client.until(|e| matches!(e, Event::TurnStarted { .. })).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let started = std::time::Instant::now();
+    time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
     client.prompt("second").await;
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(1),
         "{:?}",
         started.elapsed()
     );
@@ -2029,8 +2042,7 @@ async fn a_slow_mcp_server_does_not_hold_up_new_prompts() {
 
 #[tokio::test]
 async fn openai_model_listing_excludes_non_chat_models() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         for _ in 0..2 {
@@ -2105,7 +2117,7 @@ async fn ask_user_merges_a_custom_answer_after_validation() {
         unreachable!()
     };
     assert_eq!(elicitation.message, "Need input");
-    let rholet_protocol::ElicitationMode::Form { requested_schema } = &elicitation.mode else {
+    let ElicitationMode::Form { requested_schema } = &elicitation.mode else {
         panic!("not a form: {elicitation:?}")
     };
     assert_eq!(
@@ -2176,7 +2188,7 @@ async fn a_page_request_reaches_the_client_and_returns_no_content() {
     assert_eq!(elicitation.message, "[sign in] Enter your API key");
     assert_eq!(
         elicitation.mode,
-        rholet_protocol::ElicitationMode::Url {
+        ElicitationMode::Url {
             url: "https://xn--pple-43d.com/key".into()
         }
     );
@@ -2210,7 +2222,7 @@ async fn cancelling_a_turn_cancels_its_pending_elicitation() {
             matches!(
                 event,
                 Event::ElicitationResolved {
-                    action: rholet_protocol::ElicitationAction::Cancel,
+                    action: ElicitationAction::Cancel,
                     ..
                 }
             )

@@ -6,6 +6,7 @@ use std::{
     io::{Read, Seek, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    process,
     thread::sleep,
     time::Duration,
 };
@@ -43,7 +44,7 @@ impl SessionLock {
 
     pub fn publish(&mut self, socket: &Path) -> Result<()> {
         let live = LiveSession {
-            pid: std::process::id(),
+            pid: process::id(),
             socket: socket.to_owned(),
         };
         self.file.rewind()?;
@@ -68,7 +69,8 @@ pub fn is_held(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{SessionLock, is_held, probe};
+    use std::path::Path;
 
     #[test]
     fn only_a_held_and_published_lock_is_live() {

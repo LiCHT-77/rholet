@@ -1,3 +1,5 @@
+use std::mem;
+
 #[derive(Default)]
 pub struct Utf8Stream {
     carry: Vec<u8>,
@@ -25,7 +27,7 @@ impl Utf8Stream {
     }
 
     pub fn finish(&mut self) -> String {
-        String::from_utf8_lossy(&std::mem::take(&mut self.carry)).into_owned()
+        String::from_utf8_lossy(&mem::take(&mut self.carry)).into_owned()
     }
 }
 

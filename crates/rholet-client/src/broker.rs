@@ -1,4 +1,5 @@
-use crate::{RpcClient, Wire, rpc::answer};
+use crate::rpc;
+use crate::wire;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::future::join_all;
 use rholet_protocol::{
@@ -12,11 +13,12 @@ use rholet_store::{Index, Journal, LiveSession, Paths, lock, paths::create_priva
 use rustix::process::{Pid, Signal, kill_process};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, io::ErrorKind, path::PathBuf, process::Stdio, time::Duration};
+use std::{env, fs, io::ErrorKind, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::UnixStream,
     process::Command,
+    task,
     time::{Instant, sleep, timeout},
 };
 
@@ -48,7 +50,7 @@ impl LocalBroker {
         f: impl FnOnce(&Index) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let paths = self.paths.clone();
-        tokio::task::spawn_blocking(move || f(&Index::open(&paths)?)).await?
+        task::spawn_blocking(move || f(&Index::open(&paths)?)).await?
     }
 
     async fn resolve(&self, params: SessionParams) -> Result<SessionId> {
@@ -89,14 +91,14 @@ impl LocalBroker {
 
     async fn summary(&self, id: &SessionId) -> Option<SessionSummary> {
         let stream = UnixStream::connect(self.probe(id)?.socket).await.ok()?;
-        let (client, _notifications) = RpcClient::new(Wire::from_unix(stream));
+        let (client, _notifications) = rpc::RpcClient::new(wire::Wire::from_unix(stream));
         client.call(session::SUMMARY, Empty {}).await.ok()
     }
 
     pub async fn create(&self, params: CreateParams) -> Result<SessionId> {
         let cwd = match params.cwd {
             Some(cwd) => PathBuf::from(cwd),
-            None => std::env::current_dir()?,
+            None => env::current_dir()?,
         };
         let cwd = fs::canonicalize(&cwd).with_context(|| format!("cannot open {}", cwd.display()))?;
         ensure!(cwd.is_dir(), "{} is not a directory", cwd.display());
@@ -193,10 +195,10 @@ impl LocalBroker {
         })
     }
 
-    pub async fn connect(&self, id: &SessionId) -> Result<Wire> {
+    pub async fn connect(&self, id: &SessionId) -> Result<wire::Wire> {
         for _ in 0..3 {
             match UnixStream::connect(self.start(id).await?).await {
-                Ok(stream) => return Ok(Wire::from_unix(stream)),
+                Ok(stream) => return Ok(wire::Wire::from_unix(stream)),
                 Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
                     sleep(POLL * 10).await;
                 }
@@ -210,7 +212,7 @@ impl LocalBroker {
         let Some(live) = self.probe(id) else { return Ok(()) };
         let stopped = async {
             if let Ok(stream) = UnixStream::connect(&live.socket).await {
-                let (client, _notifications) = RpcClient::new(Wire::from_unix(stream));
+                let (client, _notifications) = rpc::RpcClient::new(wire::Wire::from_unix(stream));
                 let _ = client.call::<Value>(session::SHUTDOWN, Empty {}).await;
             }
             while self.probe(id).is_some() {
@@ -284,7 +286,7 @@ impl LocalBroker {
         }
     }
 
-    pub async fn serve(&self, mut wire: Wire) {
+    pub async fn serve(&self, mut wire: wire::Wire) {
         while let Some(line) = wire.rx.recv().await {
             if let Ok(Message::Request { id, method, params }) = Message::parse(&line)
                 && method == methods::ATTACH
@@ -322,7 +324,7 @@ impl LocalBroker {
                 }
                 continue;
             }
-            let reply = answer(&line, |method, params| self.handle(method, params)).await;
+            let reply = rpc::answer(&line, |method, params| self.handle(method, params)).await;
             if let Some(reply) = reply
                 && wire.tx.send(reply).await.is_err()
             {
@@ -334,11 +336,22 @@ impl LocalBroker {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rholet_store::SessionLock;
-    use serde_json::json;
-    use std::{os::unix::fs::PermissionsExt, path::Path};
-    use tokio::net::UnixListener;
+    use super::{LocalBroker, POLL};
+    use crate::wire;
+    use rholet_protocol::{Message, SessionId, SessionStatus, SessionSummary, method::session};
+    use rholet_store::{Paths, SessionLock, paths::create_private_dir};
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+    use tokio::{
+        net::UnixListener,
+        process::Command,
+        time::{Instant, sleep, timeout},
+    };
 
     struct Machine {
         dir: tempfile::TempDir,
@@ -396,7 +409,7 @@ mod tests {
             let summary = Self::summary(id, None, SessionStatus::Idle);
             tokio::spawn(async move {
                 loop {
-                    let mut wire = Wire::from_unix(listener.accept().await.unwrap().0);
+                    let mut wire = wire::Wire::from_unix(listener.accept().await.unwrap().0);
                     while let Some(line) = wire.rx.recv().await {
                         let Ok(Message::Request { id, method, .. }) = Message::parse(&line) else {
                             panic!("{line}");
@@ -419,7 +432,7 @@ mod tests {
     }
 
     async fn ask(broker: &LocalBroker, line: Value) -> Value {
-        let (mut near, far) = Wire::pair();
+        let (mut near, far) = wire::Wire::pair();
         let broker = broker.clone();
         tokio::spawn(async move { broker.serve(far).await });
         near.tx.send(line.to_string()).await.unwrap();
@@ -443,7 +456,6 @@ mod tests {
             .await
             .expect("stopping ends")
             .unwrap();
-        use std::os::unix::process::ExitStatusExt;
         assert_eq!(process.wait().await.unwrap().signal(), Some(9));
     }
 

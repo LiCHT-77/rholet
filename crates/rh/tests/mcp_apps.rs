@@ -1,10 +1,14 @@
 mod common;
 
-use common::{mcp::*, *};
+use common::{
+    Client, Home,
+    mcp::{Answer, Ask, Stub, not_found},
+};
 use futures_util::StreamExt;
 use reqwest::{Response, StatusCode};
 use rholet_protocol::{Elicitation, ElicitationMode, Event};
 use serde_json::{Value, json};
+use std::pin::Pin;
 
 const APP: &str = "ui://weather/app";
 
@@ -59,7 +63,7 @@ async fn session(stub: &Stub) -> (Home, Client) {
 struct Page {
     url: String,
     http: reqwest::Client,
-    stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = String> + Send>>,
+    stream: Pin<Box<dyn futures_util::Stream<Item = String> + Send>>,
     text: String,
     waiting: Vec<Value>,
 }

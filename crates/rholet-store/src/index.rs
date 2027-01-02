@@ -1,4 +1,5 @@
-use crate::{Paths, journal, paths::create_private_dir};
+use crate::journal;
+use crate::paths;
 use anyhow::{Result, bail};
 use rholet_protocol::{SessionId, SessionMeta, SessionStatus, SessionSummary};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, config::DbConfig, params};
@@ -13,8 +14,8 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn open(paths: &Paths) -> Result<Self> {
-        create_private_dir(&paths.data_dir)?;
+    pub fn open(paths: &paths::Paths) -> Result<Self> {
+        paths::create_private_dir(&paths.data_dir)?;
         let mut db = Connection::open(paths.index_file())?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -160,11 +161,15 @@ fn summary(row: &Row) -> rusqlite::Result<SessionSummary> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rholet_protocol::{Event, EventEnvelope};
+    use super::Index;
+    use crate::journal;
+    use crate::paths;
+    use rholet_protocol::{Event, EventEnvelope, SessionId, SessionMeta, SessionStatus, SessionSummary};
+    use rusqlite::{Connection, TransactionBehavior};
+    use std::{fs, path::Path};
 
-    fn paths(root: &Path) -> Paths {
-        Paths {
+    fn paths(root: &Path) -> paths::Paths {
+        paths::Paths {
             config_dir: root.join("c"),
             data_dir: root.join("d"),
             state_dir: root.join("s"),
@@ -253,7 +258,7 @@ mod tests {
             at: 7,
             event: Event::SessionCreated { meta: meta("abc1") },
         };
-        crate::Journal::open(&paths.journal_file(&id))
+        journal::Journal::open(&paths.journal_file(&id))
             .unwrap()
             .0
             .append(&event)

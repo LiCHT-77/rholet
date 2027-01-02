@@ -1,23 +1,32 @@
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::{self, schema as acp};
-use agent_client_protocol::{Agent, Client, Error as AcpError, ErrorCode, Stdio};
+use agent_client_protocol::{
+    Agent, Client, Error as AcpError, ErrorCode, Stdio,
+    schema::ProtocolVersion,
+    v1::{self, schema as acp},
+};
 use anyhow::Result;
-use rholet_client::{Endpoint, Live, RpcClient};
+use rholet_client::{Endpoint, Live, Notification, RpcClient, SessionConnection};
 use rholet_protocol::{
     Approval, Block, CallId, ChatMessage, Decision, DeltaKind, Elicitation, ElicitationAction,
-    ElicitationMode, ErrorObject, Event, EventEnvelope, Notice, NoticeLevel, Role, SessionState,
+    ElicitationMode, ErrorObject, Event, EventEnvelope, HistoryPage, Notice, NoticeLevel, Role, SessionState,
     SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
     method::{self, CommandInfo, notification, session},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs, mem,
+    path::{Path, PathBuf},
+    result,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{Mutex as AsyncMutex, mpsc::Receiver, watch},
+    time,
+};
 
-type BridgeResult<T> = std::result::Result<T, AcpError>;
+type BridgeResult<T> = result::Result<T, AcpError>;
 
 #[derive(Clone)]
 pub struct Bridge {
@@ -368,10 +377,7 @@ impl Bridge {
         let summaries = broker.list().await.map_err(|error| rpc_error(error, None))?;
         let sessions = summaries
             .into_iter()
-            .filter(|summary| {
-                cwd.as_ref()
-                    .is_none_or(|cwd| std::path::Path::new(&summary.meta.cwd) == cwd)
-            })
+            .filter(|summary| cwd.as_ref().is_none_or(|cwd| Path::new(&summary.meta.cwd) == cwd))
             .map(|summary| {
                 acp::SessionInfo::new(summary.meta.id.to_string(), summary.meta.cwd).title(summary.meta.title)
             })
@@ -404,7 +410,7 @@ impl Bridge {
                 method::WaitParams { prompt_id: None },
                 id,
             );
-            let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+            let _ = time::timeout(Duration::from_secs(5), wait).await;
         }
         let broker = self.endpoint.connect().await.map_err(internal)?;
         broker
@@ -553,17 +559,17 @@ impl Bridge {
         Ok(())
     }
 
-    fn normalize_cwd(&self, cwd: &std::path::Path) -> BridgeResult<std::path::PathBuf> {
+    fn normalize_cwd(&self, cwd: &Path) -> BridgeResult<PathBuf> {
         if !cwd.is_absolute() {
             return Err(invalid("cwd must be an absolute path"));
         }
         if !matches!(self.endpoint, Endpoint::Local(_)) {
             return Ok(cwd.to_path_buf());
         }
-        Ok(std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()))
+        Ok(fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()))
     }
 
-    fn normalize_new_cwd(&self, cwd: &std::path::Path) -> BridgeResult<std::path::PathBuf> {
+    fn normalize_new_cwd(&self, cwd: &Path) -> BridgeResult<PathBuf> {
         let normalized = self.normalize_cwd(cwd)?;
         if matches!(self.endpoint, Endpoint::Local(_)) && !normalized.is_dir() {
             return Err(invalid(format!(
@@ -574,14 +580,14 @@ impl Bridge {
         Ok(normalized)
     }
 
-    async fn validate_existing_session(&self, id: &str, cwd: &std::path::Path) -> BridgeResult<()> {
+    async fn validate_existing_session(&self, id: &str, cwd: &Path) -> BridgeResult<()> {
         let broker = self.endpoint.connect().await.map_err(internal)?;
         let summaries = broker.list().await.map_err(|error| rpc_error(error, None))?;
         let Some(summary) = summaries.iter().find(|summary| summary.meta.id.as_str() == id) else {
             return Err(acp::Error::session_not_found(id.to_owned()).into());
         };
         let cwd = self.normalize_cwd(cwd)?;
-        if std::path::Path::new(&summary.meta.cwd) != cwd {
+        if Path::new(&summary.meta.cwd) != cwd {
             return Err(invalid(format!(
                 "session cwd is {}, not {}",
                 summary.meta.cwd,
@@ -614,7 +620,7 @@ impl Bridge {
             .await
             .map_err(|error| rpc_error(error, Some(id)))?;
         let snapshot = live.0.clone();
-        let rholet_client::SessionConnection {
+        let SessionConnection {
             id: _,
             rpc,
             notifications,
@@ -626,7 +632,7 @@ impl Bridge {
             seq,
             model: Mutex::new(snapshot.state.meta.model.clone()),
             home: match self.endpoint {
-                Endpoint::Local(_) => std::env::home_dir(),
+                Endpoint::Local(_) => env::home_dir(),
                 _ => None,
             },
         });
@@ -667,7 +673,7 @@ impl Bridge {
 async fn forward_events(
     id: String,
     handle: Arc<SessionHandle>,
-    notifications: tokio::sync::mpsc::Receiver<rholet_client::Notification>,
+    notifications: Receiver<Notification>,
     mut live: Live,
     connection: v1::ConnectionTo<Client>,
     client_capabilities: Arc<Mutex<acp::ClientCapabilities>>,
@@ -678,7 +684,7 @@ async fn forward_events(
         if notification.method == notification::LAGGED {
             match Live::subscribe(&handle.rpc).await {
                 Ok(fresh) => {
-                    let old = std::mem::replace(&mut live, fresh);
+                    let old = mem::replace(&mut live, fresh);
                     handle.set_model(live.0.state.meta.model.clone());
                     let caught_up = missed_events(&old.0.state, &live.0.state)
                         .iter()
@@ -942,10 +948,7 @@ fn acp_content_value(value: acp::ElicitationContentValue) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-fn remember_form_content(
-    schema: &mut acp::ElicitationSchema,
-    content: &std::collections::BTreeMap<String, Value>,
-) {
+fn remember_form_content(schema: &mut acp::ElicitationSchema, content: &BTreeMap<String, Value>) {
     for (key, value) in content {
         match schema.properties.get_mut(key) {
             Some(acp::ElicitationPropertySchema::String(property)) => {
@@ -1220,7 +1223,7 @@ async fn replay_history(
     let mut pages = Vec::new();
     let mut before = snapshot.history_before.clone();
     while let Some(cursor) = before {
-        let page: rholet_protocol::HistoryPage = rpc_call(
+        let page: HistoryPage = rpc_call(
             &handle.rpc,
             session::HISTORY,
             json!({"before": cursor, "limit": 100}),
@@ -1507,7 +1510,7 @@ fn send_model_options(handle: &Arc<SessionHandle>, connection: v1::ConnectionTo<
 
 fn validate_setup(
     mcp_servers: &[acp::McpServer],
-    additional_directories: &[std::path::PathBuf],
+    additional_directories: &[PathBuf],
     has_system_prompt: bool,
     config_options: &[acp::InitialSessionConfigOption],
 ) -> BridgeResult<Option<String>> {
@@ -1598,7 +1601,9 @@ fn prompt_input(prompt: Vec<acp::ContentBlock>) -> BridgeResult<(String, Vec<met
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use agent_client_protocol::v1::schema as acp;
+    use rholet_protocol::validate_schema;
+    use serde_json::json;
 
     #[test]
     fn the_internal_common_subset_deserializes_as_acp_form_schema() {
@@ -1615,7 +1620,7 @@ mod tests {
             },
             "required": ["choice"]
         });
-        rholet_protocol::validate_schema(&schema).unwrap();
+        validate_schema(&schema).unwrap();
         serde_json::from_value::<acp::ElicitationSchema>(schema).unwrap();
     }
 }

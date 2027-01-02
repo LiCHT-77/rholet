@@ -1,9 +1,10 @@
 use aws_lc_rs::digest::{SHA256, digest};
-use base64::Engine;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rholet_protocol::SessionId;
 use std::{
-    io::{Stdout, Write},
+    io::{self, Stdout, Write},
     path::Path,
+    process,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -22,7 +23,7 @@ pub struct ProgramResume<W = Stdout> {
 
 impl ProgramResume {
     pub fn new(token: String, program: String, options: Vec<String>) -> Self {
-        Self::with_output(token, program, options, std::io::stdout())
+        Self::with_output(token, program, options, io::stdout())
     }
 }
 
@@ -79,7 +80,7 @@ fn command_sequence(argv: &[String], token: &str) -> Option<String> {
     }
     let argv = argv
         .iter()
-        .map(|arg| base64::engine::general_purpose::STANDARD.encode(arg))
+        .map(|arg| STANDARD.encode(arg))
         .collect::<Vec<_>>()
         .join(",");
     let sequence = report_sequence(&[format!("argv={argv}")], token);
@@ -94,7 +95,7 @@ fn report_sequence(pairs: &[String], token: &str) -> String {
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |time| time.as_secs().max(1));
-    report_sequence_at(pairs, token, std::process::id(), time)
+    report_sequence_at(pairs, token, process::id(), time)
 }
 
 fn report_sequence_at(pairs: &[String], token: &str, pid: u32, time: u64) -> String {
@@ -128,7 +129,10 @@ fn valid_command(argv: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ProgramResume, report_sequence_at, valid_command};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rholet_protocol::SessionId;
+    use std::{mem, process};
 
     const TOKEN: &str = "dummy-token-replace-me";
     const PID: u32 = 74877;
@@ -141,7 +145,7 @@ mod tests {
         }
         let argv = argv
             .iter()
-            .map(|arg| base64::engine::general_purpose::STANDARD.encode(arg))
+            .map(|arg| STANDARD.encode(arg))
             .collect::<Vec<_>>()
             .join(",");
         Some(report_sequence_at(&[format!("argv={argv}")], TOKEN, pid, TIME))
@@ -208,8 +212,8 @@ mod tests {
 
     /// Takes what was written, as the decoded command of each report.
     fn written(resume: &mut ProgramResume<Vec<u8>>) -> Vec<String> {
-        let output = String::from_utf8(std::mem::take(&mut resume.output)).unwrap();
-        let own = format!("\x1b]7577;pid={}:time=", std::process::id());
+        let output = String::from_utf8(mem::take(&mut resume.output)).unwrap();
+        let own = format!("\x1b]7577;pid={}:time=", process::id());
         output
             .split_terminator("\x1b\\")
             .map(|sequence| {
@@ -219,7 +223,7 @@ mod tests {
                 let Some(argv) = command.strip_prefix("argv=") else {
                     return command.to_owned();
                 };
-                let decode = |arg| base64::engine::general_purpose::STANDARD.decode(arg).unwrap();
+                let decode = |arg| STANDARD.decode(arg).unwrap();
                 let argv = argv.split(',').map(|arg| String::from_utf8(decode(arg)).unwrap());
                 argv.collect::<Vec<_>>().join(" ")
             })

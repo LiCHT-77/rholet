@@ -1,8 +1,6 @@
-use super::{
-    resources::{Resources, Rid, parse, resolve},
-    utf8::Utf8Stream,
-};
-use crate::error::{OpResult, PluginError};
+use crate::error;
+use crate::ops::resources;
+use crate::ops::utf8;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +13,7 @@ use tokio::{
     process::{Child, ChildStdin, Command},
     sync::{Mutex, mpsc},
     task::spawn_local,
-    time::timeout,
+    time::{self, timeout},
 };
 
 const TERM_GRACE: Duration = Duration::from_secs(2);
@@ -52,7 +50,7 @@ struct Spawn {
 
 async fn pump(stream: &'static str, mut pipe: impl AsyncRead + Unpin, output: mpsc::Sender<Value>) {
     let mut buffer = vec![0; 16 * 1024];
-    let mut utf8 = Utf8Stream::default();
+    let mut utf8 = utf8::Utf8Stream::default();
     loop {
         let read = pipe.read(&mut buffer).await.unwrap_or(0);
         let text = if read == 0 {
@@ -104,8 +102,8 @@ async fn supervise(mut child: Child, group: Pid, exited: Rc<Cell<bool>>, output:
     let _ = output.send(json!({"exit": exit})).await;
 }
 
-pub fn spawn(resources: &Resources, args: Value) -> OpResult {
-    let args: Spawn = parse(args)?;
+pub fn spawn(resources: &resources::Resources, args: Value) -> error::OpResult {
+    let args: Spawn = resources::parse(args)?;
     let mut command = match (&args.command, &args.shell) {
         (Some(program), None) => {
             let mut command = Command::new(program);
@@ -117,14 +115,13 @@ pub fn spawn(resources: &Resources, args: Value) -> OpResult {
             command.arg("-c").arg(script);
             command
         }
-        _ => return Err(PluginError::new("pass either `command` or `shell`")),
+        _ => return Err(error::PluginError::new("pass either `command` or `shell`")),
     };
     let mut child = command
-        .current_dir(
-            args.cwd
-                .as_deref()
-                .map_or_else(|| resources.cwd().to_owned(), |dir| resolve(resources.cwd(), dir)),
-        )
+        .current_dir(args.cwd.as_deref().map_or_else(
+            || resources.cwd().to_owned(),
+            |dir| resources::resolve(resources.cwd(), dir),
+        ))
         .envs(&args.env)
         .stdin(if args.stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -132,7 +129,7 @@ pub fn spawn(resources: &Resources, args: Value) -> OpResult {
         .process_group(0)
         .spawn()
         .map_err(|e| {
-            PluginError::new(format!(
+            error::PluginError::new(format!(
                 "cannot start {}: {e}",
                 args.command.as_deref().unwrap_or("/bin/sh")
             ))
@@ -154,35 +151,35 @@ pub fn spawn(resources: &Resources, args: Value) -> OpResult {
     Ok(json!({"rid": rid, "pid": pid.as_raw_nonzero()}))
 }
 
-fn process(resources: &Resources, rid: u32) -> OpResult<Rc<Process>> {
+fn process(resources: &resources::Resources, rid: u32) -> error::OpResult<Rc<Process>> {
     resources.get(rid, "the process handle is closed")
 }
 
-pub async fn read(resources: &Resources, args: Value) -> OpResult {
-    let process = process(resources, parse::<Rid>(args)?.rid)?;
+pub async fn read(resources: &resources::Resources, args: Value) -> error::OpResult {
+    let process = process(resources, resources::parse::<resources::Rid>(args)?.rid)?;
     let chunk = process.output.lock().await.recv().await;
     Ok(chunk.unwrap_or_else(|| json!({"exit": {"code": null, "signal": null}})))
 }
 
-pub async fn write(resources: &Resources, args: Value) -> OpResult {
+pub async fn write(resources: &resources::Resources, args: Value) -> error::OpResult {
     #[derive(Deserialize)]
     struct Args {
         rid: u32,
         text: String,
     }
-    let args: Args = parse(args)?;
+    let args: Args = resources::parse(args)?;
     let process = process(resources, args.rid)?;
     let mut stdin = process.stdin.lock().await;
     let stdin = stdin
         .as_mut()
-        .ok_or_else(|| PluginError::new("stdin is closed"))?;
+        .ok_or_else(|| error::PluginError::new("stdin is closed"))?;
     stdin.write_all(args.text.as_bytes()).await?;
     stdin.flush().await?;
     Ok(Value::Null)
 }
 
-pub async fn close_stdin(resources: &Resources, args: Value) -> OpResult {
-    process(resources, parse::<Rid>(args)?.rid)?
+pub async fn close_stdin(resources: &resources::Resources, args: Value) -> error::OpResult {
+    process(resources, resources::parse::<resources::Rid>(args)?.rid)?
         .stdin
         .lock()
         .await
@@ -190,15 +187,15 @@ pub async fn close_stdin(resources: &Resources, args: Value) -> OpResult {
     Ok(Value::Null)
 }
 
-pub fn kill(resources: &Resources, args: Value) -> OpResult {
-    let process = process(resources, parse::<Rid>(args)?.rid)?;
+pub fn kill(resources: &resources::Resources, args: Value) -> error::OpResult {
+    let process = process(resources, resources::parse::<resources::Rid>(args)?.rid)?;
     if process.exited.get() {
         return Ok(Value::Null);
     }
     let _ = kill_process_group(process.group, Signal::TERM);
     let (exited, group) = (process.exited.clone(), process.group);
     spawn_local(async move {
-        tokio::time::sleep(TERM_GRACE).await;
+        time::sleep(TERM_GRACE).await;
         if !exited.get() {
             let _ = kill_process_group(group, Signal::KILL);
         }

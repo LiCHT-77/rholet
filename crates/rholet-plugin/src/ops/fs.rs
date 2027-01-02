@@ -1,5 +1,5 @@
-use super::resources::{parse, resolve};
-use crate::error::{OpResult, PluginError};
+use crate::error;
+use crate::ops::resources;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
@@ -8,13 +8,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::UNIX_EPOCH,
 };
+use tokio::task;
 
 const MAX_GREP_FILE: u64 = 10 * 1024 * 1024;
 const MAX_GREP_LINE: usize = 400;
@@ -27,13 +28,13 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub async fn call(cwd: &Path, op: &str, args: Value) -> OpResult {
+pub async fn call(cwd: &Path, op: &str, args: Value) -> error::OpResult {
     let (cwd, op) = (cwd.to_owned(), op.to_owned());
     let cancelled = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(cancelled.clone());
-    tokio::task::spawn_blocking(move || run(&cwd, &op, args, &cancelled))
+    task::spawn_blocking(move || run(&cwd, &op, args, &cancelled))
         .await
-        .map_err(PluginError::new)?
+        .map_err(error::PluginError::new)?
 }
 
 #[derive(Deserialize)]
@@ -43,20 +44,20 @@ struct Target {
     text: String,
 }
 
-fn run(cwd: &Path, op: &str, args: Value, cancelled: &AtomicBool) -> OpResult {
+fn run(cwd: &Path, op: &str, args: Value, cancelled: &AtomicBool) -> error::OpResult {
     match op {
-        "fs.glob" => return glob(cwd, parse(args)?, cancelled),
-        "fs.grep" => return grep(cwd, parse(args)?, cancelled),
+        "fs.glob" => return glob(cwd, resources::parse(args)?, cancelled),
+        "fs.grep" => return grep(cwd, resources::parse(args)?, cancelled),
         _ => {}
     }
-    let args: Target = parse(args)?;
-    let path = resolve(cwd, &args.path);
-    let named = |e: io::Error| PluginError::new(format!("{}: {e}", path.display()));
+    let args: Target = resources::parse(args)?;
+    let path = resources::resolve(cwd, &args.path);
+    let named = |e: io::Error| error::PluginError::new(format!("{}: {e}", path.display()));
     Ok(match op {
         "fs.read_text" => {
             let bytes = fs::read(&path).map_err(named)?;
             String::from_utf8(bytes)
-                .map_err(|_| PluginError::new(format!("{}: not a UTF-8 text file", path.display())))?
+                .map_err(|_| error::PluginError::new(format!("{}: not a UTF-8 text file", path.display())))?
                 .into()
         }
         "fs.read_base64" => BASE64_STANDARD.encode(fs::read(&path).map_err(named)?).into(),
@@ -94,7 +95,7 @@ fn run(cwd: &Path, op: &str, args: Value, cancelled: &AtomicBool) -> OpResult {
             Value::Null
         }
         "fs.resolve" => real_path(&path).to_string_lossy().into(),
-        _ => return Err(PluginError::new(format!("unknown operation: {op}"))),
+        _ => return Err(error::PluginError::new(format!("unknown operation: {op}"))),
     })
 }
 
@@ -128,8 +129,8 @@ fn real_path(path: &Path) -> PathBuf {
     loop {
         if let Ok(real) = fs::canonicalize(current) {
             return rest.iter().rev().fold(real, |path, part| match part {
-                std::path::Component::ParentDir => path.parent().map_or(path.clone(), Path::to_owned),
-                std::path::Component::CurDir => path,
+                Component::ParentDir => path.parent().map_or(path.clone(), Path::to_owned),
+                Component::CurDir => path,
                 part => path.join(part),
             });
         }
@@ -151,7 +152,7 @@ fn walk(root: &Path) -> ignore::Walk {
         .build()
 }
 
-fn matcher(pattern: &str) -> OpResult<GlobMatcher> {
+fn matcher(pattern: &str) -> error::OpResult<GlobMatcher> {
     let pattern = if pattern.contains('/') {
         pattern.to_owned()
     } else {
@@ -160,7 +161,7 @@ fn matcher(pattern: &str) -> OpResult<GlobMatcher> {
     let glob = GlobBuilder::new(&pattern)
         .literal_separator(true)
         .build()
-        .map_err(PluginError::new)?;
+        .map_err(error::PluginError::new)?;
     Ok(glob.compile_matcher())
 }
 
@@ -171,14 +172,14 @@ struct Glob {
     limit: usize,
 }
 
-fn glob(cwd: &Path, args: Glob, cancelled: &AtomicBool) -> OpResult {
-    let root = resolve(cwd, &args.path);
+fn glob(cwd: &Path, args: Glob, cancelled: &AtomicBool) -> error::OpResult {
+    let root = resources::resolve(cwd, &args.path);
     let matcher = matcher(&args.pattern)?;
     let mut paths = Vec::new();
     let mut truncated = false;
     for entry in walk(&root).flatten() {
         if cancelled.load(Ordering::Relaxed) {
-            return Err(PluginError::aborted());
+            return Err(error::PluginError::aborted());
         }
         let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
         if entry.file_type().is_some_and(|t| !t.is_dir()) && matcher.is_match(relative) {
@@ -208,15 +209,18 @@ struct Grep {
     limit: usize,
 }
 
-fn grep(cwd: &Path, args: Grep, cancelled: &AtomicBool) -> OpResult {
-    let root = resolve(cwd, &args.path);
+fn grep(cwd: &Path, args: Grep, cancelled: &AtomicBool) -> error::OpResult {
+    let root = resources::resolve(cwd, &args.path);
     if !root.exists() {
-        return Err(PluginError::new(format!("{} does not exist", root.display())));
+        return Err(error::PluginError::new(format!(
+            "{} does not exist",
+            root.display()
+        )));
     }
     let regex = RegexBuilder::new(&args.pattern)
         .case_insensitive(args.ignore_case)
         .build()
-        .map_err(PluginError::new)?;
+        .map_err(error::PluginError::new)?;
     let filter = args.glob.as_deref().map(matcher).transpose()?;
     let absolute = args.glob.is_some_and(|glob| glob.starts_with('/'));
     let searched = match root.parent() {
@@ -236,7 +240,7 @@ fn grep(cwd: &Path, args: Grep, cancelled: &AtomicBool) -> OpResult {
     let mut matches = Vec::new();
     for entry in walk(&root).flatten() {
         if cancelled.load(Ordering::Relaxed) {
-            return Err(PluginError::aborted());
+            return Err(error::PluginError::aborted());
         }
         let path = entry.path();
         if !entry.file_type().is_some_and(|t| t.is_file())
@@ -263,9 +267,19 @@ fn grep(cwd: &Path, args: Grep, cancelled: &AtomicBool) -> OpResult {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::run;
+    use crate::error;
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        os::unix,
+        path::{Path, PathBuf},
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+    use tokio::{runtime::Builder, time};
 
-    fn call(cwd: &Path, op: &str, args: Value) -> OpResult {
+    fn call(cwd: &Path, op: &str, args: Value) -> error::OpResult {
         run(cwd, op, args, &AtomicBool::new(false))
     }
 
@@ -365,27 +379,21 @@ mod tests {
         for i in 1..2000 {
             fs::hard_link(&file, dir.path().join(i.to_string())).unwrap();
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
+        let runtime = Builder::new_current_thread().enable_time().build().unwrap();
         let args = json!({"pattern": "needle", "path": ".", "ignore_case": false, "limit": 1});
         let search = super::call(dir.path(), "fs.grep", args);
-        let gave_up = runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_millis(200), search)
-                .await
-                .is_err()
-        });
+        let gave_up =
+            runtime.block_on(async { time::timeout(Duration::from_millis(200), search).await.is_err() });
         assert!(gave_up);
-        let stopping = std::time::Instant::now();
+        let stopping = Instant::now();
         drop(runtime);
-        assert!(stopping.elapsed() < std::time::Duration::from_secs(10));
+        assert!(stopping.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
     fn stat_tells_a_missing_file_from_one_it_cannot_look_at() {
         let dir = fixture();
-        std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+        unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
         let stat = |path: &str| call(dir.path(), "fs.stat", json!({"path": path}));
         assert_eq!(stat("missing").unwrap(), Value::Null);
         assert!(stat("loop").unwrap_err().message.contains("loop: "));
@@ -395,7 +403,7 @@ mod tests {
     fn resolve_follows_symlinks_for_files_that_do_not_exist_yet() {
         let dir = fixture();
         let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
         let resolved = |path: &str| call(dir.path(), "fs.resolve", json!({"path": path})).unwrap();
         let real = |p: PathBuf| json!(p.to_string_lossy());
         let outside = fs::canonicalize(outside.path()).unwrap();

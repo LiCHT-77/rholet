@@ -1,16 +1,17 @@
-use crate::{
-    args::{parse, text},
-    hub::Hub,
-    plugins::Plugins,
-    streams::{ModelTelemetry, Stream, Streams},
-    telemetry::{ErrorStatus, Span, SpanStatus, Telemetry, attrs, bounded_error, utf16_len},
-    tools::Tools,
-};
+use crate::args;
+use crate::hub;
+use crate::plugins;
+use crate::streams;
+use crate::telemetry;
+use crate::tools;
 use rholet_plugin::{OpResult, PluginError, registry::Kind};
 use rholet_protocol::{Block, ChatMessage, Event, MessageId, Role, ToolStatus, TurnId, TurnOutcome, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    future,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -39,12 +40,12 @@ pub struct ActiveTurn {
 }
 
 pub struct Turns {
-    hub: Arc<Hub>,
-    plugins: Arc<Plugins>,
-    tools: Arc<Tools>,
-    telemetry: Telemetry,
+    hub: Arc<hub::Hub>,
+    plugins: Arc<plugins::Plugins>,
+    tools: Arc<tools::Tools>,
+    telemetry: telemetry::Telemetry,
     shutdown: CancellationToken,
-    pub streams: Streams,
+    pub streams: streams::Streams,
     active: Mutex<Option<ActiveTurn>>,
     context_cover: Mutex<Option<(u32, MessageId)>>,
     work: Notify,
@@ -52,14 +53,14 @@ pub struct Turns {
 
 impl Turns {
     pub fn new(
-        hub: Arc<Hub>,
-        plugins: Arc<Plugins>,
-        tools: Arc<Tools>,
-        telemetry: Telemetry,
+        hub: Arc<hub::Hub>,
+        plugins: Arc<plugins::Plugins>,
+        tools: Arc<tools::Tools>,
+        telemetry: telemetry::Telemetry,
         shutdown: CancellationToken,
     ) -> Self {
         Self {
-            streams: Streams::new(hub.clone()),
+            streams: streams::Streams::new(hub.clone()),
             hub,
             plugins,
             tools,
@@ -91,7 +92,7 @@ impl Turns {
             }
             "generate" => {
                 let turn = self.running_turn(&args)?;
-                let request = parse(args["request"].clone())?;
+                let request = args::parse(args["request"].clone())?;
                 Ok(json!(
                     self.generate(request, true, Some(turn.id), &turn.cancel).await?
                 ))
@@ -100,7 +101,7 @@ impl Turns {
                 let turn = self.running_turn(&args)?;
                 Ok(json!(
                     self.tools
-                        .run(parse(args["call"].clone())?, Some(&turn.id), &turn.cancel)
+                        .run(args::parse(args["call"].clone())?, Some(&turn.id), &turn.cancel)
                         .await?
                 ))
             }
@@ -130,7 +131,9 @@ impl Turns {
             let cancel = CancellationToken::new();
             (cancel.clone(), Some(cancel.drop_guard()))
         };
-        Ok(json!(self.generate(parse(args)?, false, turn_id, &cancel).await?))
+        Ok(json!(
+            self.generate(args::parse(args)?, false, turn_id, &cancel).await?
+        ))
     }
 
     pub fn active(&self, id: &TurnId) -> OpResult<ActiveTurn> {
@@ -140,7 +143,7 @@ impl Turns {
     }
 
     fn running_turn(&self, args: &Value) -> OpResult<ActiveTurn> {
-        let turn = self.active(&TurnId(text(args, "turn_id")?))?;
+        let turn = self.active(&TurnId(args::text(args, "turn_id")?))?;
         if turn.cancel.is_cancelled() {
             return Err(PluginError::aborted());
         }
@@ -200,7 +203,7 @@ impl Turns {
         let telemetry = self.telemetry.start_turn(&id);
         let result = self.drive(&id, &cancel).await;
         if self.shutdown.is_cancelled() {
-            return std::future::pending().await;
+            return future::pending().await;
         }
         let cancelled = cancel.is_cancelled();
         cancel.cancel();
@@ -377,14 +380,14 @@ impl Turns {
         let parent = turn_id
             .as_ref()
             .and_then(|turn_id| self.telemetry.turn_context(turn_id));
-        let metrics = attrs(json!({
+        let metrics = telemetry::attrs(json!({
             "provider": provider_name,
             "model": name,
         }));
         let span = self.telemetry.start_child(
             parent,
             "rholet.ai.request",
-            attrs(json!({
+            telemetry::attrs(json!({
                 "provider": provider_name,
                 "api": provider.offer.spec["api"].as_str().unwrap_or(&provider.plugin),
                 "model": name,
@@ -409,10 +412,10 @@ impl Turns {
                 })
                 .map_err(PluginError::new)?;
         }
-        let stream = self.streams.open(Stream {
+        let stream = self.streams.open(streams::Stream {
             message,
             live,
-            telemetry: ModelTelemetry {
+            telemetry: streams::ModelTelemetry {
                 span,
                 first_chunk_ms: None,
                 response_id: None,
@@ -604,7 +607,7 @@ fn push_json_field<T: Serialize>(
     Ok(())
 }
 
-fn finish_turn(telemetry: Span, outcome: &TurnOutcome, journal_error: Option<&str>) {
+fn finish_turn(telemetry: telemetry::Span, outcome: &TurnOutcome, journal_error: Option<&str>) {
     let (kind, detail) = match outcome {
         TurnOutcome::Completed => ("completed", None),
         TurnOutcome::Cancelled => ("cancelled", None),
@@ -612,40 +615,40 @@ fn finish_turn(telemetry: Span, outcome: &TurnOutcome, journal_error: Option<&st
         TurnOutcome::Incomplete { reason } => ("incomplete", Some(("reason", reason.as_str()))),
         TurnOutcome::Failed { error } => ("failed", Some(("error", error.as_str()))),
     };
-    let mut end = attrs(json!({"outcome": kind}));
+    let mut end = telemetry::attrs(json!({"outcome": kind}));
     if let Some((key, value)) = detail {
-        end.insert(key.into(), bounded_error(value).into());
+        end.insert(key.into(), telemetry::bounded_error(value).into());
     }
-    let error = journal_error.map(|message| ErrorStatus {
+    let error = journal_error.map(|message| telemetry::ErrorStatus {
         name: "journal_error".into(),
-        message: bounded_error(message),
+        message: telemetry::bounded_error(message),
     });
     let status = match (outcome, error) {
-        (_, Some(error)) => SpanStatus::Error { error: Some(error) },
-        (TurnOutcome::Failed { error }, None) => SpanStatus::Error {
-            error: Some(ErrorStatus {
+        (_, Some(error)) => telemetry::SpanStatus::Error { error: Some(error) },
+        (TurnOutcome::Failed { error }, None) => telemetry::SpanStatus::Error {
+            error: Some(telemetry::ErrorStatus {
                 name: "turn_error".into(),
-                message: bounded_error(error),
+                message: telemetry::bounded_error(error),
             }),
         },
-        _ => SpanStatus::Ok,
+        _ => telemetry::SpanStatus::Ok,
     };
     telemetry.finish(end, status);
 }
 
-fn finish_model(mut telemetry: ModelTelemetry, message: &ChatMessage, error: Option<&PluginError>) {
+fn finish_model(mut telemetry: streams::ModelTelemetry, message: &ChatMessage, error: Option<&PluginError>) {
     for (index, block) in message.blocks.iter().enumerate() {
         let (kind, chars, tool) = match block {
-            Block::Text { text } => ("text", utf16_len(text), None),
-            Block::Thinking { text, .. } => ("thinking", utf16_len(text), None),
+            Block::Text { text } => ("text", telemetry::utf16_len(text), None),
+            Block::Thinking { text, .. } => ("thinking", telemetry::utf16_len(text), None),
             Block::ToolCall { name, input, .. } => (
                 "tool_call",
-                serde_json::to_string(input).map_or(0, |input| utf16_len(&input)),
+                serde_json::to_string(input).map_or(0, |input| telemetry::utf16_len(&input)),
                 Some(name.as_str()),
             ),
             Block::Image { .. } => continue,
         };
-        let mut event = attrs(json!({
+        let mut event = telemetry::attrs(json!({
             "type": kind,
             "index": index,
             "chars": chars,
@@ -657,7 +660,7 @@ fn finish_model(mut telemetry: ModelTelemetry, message: &ChatMessage, error: Opt
     }
 
     let stop = normalized_stop(message, error);
-    let mut end = attrs(json!({"stop": stop}));
+    let mut end = telemetry::attrs(json!({"stop": stop}));
     if let Some(response_id) = &telemetry.response_id {
         end.insert("response.id".into(), response_id.clone().into());
     }
@@ -702,19 +705,19 @@ fn finish_model(mut telemetry: ModelTelemetry, message: &ChatMessage, error: Opt
     }
 
     let status = match error {
-        Some(error) if !error.is_abort() => SpanStatus::Error {
-            error: Some(ErrorStatus {
+        Some(error) if !error.is_abort() => telemetry::SpanStatus::Error {
+            error: Some(telemetry::ErrorStatus {
                 name: "provider_error".into(),
-                message: bounded_error(&error.message),
+                message: telemetry::bounded_error(&error.message),
             }),
         },
-        _ if stop == "error" => SpanStatus::Error {
-            error: Some(ErrorStatus {
+        _ if stop == "error" => telemetry::SpanStatus::Error {
+            error: Some(telemetry::ErrorStatus {
                 name: "provider_error".into(),
                 message: "the provider reported an error".into(),
             }),
         },
-        _ => SpanStatus::Ok,
+        _ => telemetry::SpanStatus::Ok,
     };
     telemetry.span.finish(end, status);
 }

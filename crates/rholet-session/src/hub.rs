@@ -1,14 +1,16 @@
 use rholet_protocol::{
-    Event, EventEnvelope, HistoryPage, Message, MessageId, Notice, NoticeId, NoticeLevel, SessionState,
-    SessionStatus, SessionSummary, Snapshot,
+    Block, Event, EventCursor, EventEnvelope, HistoryPage, Message, MessageId, Notice, NoticeId, NoticeLevel,
+    SessionState, SessionStatus, SessionSummary, Snapshot,
     method::{EventsPage, notification},
     now_ms,
 };
 use rholet_store::{Journal, journal::compact_events};
 use serde_json::json;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
+    mem,
     path::PathBuf,
+    ptr,
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::{Notify, mpsc, watch};
@@ -179,7 +181,7 @@ impl Hub {
         }
         let status = inner.state.status();
         self.status
-            .send_if_modified(|current| std::mem::replace(current, status) != status);
+            .send_if_modified(|current| mem::replace(current, status) != status);
         self.changed.send_modify(|version| *version += 1);
     }
 
@@ -191,7 +193,7 @@ impl Hub {
             empty.messages.clear();
             empty.tools.clear();
             let mut used = serde_json::to_vec(&empty).map_or(0, |v| v.len()) + 64 * 1024;
-            let mut referenced = std::collections::HashSet::new();
+            let mut referenced = HashSet::new();
             for run in state.tools.iter().filter(|run| !run.status.is_finished()) {
                 used += serde_json::to_vec(run).map_or(0, |v| v.len());
                 referenced.insert(run.call_id.clone());
@@ -199,9 +201,9 @@ impl Hub {
             let mut start = original;
             for message in state.messages.iter().rev() {
                 let mut cost = serde_json::to_vec(message).map_or(0, |v| v.len());
-                let mut message_references = std::collections::HashSet::new();
+                let mut message_references = HashSet::new();
                 for block in &message.blocks {
-                    if let rholet_protocol::Block::ToolCall { id, .. } = block
+                    if let Block::ToolCall { id, .. } = block
                         && !referenced.contains(id)
                         && message_references.insert(id.clone())
                         && let Some(run) = state.tools.iter().find(|run| run.call_id == *id)
@@ -241,7 +243,7 @@ impl Hub {
     /// volatile events are intentionally absent; state transitions are the resynchronization primitive.
     pub fn events_after(
         &self,
-        after: Option<rholet_protocol::EventCursor>,
+        after: Option<EventCursor>,
         limit: Option<usize>,
     ) -> Result<EventsPage, String> {
         let limit = limit.unwrap_or(100).clamp(1, 1000);
@@ -259,7 +261,7 @@ impl Hub {
         Ok(EventsPage {
             events,
             has_more,
-            next_after: rholet_protocol::EventCursor::new(generation, sequence),
+            next_after: EventCursor::new(generation, sequence),
             cursor_reset,
         })
     }
@@ -273,12 +275,12 @@ impl Hub {
         let limit = limit.unwrap_or(HISTORY_LIMIT).clamp(1, HISTORY_LIMIT);
         let mut start = end;
         let mut bytes = 64 * 1024;
-        let mut accounted = std::collections::HashSet::new();
+        let mut accounted = HashSet::new();
         while start > 0 && end - start < limit {
             let message = &state.messages[start - 1];
             let mut cost = serde_json::to_vec(message).map_or(0, |v| v.len());
             for block in &message.blocks {
-                if let rholet_protocol::Block::ToolCall { id, .. } = block
+                if let Block::ToolCall { id, .. } = block
                     && accounted.insert(id.clone())
                     && let Some(run) = state.tools.iter().find(|run| run.call_id == *id)
                 {
@@ -292,10 +294,10 @@ impl Hub {
             start -= 1;
         }
         let messages = state.messages[start..end].to_vec();
-        let mut wanted = std::collections::HashSet::new();
+        let mut wanted = HashSet::new();
         for message in &messages {
             for block in &message.blocks {
-                if let rholet_protocol::Block::ToolCall { id, .. } = block {
+                if let Block::ToolCall { id, .. } = block {
                     wanted.insert(id.clone());
                 }
             }
@@ -333,7 +335,7 @@ impl Hub {
         if !inner
             .outboxes
             .iter()
-            .any(|o| std::ptr::eq(o.as_ptr(), Arc::as_ptr(outbox)))
+            .any(|o| ptr::eq(o.as_ptr(), Arc::as_ptr(outbox)))
         {
             inner.outboxes.push(Arc::downgrade(outbox));
         }
@@ -466,10 +468,16 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rholet_protocol::{SessionMeta, TurnOutcome};
+    use super::{COMPACT_JOURNAL_BYTES, Hub, MAX_QUEUED_EVENTS, Outbox, SNAPSHOT_BUDGET};
+    use rholet_protocol::{
+        Block, CallId, ChatMessage, Event, EventCursor, EventEnvelope, MessageId, Notice, NoticeLevel, Role,
+        SessionMeta, SessionState, ToolRun, ToolStatus, TurnOutcome,
+    };
+    use rholet_store::{Journal, journal};
+    use serde_json::json;
+    use std::{collections::HashSet, fs, path::Path, sync::Arc};
 
-    fn hub(dir: &std::path::Path) -> Hub {
+    fn hub(dir: &Path) -> Hub {
         let meta = SessionMeta {
             id: "s".into(),
             cwd: "/".into(),
@@ -555,17 +563,15 @@ mod tests {
         })
         .unwrap();
 
-        assert!(std::fs::metadata(&path).unwrap().len() < COMPACT_JOURNAL_BYTES);
-        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() < COMPACT_JOURNAL_BYTES);
+        let text = fs::read_to_string(&path).unwrap();
         let lines = text.lines().count();
         assert!(lines < 20, "the journal still has {lines} lines");
         let (journal, events) = Journal::open(&path).unwrap();
         assert!(journal.generation() >= 1);
-        assert_eq!(rholet_store::journal::fold(&events), Some(hub.snapshot().state));
+        assert_eq!(journal::fold(&events), Some(hub.snapshot().state));
 
-        let replay = hub
-            .events_after(Some(rholet_protocol::EventCursor::new(0, 1)), Some(2))
-            .unwrap();
+        let replay = hub.events_after(Some(EventCursor::new(0, 1)), Some(2)).unwrap();
         assert!(replay.cursor_reset);
         assert!(matches!(replay.events[0].event, Event::SessionCreated { .. }));
         assert_eq!(replay.next_after.generation, journal.generation());
@@ -578,12 +584,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(dir.path());
         for i in 0..10 {
-            let call_id = rholet_protocol::CallId(format!("c{i}"));
+            let call_id = CallId(format!("c{i}"));
             hub.commit(Event::MessageFinished {
-                message: rholet_protocol::ChatMessage {
+                message: ChatMessage {
                     id: MessageId(format!("m{i}")),
-                    role: rholet_protocol::Role::Assistant,
-                    blocks: vec![rholet_protocol::Block::ToolCall {
+                    role: Role::Assistant,
+                    blocks: vec![Block::ToolCall {
                         id: call_id.clone(),
                         name: "read".into(),
                         input: json!({}),
@@ -598,14 +604,14 @@ mod tests {
             })
             .unwrap();
             hub.commit(Event::ToolStarted {
-                run: rholet_protocol::ToolRun {
+                run: ToolRun {
                     call_id,
                     name: "read".into(),
                     input: json!({}),
                     title: "read".into(),
-                    status: rholet_protocol::ToolStatus::Completed,
+                    status: ToolStatus::Completed,
                     output: String::new(),
-                    content: vec![rholet_protocol::Block::Text {
+                    content: vec![Block::Text {
                         text: "x".repeat(10_000),
                     }],
                 },
@@ -614,13 +620,13 @@ mod tests {
         }
 
         let snapshot = hub.snapshot();
-        let referenced: std::collections::HashSet<_> = snapshot
+        let referenced: HashSet<_> = snapshot
             .state
             .messages
             .iter()
             .flat_map(|message| &message.blocks)
             .filter_map(|block| match block {
-                rholet_protocol::Block::ToolCall { id, .. } => Some(id.clone()),
+                Block::ToolCall { id, .. } => Some(id.clone()),
                 _ => None,
             })
             .collect();
@@ -643,10 +649,10 @@ mod tests {
             let id = MessageId(format!("m{i}"));
             ids.push(id.clone());
             hub.commit(Event::MessageFinished {
-                message: rholet_protocol::ChatMessage {
+                message: ChatMessage {
                     id,
-                    role: rholet_protocol::Role::User,
-                    blocks: vec![rholet_protocol::Block::Text {
+                    role: Role::User,
+                    blocks: vec![Block::Text {
                         text: format!("{i}:{}", "x".repeat(2048)),
                     }],
                     created_at: i as u64,
@@ -674,9 +680,7 @@ mod tests {
             before = page.next_before.clone();
             pages.splice(0..0, page.messages);
         }
-        let ids_of = |messages: &[rholet_protocol::ChatMessage]| {
-            messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
-        };
+        let ids_of = |messages: &[ChatMessage]| messages.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
         let mut rewound = ids_of(&pages);
         rewound.extend(ids_of(&snapshot.state.messages));
         assert_eq!(rewound, ids);
@@ -692,10 +696,7 @@ mod tests {
         hub.commit(notice("b")).unwrap();
         assert_eq!(hub.snapshot().state.notices.len(), 1);
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("j"))
-                .unwrap()
-                .lines()
-                .count(),
+            fs::read_to_string(dir.path().join("j")).unwrap().lines().count(),
             1
         );
     }

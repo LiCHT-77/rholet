@@ -7,7 +7,7 @@ use aws_lc_rs::{
     signature::{KeyPair as _, RSA_PKCS1_SHA256},
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as BASE64};
-use common::*;
+use common::{Client, Home, eventually, merge_json};
 use reqwest::Url;
 use rholet_protocol::{TurnOutcome, now_ms};
 use serde_json::{Value, json};
@@ -22,7 +22,8 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    process::Child,
+    process::{Child, Command},
+    time,
 };
 
 const AUTO: &str = r#"{"plugins":{"permissions":{"config":{"mode":"auto"}}}}"#;
@@ -133,7 +134,7 @@ impl OpenAi {
             .find_map(|l| l.strip_prefix("authorization: Bearer "));
         if path == "/auth/token" {
             self.set(|s| s.arrived += 1);
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            time::sleep(Duration::from_millis(200)).await;
         }
         let (status, body) = match self.fault(path) {
             Some((0, _)) => return None,
@@ -296,10 +297,7 @@ impl OpenAi {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = tokio::process::Command::from(command)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = Command::from(command).kill_on_drop(true).spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
         let url = loop {
             let line = lines.next_line().await.unwrap().expect("the address is printed");
@@ -353,7 +351,7 @@ async fn send_raw(form: &Form, request: &[u8]) -> String {
     stream.write_all(request).await.unwrap();
     stream.shutdown().await.unwrap();
     let mut answer = String::new();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_string(&mut answer))
+    time::timeout(Duration::from_secs(10), stream.read_to_string(&mut answer))
         .await
         .expect("the connection is answered or closed")
         .unwrap();

@@ -1,6 +1,7 @@
-use crate::{LocalBroker, Wire};
+use crate::broker;
+use crate::wire;
 use anyhow::{Context, Result};
-use rholet_store::Paths;
+use rholet_store::{Paths, paths};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
 use tokio_tungstenite::{
@@ -18,7 +19,7 @@ pub fn token(paths: &Paths) -> Result<String> {
     if let Ok(token) = fs::read_to_string(&file) {
         return Ok(token.trim().to_owned());
     }
-    rholet_store::paths::create_private_dir(&paths.state_dir)?;
+    paths::create_private_dir(&paths.state_dir)?;
     let token = format!("{}{}", ulid::Ulid::generate(), ulid::Ulid::generate()).to_lowercase();
     let mut out = fs::OpenOptions::new()
         .write(true)
@@ -52,7 +53,7 @@ impl Callback for Authorize {
     }
 }
 
-pub async fn serve(listener: TcpListener, token: String, broker: LocalBroker) -> Result<()> {
+pub async fn serve(listener: TcpListener, token: String, broker: broker::LocalBroker) -> Result<()> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
@@ -62,7 +63,7 @@ pub async fn serve(listener: TcpListener, token: String, broker: LocalBroker) ->
         let broker = broker.clone();
         tokio::spawn(async move {
             match timeout(HANDSHAKE_TIMEOUT, accept_hdr_async(stream, authorize)).await {
-                Ok(Ok(socket)) => broker.serve(Wire::from_websocket(socket)).await,
+                Ok(Ok(socket)) => broker.serve(wire::Wire::from_websocket(socket)).await,
                 Ok(Err(e)) => tracing::warn!("{peer}: {e}"),
                 Err(_) => tracing::warn!("{peer}: the handshake timed out"),
             }
@@ -72,8 +73,11 @@ pub async fn serve(listener: TcpListener, token: String, broker: LocalBroker) ->
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::Endpoint;
+    use super::serve;
+    use crate::broker;
+    use crate::endpoint;
+    use rholet_store::Paths;
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn only_the_whole_token_opens_the_gateway() {
@@ -89,10 +93,10 @@ mod tests {
         tokio::spawn(serve(
             listener,
             "aabb".into(),
-            LocalBroker::new(paths, "rh".into()),
+            broker::LocalBroker::new(paths, "rh".into()),
         ));
         let connect = async |token: &str| {
-            let endpoint = Endpoint::remote(&url, Some(token.into()), "rh".into()).unwrap();
+            let endpoint = endpoint::Endpoint::remote(&url, Some(token.into()), "rh".into()).unwrap();
             endpoint.connect().await.map(|_| ()).map_err(|e| format!("{e:#}"))
         };
         assert_eq!(connect("aabb").await, Ok(()));

@@ -1,10 +1,7 @@
 pub mod process;
 
-use crate::{
-    args::{parse, text},
-    hub::Hub,
-};
-use process::ExecProcess;
+use crate::args;
+use crate::hub;
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{
     Event, Exec, ExecId, ExecStatus,
@@ -17,16 +14,24 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
-    os::unix::process::{CommandExt, ExitStatusExt},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    iter,
+    os::unix::{
+        fs::OpenOptionsExt,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, Weak, atomic::Ordering},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::Ordering,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::Duration,
 };
+use tokio::time;
 
 const TERM_GRACE: Duration = Duration::from_secs(2);
 const PIPE_GRACE: Duration = Duration::from_millis(300);
@@ -47,7 +52,7 @@ pub struct ExecStart {
 
 fn display_command(start: &ExecStart) -> String {
     match (&start.command, &start.shell) {
-        (Some(command), None) => std::iter::once(command.clone())
+        (Some(command), None) => iter::once(command.clone())
             .chain(start.args.iter().cloned())
             .collect::<Vec<_>>()
             .join(" "),
@@ -81,7 +86,7 @@ fn unfinished_character(bytes: &[u8]) -> usize {
     0
 }
 
-fn pump(mut pipe: impl Read + Send + 'static, process: Arc<ExecProcess>, done: std::sync::mpsc::Sender<()>) {
+fn pump(mut pipe: impl Read + Send + 'static, process: Arc<process::ExecProcess>, done: Sender<()>) {
     let mut buffer = [0; 16 * 1024];
     let mut held = 0;
     loop {
@@ -135,7 +140,7 @@ fn parse_stat(stat: &str) -> Option<(char, i32)> {
 // worker threads keep the process alive, so a zombie leader needs one level of task inspection.
 #[cfg(target_os = "linux")]
 fn inspect_process(path: &Path, group: i32) -> (bool, bool) {
-    let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+    let Ok(stat) = fs::read_to_string(path.join("stat")) else {
         return (false, false);
     };
     let Some((state, pgrp)) = parse_stat(&stat) else {
@@ -147,7 +152,7 @@ fn inspect_process(path: &Path, group: i32) -> (bool, bool) {
     if state != 'Z' {
         return (true, true);
     }
-    let Ok(tasks) = std::fs::read_dir(path.join("task")) else {
+    let Ok(tasks) = fs::read_dir(path.join("task")) else {
         return (true, true);
     };
     let mut saw_thread = false;
@@ -160,7 +165,7 @@ fn inspect_process(path: &Path, group: i32) -> (bool, bool) {
         {
             continue;
         }
-        if let Ok(stat) = std::fs::read_to_string(task.path().join("stat"))
+        if let Ok(stat) = fs::read_to_string(task.path().join("stat"))
             && let Some((state, _)) = parse_stat(&stat)
         {
             saw_thread = true;
@@ -176,7 +181,7 @@ fn inspect_process(path: &Path, group: i32) -> (bool, bool) {
 #[cfg(target_os = "linux")]
 fn group_alive(group: i32) -> bool {
     let mut saw_member = false;
-    if let Ok(entries) = std::fs::read_dir("/proc") {
+    if let Ok(entries) = fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let numeric = entry
                 .file_name()
@@ -206,10 +211,10 @@ fn group_alive(group: i32) -> bool {
 
 fn monitor(
     mut child: Child,
-    process: Arc<ExecProcess>,
+    process: Arc<process::ExecProcess>,
     execs: Weak<Execs>,
     exec_id: ExecId,
-    done: std::sync::mpsc::Receiver<()>,
+    done: Receiver<()>,
 ) {
     let status = child.wait();
     // The execution owns the whole process group, not just the shell or command that started it.
@@ -224,8 +229,8 @@ fn monitor(
         }
         match done.recv_timeout(Duration::from_secs(2)) {
             Ok(()) => pumps_done += 1,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => pumps_done = 2,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => pumps_done = 2,
         }
     }
     // Once the group is empty its pipes are closed too. Give the pump threads a brief chance to
@@ -270,18 +275,7 @@ fn finish_reason(exec: &Exec) -> Option<ExecWaitReason> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::parse_stat;
-
-    #[test]
-    fn linux_stat_parsing_handles_spaces_in_command_names() {
-        assert_eq!(parse_stat("123 (worker) Z 1 456 7"), Some(('Z', 456)));
-        assert_eq!(parse_stat("123 (odd name) S 1 456 7"), Some(('S', 456)));
-    }
-}
-
-fn read_exact_at(file: &mut File, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+fn read_exact_at(file: &mut File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; len];
     file.seek(SeekFrom::Start(offset))?;
     let mut read = 0;
@@ -297,13 +291,13 @@ fn read_exact_at(file: &mut File, offset: u64, len: usize) -> std::io::Result<Ve
 }
 
 pub struct Execs {
-    hub: Arc<Hub>,
+    hub: Arc<hub::Hub>,
     paths: Paths,
-    processes: Mutex<HashMap<ExecId, Arc<ExecProcess>>>,
+    processes: Mutex<HashMap<ExecId, Arc<process::ExecProcess>>>,
 }
 
 impl Execs {
-    pub fn new(hub: Arc<Hub>, paths: Paths) -> Self {
+    pub fn new(hub: Arc<hub::Hub>, paths: Paths) -> Self {
         Self {
             hub,
             paths,
@@ -313,10 +307,10 @@ impl Execs {
 
     pub async fn call(self: &Arc<Self>, op: &str, args: Value) -> OpResult {
         match op {
-            "start" => Ok(json!(self.start(parse(args)?)?)),
-            "wait" => Ok(json!(self.wait(parse(args)?).await?)),
-            "read" => Ok(json!(self.read(parse(args)?)?)),
-            "stop" => Ok(json!(self.stop(&ExecId(text(&args, "exec_id")?))?)),
+            "start" => Ok(json!(self.start(args::parse(args)?)?)),
+            "wait" => Ok(json!(self.wait(args::parse(args)?).await?)),
+            "read" => Ok(json!(self.read(args::parse(args)?)?)),
+            "stop" => Ok(json!(self.stop(&ExecId(args::text(&args, "exec_id")?))?)),
             "list" => Ok(self.list()),
             _ => Err(PluginError::new(format!("unknown operation: exec.{op}"))),
         }
@@ -330,7 +324,7 @@ impl Execs {
             self.processes
                 .lock()
                 .unwrap()
-                .insert(id.clone(), Arc::new(ExecProcess::recovered(exec)));
+                .insert(id.clone(), Arc::new(process::ExecProcess::recovered(exec)));
             if running {
                 // The output pump stopped with the previous session process. Whether the command
                 // itself still runs is unknown, so the durable record ends here instead of pretending
@@ -340,7 +334,7 @@ impl Execs {
         }
     }
 
-    fn process(&self, id: &ExecId) -> OpResult<Arc<ExecProcess>> {
+    fn process(&self, id: &ExecId) -> OpResult<Arc<process::ExecProcess>> {
         self.processes
             .lock()
             .unwrap()
@@ -356,7 +350,7 @@ impl Execs {
         let session_id = self.hub.read(|s| s.meta.id.clone());
         let exec_id = ExecId::generate();
         let dir = self.paths.execs_dir(&session_id);
-        std::fs::create_dir_all(&dir).map_err(PluginError::from)?;
+        fs::create_dir_all(&dir).map_err(PluginError::from)?;
         let log_path = self.paths.exec_log_file(&session_id, &exec_id);
         let log = OpenOptions::new()
             .write(true)
@@ -415,7 +409,7 @@ impl Execs {
             started_at: now_ms(),
             finished_at: None,
         };
-        let mut process = ExecProcess::new(info.clone(), log);
+        let mut process = process::ExecProcess::new(info.clone(), log);
         process.group = pid as i32;
         let process = Arc::new(process);
         self.processes
@@ -437,7 +431,7 @@ impl Execs {
             let _ = gate.write_all(b"\n");
         }
 
-        let (done, finished) = std::sync::mpsc::channel();
+        let (done, finished) = mpsc::channel();
         for pipe in [
             child
                 .stdout
@@ -499,7 +493,7 @@ impl Execs {
         let mut version = process.version.subscribe();
         let prompt = self.hub.wait_for(|state| (!state.queue.is_empty()).then_some(()));
         tokio::pin!(prompt);
-        let timeout = tokio::time::sleep(Duration::from_millis(
+        let timeout = time::sleep(Duration::from_millis(
             params.timeout_ms.unwrap_or(DEFAULT_WAIT_MS),
         ));
         tokio::pin!(timeout);
@@ -531,7 +525,7 @@ impl Execs {
         let process = self.process(&params.exec_id)?;
         let info = process.info();
         let path = PathBuf::from(&info.log_path);
-        let total = std::fs::metadata(&path).map_or_else(
+        let total = fs::metadata(&path).map_or_else(
             |_| process.output_len(),
             |meta| meta.len().max(process.output_len()),
         );
@@ -622,7 +616,7 @@ impl Execs {
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            time::sleep(Duration::from_millis(100)).await;
         }
         tracing::warn!("some execs did not stop before the session ended");
     }
@@ -637,5 +631,16 @@ impl Execs {
             .collect();
         execs.sort_by_key(|exec| exec.started_at);
         json!(execs)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::parse_stat;
+
+    #[test]
+    fn linux_stat_parsing_handles_spaces_in_command_names() {
+        assert_eq!(parse_stat("123 (worker) Z 1 456 7"), Some(('Z', 456)));
+        assert_eq!(parse_stat("123 (odd name) S 1 456 7"), Some(('S', 456)));
     }
 }

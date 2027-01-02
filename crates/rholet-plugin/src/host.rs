@@ -1,26 +1,31 @@
-use crate::{
-    catalog::{Entry, PluginSpec},
-    error::{OpResult, PluginError},
-    modules::PluginModules,
-    ops::{self, resources::Resources},
-    transpile::transpile,
-};
+use crate::catalog;
+use crate::error;
+use crate::modules;
+use crate::ops;
+use crate::ops::resources;
+use crate::transpile;
 use futures_util::{FutureExt, future::BoxFuture};
-use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Function, Module, Object, Promise, Runtime};
+use rquickjs::{
+    CatchResultExt, CaughtError, Context, Ctx, Function, Module, Object, Promise, Runtime, function::IntoArgs,
+};
 use serde_json::{Value, json};
 use std::{
     any::Any,
     cell::{Cell, RefCell},
     collections::HashMap,
-    panic::AssertUnwindSafe,
+    fs, io,
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
 use tokio::{
+    runtime::Builder,
     sync::{mpsc, oneshot},
     task::{AbortHandle, LocalSet, spawn_local},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +34,7 @@ const ABORT_GRACE: Duration = Duration::from_secs(3);
 const JS_STACK: usize = 1024 * 1024;
 const THREAD_STACK: usize = 4 * JS_STACK;
 
-fn panic_error(payload: Box<dyn Any + Send>) -> PluginError {
+fn panic_error(payload: Box<dyn Any + Send>) -> error::PluginError {
     let detail = if let Some(message) = payload.downcast_ref::<&str>() {
         *message
     } else if let Some(message) = payload.downcast_ref::<String>() {
@@ -37,7 +42,7 @@ fn panic_error(payload: Box<dyn Any + Send>) -> PluginError {
     } else {
         "unknown panic"
     };
-    PluginError {
+    error::PluginError {
         name: "PanicError".into(),
         message: format!("the plugin runtime panicked: {detail}"),
         retryable: false,
@@ -45,8 +50,8 @@ fn panic_error(payload: Box<dyn Any + Send>) -> PluginError {
 }
 
 pub trait HostOps: Send + Sync + 'static {
-    fn call(self: Arc<Self>, plugin: String, op: String, args: Value) -> BoxFuture<'static, OpResult>;
-    fn call_sync(&self, plugin: &str, op: &str, args: Value) -> OpResult;
+    fn call(self: Arc<Self>, plugin: String, op: String, args: Value) -> BoxFuture<'static, error::OpResult>;
+    fn call_sync(&self, plugin: &str, op: &str, args: Value) -> error::OpResult;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,9 +62,9 @@ pub struct Limits {
 
 enum Command {
     Load {
-        spec: Box<PluginSpec>,
+        spec: Box<catalog::PluginSpec>,
         info: Value,
-        reply: oneshot::Sender<OpResult<()>>,
+        reply: oneshot::Sender<error::OpResult<()>>,
     },
     Unload {
         name: String,
@@ -70,7 +75,7 @@ enum Command {
         handler: u32,
         args: String,
         cancel: CancellationToken,
-        reply: oneshot::Sender<OpResult>,
+        reply: oneshot::Sender<error::OpResult>,
     },
 }
 
@@ -80,13 +85,13 @@ pub struct PluginHost {
 }
 
 impl PluginHost {
-    pub fn spawn(cwd: PathBuf, limits: Limits, ops: Arc<dyn HostOps>) -> std::io::Result<Self> {
+    pub fn spawn(cwd: PathBuf, limits: Limits, ops: Arc<dyn HostOps>) -> io::Result<Self> {
         let (commands, mut inbox) = mpsc::unbounded_channel();
-        std::thread::Builder::new()
+        thread::Builder::new()
             .name("plugins".into())
             .stack_size(THREAD_STACK)
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                let runtime = Builder::new_current_thread().enable_all().build();
                 let runtime = runtime.expect("the plugin thread needs a runtime");
                 LocalSet::new().block_on(&runtime, async move {
                     let engine = Rc::new(Engine::new(cwd, limits, ops));
@@ -98,14 +103,14 @@ impl PluginHost {
         Ok(Self { commands })
     }
 
-    async fn send<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> OpResult<T> {
-        let gone = || PluginError::new("the plugin thread has stopped");
+    async fn send<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> error::OpResult<T> {
+        let gone = || error::PluginError::new("the plugin thread has stopped");
         let (reply, answer) = oneshot::channel();
         self.commands.send(command(reply)).map_err(|_| gone())?;
         answer.await.map_err(|_| gone())
     }
 
-    pub async fn load(&self, spec: PluginSpec, info: Value) -> OpResult<()> {
+    pub async fn load(&self, spec: catalog::PluginSpec, info: Value) -> error::OpResult<()> {
         self.send(|reply| Command::Load {
             spec: Box::new(spec),
             info,
@@ -114,7 +119,7 @@ impl PluginHost {
         .await?
     }
 
-    pub async fn unload(&self, name: &str) -> OpResult<()> {
+    pub async fn unload(&self, name: &str) -> error::OpResult<()> {
         self.send(|reply| Command::Unload {
             name: name.into(),
             reply,
@@ -128,7 +133,7 @@ impl PluginHost {
         handler: u32,
         args: Value,
         cancel: CancellationToken,
-    ) -> OpResult {
+    ) -> error::OpResult {
         self.invoke_serialized(plugin, handler, args.to_string(), cancel)
             .await
     }
@@ -139,7 +144,7 @@ impl PluginHost {
         handler: u32,
         args: String,
         cancel: CancellationToken,
-    ) -> OpResult {
+    ) -> error::OpResult {
         self.send(|reply| Command::Invoke {
             plugin: plugin.into(),
             handler,
@@ -165,13 +170,13 @@ struct Instance {
     name: String,
     context: Context,
     next_call: Cell<u32>,
-    calls: RefCell<HashMap<u32, oneshot::Sender<OpResult>>>,
+    calls: RefCell<HashMap<u32, oneshot::Sender<error::OpResult>>>,
     ops: RefCell<HashMap<u32, AbortHandle>>,
-    resources: Resources,
+    resources: resources::Resources,
 }
 
 impl Instance {
-    fn fail_calls(&self, error: &PluginError) {
+    fn fail_calls(&self, error: &error::PluginError) {
         for (_, reply) in self.calls.borrow_mut().drain() {
             let _ = reply.send(Err(error.clone()));
         }
@@ -189,7 +194,7 @@ impl Engine {
         let runtime = Runtime::new().expect("QuickJS starts");
         runtime.set_memory_limit(limits.memory);
         runtime.set_max_stack_size(JS_STACK);
-        runtime.set_loader(PluginModules, PluginModules);
+        runtime.set_loader(modules::PluginModules, modules::PluginModules);
         let entered = Rc::new(Cell::new(Instant::now()));
         let interrupted = Rc::new(Cell::new(false));
         runtime.set_interrupt_handler(Some(Box::new({
@@ -235,7 +240,7 @@ impl Engine {
                 let instance = self.plugins.borrow().get(&plugin).cloned();
                 let _ = reply.send(match instance {
                     Some(instance) => self.invoke(&instance, handler, args, cancel).await,
-                    None => Err(PluginError::new(format!("plugin {plugin} is not loaded"))),
+                    None => Err(error::PluginError::new(format!("plugin {plugin} is not loaded"))),
                 });
             }
         }
@@ -255,7 +260,7 @@ impl Engine {
             result
         });
         if self.interrupted.get() {
-            let error = PluginError::new(format!(
+            let error = error::PluginError::new(format!(
                 "plugin {} was interrupted after running for {}s without yielding",
                 instance.name,
                 self.busy.as_secs_f32()
@@ -273,28 +278,28 @@ impl Engine {
             return;
         }
         let reason = error.as_exception().and_then(|e| e.message()).unwrap_or_default();
-        let error = PluginError::new(format!("plugin {} was stopped: {reason}", instance.name));
+        let error = error::PluginError::new(format!("plugin {} was stopped: {reason}", instance.name));
         tracing::error!("{error}");
         instance.fail_calls(&error);
     }
 
-    async fn load(self: &Rc<Self>, spec: PluginSpec, info: Value) -> OpResult<()> {
+    async fn load(self: &Rc<Self>, spec: catalog::PluginSpec, info: Value) -> error::OpResult<()> {
         let name = spec.manifest.name.clone();
         let (path, source) = match &spec.entry {
-            Entry::Embedded(code) => (
+            catalog::Entry::Embedded(code) => (
                 PathBuf::from(format!("/builtin/{name}/index.ts")),
                 code.to_string(),
             ),
-            Entry::File(path) => (path.clone(), std::fs::read_to_string(path)?),
+            catalog::Entry::File(path) => (path.clone(), fs::read_to_string(path)?),
         };
-        let code = transpile(&path, &source).map_err(PluginError::new)?;
+        let code = transpile::transpile(&path, &source).map_err(error::PluginError::new)?;
         let instance = Rc::new(Instance {
             name: name.clone(),
-            context: Context::full(&self.runtime).map_err(PluginError::new)?,
+            context: Context::full(&self.runtime).map_err(error::PluginError::new)?,
             next_call: Cell::new(1),
             calls: Default::default(),
             ops: Default::default(),
-            resources: Resources::new(self.cwd.clone()),
+            resources: resources::Resources::new(self.cwd.clone()),
         });
         let (reply, loaded) = oneshot::channel();
         instance.calls.borrow_mut().insert(0, reply);
@@ -302,12 +307,12 @@ impl Engine {
             self.install(&ctx, &instance)
                 .and_then(|()| evaluate(&ctx, &path, code, info))
                 .catch(&ctx)
-                .map_err(PluginError::new)
+                .map_err(error::PluginError::new)
         })?;
         self.plugins.borrow_mut().insert(name.clone(), instance);
         let result = loaded
             .await
-            .unwrap_or_else(|_| Err(PluginError::new("the plugin was unloaded")));
+            .unwrap_or_else(|_| Err(error::PluginError::new("the plugin was unloaded")));
         if result.is_err() {
             self.plugins.borrow_mut().remove(&name);
         }
@@ -333,12 +338,12 @@ impl Engine {
             Function::new(ctx.clone(), move |name: String, args: String| {
                 let result = match (engine.upgrade(), plugin.upgrade()) {
                     (Some(engine), Some(plugin)) => serde_json::from_str(&args)
-                        .map_err(PluginError::from)
+                        .map_err(error::PluginError::from)
                         .and_then(|args| match name.as_str() {
                             "resource.close" => plugin.resources.close(args),
                             _ => engine.ops.call_sync(&plugin.name, &name, args),
                         }),
-                    _ => Err(PluginError::aborted()),
+                    _ => Err(error::PluginError::aborted()),
                 };
                 match result {
                     Ok(value) => json!({"ok": value}),
@@ -403,9 +408,9 @@ impl Engine {
 
     fn call_bridge<A>(&self, instance: &Instance, function: &str, args: A)
     where
-        A: for<'js> rquickjs::function::IntoArgs<'js>,
+        A: for<'js> IntoArgs<'js>,
     {
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
             self.enter(instance, |ctx| {
                 let result = ctx
                     .globals()
@@ -432,23 +437,23 @@ impl Engine {
         handler: u32,
         args: String,
         cancel: CancellationToken,
-    ) -> OpResult {
+    ) -> error::OpResult {
         let id = instance.next_call.get();
         instance.next_call.set(id + 1);
         let (reply, mut answer) = oneshot::channel();
         instance.calls.borrow_mut().insert(id, reply);
         self.call_bridge(instance, "invoke", (id, handler, args));
-        let gone = |_| PluginError::new(format!("plugin {} was unloaded", instance.name));
+        let gone = |_| error::PluginError::new(format!("plugin {} was unloaded", instance.name));
         tokio::select! {
             biased;
             result = &mut answer => return result.map_err(gone)?,
             () = cancel.cancelled() => self.call_bridge(instance, "abort", (id,)),
         }
-        match tokio::time::timeout(ABORT_GRACE, answer).await {
+        match time::timeout(ABORT_GRACE, answer).await {
             Ok(result) => result.map_err(gone)?,
             Err(_) => {
                 instance.calls.borrow_mut().remove(&id);
-                Err(PluginError::aborted())
+                Err(error::PluginError::aborted())
             }
         }
     }
@@ -463,9 +468,9 @@ fn evaluate(ctx: &Ctx<'_>, path: &Path, code: String, info: Value) -> rquickjs::
         .call((evaluated, module.namespace()?, info.to_string()))
 }
 
-fn decode(ok: bool, body: &str) -> OpResult {
+fn decode(ok: bool, body: &str) -> error::OpResult {
     match ok {
         true => Ok(serde_json::from_str(body)?),
-        false => Err(serde_json::from_str(body).unwrap_or_else(|_| PluginError::new(body))),
+        false => Err(serde_json::from_str(body).unwrap_or_else(|_| error::PluginError::new(body))),
     }
 }

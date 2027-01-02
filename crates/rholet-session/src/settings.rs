@@ -1,4 +1,4 @@
-use crate::hub::Hub;
+use crate::hub;
 use rholet_protocol::{ErrorObject, Event, RpcResult, method::UpdateParams};
 use rholet_store::{Config, Index, Paths, config::find_project};
 use std::path::Path;
@@ -16,7 +16,7 @@ pub fn load_config(paths: &Paths, cwd: &Path) -> anyhow::Result<(Config, Option<
     ))
 }
 
-pub fn update(hub: &Hub, UpdateParams { title, model, effort }: UpdateParams) -> RpcResult<()> {
+pub fn update(hub: &hub::Hub, UpdateParams { title, model, effort }: UpdateParams) -> RpcResult<()> {
     if model.as_deref().is_some_and(|m| {
         !m.split_once('/')
             .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
@@ -52,7 +52,7 @@ pub fn update(hub: &Hub, UpdateParams { title, model, effort }: UpdateParams) ->
     Ok(())
 }
 
-pub fn apply_config_defaults(hub: &Hub, config: &Config) -> Result<(), String> {
+pub fn apply_config_defaults(hub: &hub::Hub, config: &Config) -> Result<(), String> {
     fn default_update(
         current: &Option<String>,
         from_config: Option<bool>,

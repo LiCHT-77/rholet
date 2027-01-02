@@ -1,4 +1,4 @@
-use crate::store::{Session, Tokens};
+use crate::store;
 use anyhow::{Context, Result, ensure};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use reqwest::{RequestBuilder, Response};
@@ -6,6 +6,7 @@ use rholet_protocol::now_ms;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{error::Error, sync::LazyLock, time::Duration};
+use tokio::time;
 
 const REVOKE_ATTEMPTS: u32 = 3;
 
@@ -128,18 +129,22 @@ pub struct Grant {
 }
 
 impl Grant {
-    pub fn into_session(self, required_scope: Option<&str>, previous_refresh_token: Option<&str>) -> Session {
+    pub fn into_session(
+        self,
+        required_scope: Option<&str>,
+        previous_refresh_token: Option<&str>,
+    ) -> store::Session {
         let covered = required_scope.is_none_or(|required| {
             self.scope
                 .is_none_or(|scope| scope.split_whitespace().any(|s| s == required))
         });
         match self.refresh_token.or(previous_refresh_token.map(str::to_owned)) {
-            Some(refresh_token) if covered => Session::SignedIn(Tokens {
+            Some(refresh_token) if covered => store::Session::SignedIn(store::Tokens {
                 access_token: self.access_token,
                 refresh_token,
                 expires_at: now_ms() + self.expires_in * 1000,
             }),
-            _ => Session::ScopeDeclined,
+            _ => store::Session::ScopeDeclined,
         }
     }
 }
@@ -164,7 +169,7 @@ pub async fn revoke(issuer: &str, client_id: &str, refresh_token: &str) -> Resul
         };
         match revoked.await {
             Err(failure) if failure.retryable && attempt < REVOKE_ATTEMPTS => {
-                tokio::time::sleep(Duration::from_millis(500) * attempt).await;
+                time::sleep(Duration::from_millis(500) * attempt).await;
                 attempt += 1;
             }
             result => return result,

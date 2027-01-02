@@ -1,8 +1,6 @@
-use super::{
-    resources::{Resources, Rid, parse},
-    utf8::Utf8Stream,
-};
-use crate::error::{OpResult, PluginError};
+use crate::error;
+use crate::ops::resources;
+use crate::ops::utf8;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, error::Error, rc::Rc, sync::LazyLock, time::Duration};
@@ -39,15 +37,15 @@ fn explain_client_failure(e: &reqwest::Error) -> String {
     format!("cannot initialize the HTTP client: {detail}.{advice}")
 }
 
-fn client() -> Result<&'static reqwest::Client, PluginError> {
-    CLIENT.as_ref().map_err(|message| PluginError {
+fn client() -> Result<&'static reqwest::Client, error::PluginError> {
+    CLIENT.as_ref().map_err(|message| error::PluginError {
         name: "NetworkError".into(),
         message: message.clone(),
         retryable: false,
     })
 }
 
-pub struct Body(Mutex<(reqwest::Response, Utf8Stream)>);
+pub struct Body(Mutex<(reqwest::Response, utf8::Utf8Stream)>);
 
 #[derive(Deserialize)]
 struct Request {
@@ -58,22 +56,22 @@ struct Request {
     timeout_ms: Option<u64>,
 }
 
-fn failure(e: reqwest::Error) -> PluginError {
+fn failure(e: reqwest::Error) -> error::PluginError {
     let message = chain(&e);
-    PluginError {
+    error::PluginError {
         name: "NetworkError".into(),
         message,
         retryable: !(e.is_builder() || e.is_redirect()),
     }
 }
 
-pub async fn request(resources: &Resources, args: Value) -> OpResult {
-    let args: Request = parse(args)?;
+pub async fn request(resources: &resources::Resources, args: Value) -> error::OpResult {
+    let args: Request = resources::parse(args)?;
     let method = args
         .method
         .to_uppercase()
         .parse::<reqwest::Method>()
-        .map_err(PluginError::new)?;
+        .map_err(error::PluginError::new)?;
     let mut request = client()?.request(method, &args.url);
     for (name, value) in &args.headers {
         request = request.header(name, value);
@@ -91,12 +89,15 @@ pub async fn request(resources: &Resources, args: Value) -> OpResult {
         .iter()
         .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
         .collect();
-    let rid = resources.insert(Body(Mutex::new((response, Utf8Stream::default()))));
+    let rid = resources.insert(Body(Mutex::new((response, utf8::Utf8Stream::default()))));
     Ok(json!({"status": status, "headers": headers, "rid": rid}))
 }
 
-pub async fn read(resources: &Resources, args: Value) -> OpResult {
-    let body: Rc<Body> = resources.get(parse::<Rid>(args)?.rid, "the response body is closed")?;
+pub async fn read(resources: &resources::Resources, args: Value) -> error::OpResult {
+    let body: Rc<Body> = resources.get(
+        resources::parse::<resources::Rid>(args)?.rid,
+        "the response body is closed",
+    )?;
     let (response, utf8) = &mut *body.0.lock().await;
     loop {
         let (text, done) = match response.chunk().await.map_err(failure)? {

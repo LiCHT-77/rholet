@@ -4,13 +4,13 @@ mod process;
 pub mod resources;
 mod utf8;
 
-use crate::error::OpResult;
-use resources::{Resources, parse};
+use crate::error;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
+use tokio::time;
 
-pub async fn call(resources: &Resources, op: &str, args: Value) -> Result<OpResult, Value> {
+pub async fn call(resources: &resources::Resources, op: &str, args: Value) -> Result<error::OpResult, Value> {
     Ok(match op {
         "timer.sleep" => sleep(args).await,
         "http.request" => http::request(resources, args).await,
@@ -25,12 +25,12 @@ pub async fn call(resources: &Resources, op: &str, args: Value) -> Result<OpResu
     })
 }
 
-async fn sleep(args: Value) -> OpResult {
+async fn sleep(args: Value) -> error::OpResult {
     #[derive(Deserialize)]
     struct Args {
         ms: f64,
     }
-    let ms = parse::<Args>(args)?.ms.clamp(0.0, u32::MAX as f64);
-    tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+    let ms = resources::parse::<Args>(args)?.ms.clamp(0.0, u32::MAX as f64);
+    time::sleep(Duration::from_millis(ms as u64)).await;
     Ok(Value::Null)
 }

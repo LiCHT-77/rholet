@@ -1,10 +1,25 @@
 mod common;
 
-use base64::prelude::*;
-use common::{mcp::*, *};
+use base64::{
+    Engine,
+    prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD},
+};
+use common::{
+    Client, Home, eventually, kill,
+    mcp::{Answer, Ask, Stub, not_found, page, text, tool},
+    merge_json,
+};
 use rholet_protocol::{Elicitation, ElicitationMode, Event};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::HashMap,
+    fs,
+    net::TcpListener,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 
 async fn home(servers: Value) -> Home {
     let home = Home::new("").await;
@@ -128,7 +143,7 @@ fn guarded(ask: &Ask, url: &str, answer: impl Fn(&Ask) -> Answer) -> Answer {
 /// What the browser does after the user agreed on the page of the authorization server.
 async fn browse(url: &str, issuer: &str) -> reqwest::Response {
     let page = reqwest::Url::parse(url).unwrap();
-    let query: std::collections::HashMap<_, _> = page.query_pairs().into_owned().collect();
+    let query: HashMap<_, _> = page.query_pairs().into_owned().collect();
     assert_eq!(query["code_challenge_method"], "S256");
     assert_eq!(query["scope"], "read");
     assert_eq!(query["resource"], format!("{issuer}/mcp"));
@@ -151,7 +166,7 @@ async fn a_sign_in_without_a_known_client_registers_none() {
             "does not support auth.client_metadata_url",
         ),
     ] {
-        let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let base = Arc::new(OnceLock::<String>::new());
         let own = base.clone();
         let stub = Stub::start(move |ask| {
             let mut answer = guarded(ask, own.get().unwrap(), |_| not_found());
@@ -181,7 +196,7 @@ async fn a_sign_in_without_a_known_client_registers_none() {
 
 #[tokio::test]
 async fn signing_in_opens_a_server_until_the_user_signs_out() {
-    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base = Arc::new(OnceLock::<String>::new());
     let own = base.clone();
     let stub = Stub::start(move |ask| {
         guarded(ask, own.get().unwrap(), |ask| match ask.rpc() {
@@ -241,12 +256,11 @@ async fn signing_in_opens_a_server_until_the_user_signs_out() {
 
 /// Exchanges the token of a signed-in user for a grant to use the server at `resource`.
 fn identity_provider(ask: &Ask, url: &str, resource: &str) -> Answer {
-    let form: std::collections::HashMap<String, String> =
-        reqwest::Url::parse(&format!("{url}/?{}", ask.text))
-            .unwrap()
-            .query_pairs()
-            .into_owned()
-            .collect();
+    let form: HashMap<String, String> = reqwest::Url::parse(&format!("{url}/?{}", ask.text))
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
     match ask.path.split('?').next().unwrap() {
         "/.well-known/oauth-authorization-server" => page(json!({
             "issuer": url,
@@ -293,7 +307,7 @@ async fn a_sign_in_at_the_identity_provider_opens_the_servers_it_covers() {
         _ => not_found(),
     })
     .await;
-    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base = Arc::new(OnceLock::<String>::new());
     let (own, resource) = (base.clone(), stub.url.clone());
     let idp = Stub::start(move |ask| identity_provider(ask, own.get().unwrap(), &resource)).await;
     base.set(idp.url.clone()).unwrap();
@@ -320,7 +334,7 @@ async fn a_sign_in_at_the_identity_provider_opens_the_servers_it_covers() {
     answer_user(&client, &elicitation, json!({"action": "accept"})).await;
     let sign_in = reqwest::Url::parse(url).unwrap();
     assert!(url.starts_with(&format!("{}/authorize", idp.url)), "{url}");
-    let query: std::collections::HashMap<_, _> = sign_in.query_pairs().into_owned().collect();
+    let query: HashMap<_, _> = sign_in.query_pairs().into_owned().collect();
     assert_eq!(query["client_id"], "at-idp");
     assert_eq!(query["scope"], "openid offline_access");
     let back = reqwest::Url::parse_with_params(
@@ -367,7 +381,7 @@ async fn configured_headers_do_not_follow_a_redirect_to_another_origin() {
 }
 
 fn guarded_stub(answer: fn(&Ask) -> Answer) -> impl Future<Output = Stub> {
-    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base = Arc::new(OnceLock::<String>::new());
     let own = base.clone();
     async move {
         let stub = Stub::start(move |ask| guarded(ask, own.get().unwrap(), answer)).await;
@@ -380,7 +394,7 @@ fn guarded_stub(answer: fn(&Ask) -> Answer) -> impl Future<Output = Stub> {
 async fn a_sign_in_ends_only_with_its_own_answer_and_frees_its_port_when_declined() {
     let stub = guarded_stub(|_| not_found()).await;
     let port = {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
         free.local_addr().unwrap().port()
     };
     let auth = json!({"client_id": "rholet", "redirect_port": port});
@@ -420,7 +434,7 @@ async fn a_sign_in_ends_only_with_its_own_answer_and_frees_its_port_when_decline
 
 #[tokio::test]
 async fn scopes_that_only_the_authorization_server_lists_are_not_requested() {
-    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base = Arc::new(OnceLock::<String>::new());
     let own = base.clone();
     let stub = Stub::start(move |ask| {
         let mut answer = guarded(ask, own.get().unwrap(), |_| not_found());
@@ -474,7 +488,7 @@ async fn a_deny_rule_and_configured_transport_headers_keep_working() {
 
 #[tokio::test]
 async fn a_collision_that_appears_later_does_not_steal_a_denied_tool_name() {
-    let version = std::sync::Arc::new(AtomicUsize::new(1));
+    let version = Arc::new(AtomicUsize::new(1));
     let current = version.clone();
     let stub = Stub::modern(json!({"tools": {"listChanged": true}}), move |ask| {
         match ask.rpc() {
@@ -579,7 +593,7 @@ async fn colliding_names_from_two_servers_keep_their_own_targets() {
 
 #[tokio::test]
 async fn an_unreachable_server_is_reported_with_the_reason() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = closed.local_addr().unwrap();
     drop(closed);
     let home = home(json!({"stub": {"url": format!("http://{address}/mcp")}})).await;
@@ -687,7 +701,7 @@ async fn prompts_become_commands_that_ask_for_what_is_missing() {
 
 #[tokio::test]
 async fn a_failed_prompt_list_after_reconnect_removes_the_old_commands() {
-    let failing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing = Arc::new(AtomicBool::new(false));
     let failed = failing.clone();
     let stub = Stub::modern(json!({"prompts": {}}), move |ask| match ask.rpc() {
         "prompts/list" if failed.load(Ordering::SeqCst) => {
@@ -767,7 +781,7 @@ async fn resources_are_read_and_a_change_is_reported_before_the_next_step() {
 
 #[tokio::test]
 async fn a_changed_tool_list_replaces_the_tools() {
-    let version = std::sync::Arc::new(AtomicUsize::new(1));
+    let version = Arc::new(AtomicUsize::new(1));
     let current = version.clone();
     let stub = Stub::modern(json!({"tools": {"listChanged": true}}), move |ask| {
         match ask.rpc() {
@@ -864,7 +878,7 @@ done"#;
 #[tokio::test]
 async fn a_server_may_ask_during_a_call_and_is_started_again_when_it_exits() {
     let home = home(json!({"local": {"command": "sh", "args": ["../server.sh"]}})).await;
-    std::fs::write(home.path("server.sh"), STDIO_SERVER.replace("FORM", FORM)).unwrap();
+    fs::write(home.path("server.sh"), STDIO_SERVER.replace("FORM", FORM)).unwrap();
     let mut client = home.session().await;
     for _ in 0..2 {
         client.prompt("call mcp__local__ask {}").await;
@@ -1007,7 +1021,7 @@ async fn cancelling_a_turn_cancels_its_task() {
 
 #[tokio::test]
 async fn a_task_survives_a_crash_of_the_session() {
-    let finished = std::sync::Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
     let state = finished.clone();
     let stub = Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
         "tools/list" => json!({"tools": [tool("build")]}).into(),
@@ -1042,7 +1056,7 @@ async fn a_task_survives_a_crash_of_the_session() {
 
 #[tokio::test]
 async fn tasks_of_two_servers_with_one_id_both_survive_a_crash_and_keep_their_images() {
-    let finished = std::sync::Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
     let serve = |name: &'static str| {
         let state = finished.clone();
         Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
@@ -1093,7 +1107,7 @@ async fn tasks_of_two_servers_with_one_id_both_survive_a_crash_and_keep_their_im
 
 #[tokio::test]
 async fn a_finished_task_is_kept_until_its_result_is_stored() {
-    let completions = std::sync::Arc::new(AtomicUsize::new(0));
+    let completions = Arc::new(AtomicUsize::new(0));
     let served = completions.clone();
     let stub = Stub::modern(tasks_capability(), move |ask| match ask.rpc() {
         "tools/list" => json!({"tools": [tool("build")]}).into(),

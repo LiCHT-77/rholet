@@ -1,9 +1,7 @@
 //! What models produce while they answer.
 
-use crate::{
-    hub::Hub,
-    telemetry::{Attributes, Span, attrs},
-};
+use crate::hub;
+use crate::telemetry;
 use rholet_plugin::{OpResult, PluginError};
 use rholet_protocol::{Block, CallId, ChatMessage, DeltaKind, Event, Usage};
 use serde::Deserialize;
@@ -52,14 +50,14 @@ pub struct Stream {
 }
 
 pub struct ModelTelemetry {
-    pub span: Span,
+    pub span: telemetry::Span,
     pub first_chunk_ms: Option<f64>,
     pub response_id: Option<String>,
-    pub metrics: Attributes,
+    pub metrics: telemetry::Attributes,
 }
 
 pub struct Streams {
-    hub: Arc<Hub>,
+    hub: Arc<hub::Hub>,
     open: Mutex<HashMap<u32, Stream>>,
 }
 
@@ -81,7 +79,7 @@ impl Drop for OpenStream<'_> {
 }
 
 impl Streams {
-    pub fn new(hub: Arc<Hub>) -> Self {
+    pub fn new(hub: Arc<hub::Hub>) -> Self {
         Self {
             hub,
             open: Default::default(),
@@ -104,7 +102,7 @@ impl Streams {
             stream
                 .telemetry
                 .span
-                .add_event("rholet.ai.first_chunk", attrs(json!({})));
+                .add_event("rholet.ai.first_chunk", telemetry::attrs(json!({})));
         }
         if let StreamEvent::Response { id } = event {
             stream.telemetry.response_id = Some(id);
