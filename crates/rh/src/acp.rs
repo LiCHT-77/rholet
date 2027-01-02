@@ -6,7 +6,7 @@ use agent_client_protocol::{
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, Notification, RpcClient, SessionConnection};
 use rholet_protocol::{
-    Approval, Block, CallId, ChatMessage, Decision, DeltaKind, Elicitation, ElicitationAction,
+    Approval, Block, CallId, ChatMessage, Decision, DeltaKind, Elicitation, ElicitationAction, ElicitationId,
     ElicitationMode, ErrorObject, Event, EventEnvelope, HistoryPage, Notice, NoticeLevel, Role, SessionState,
     SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
     method::{self, CommandInfo, notification, session},
@@ -525,18 +525,7 @@ impl Bridge {
             rpc_call(&handle.rpc, session::WAIT, method::WaitParams { prompt_id }, id).await?;
         let snapshot: Snapshot = rpc_call(&handle.rpc, session::GET, json!({}), id).await?;
         wait_for_seq(&handle, snapshot.seq).await;
-        match wait.outcome {
-            Some(TurnOutcome::Completed) => Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
-            Some(TurnOutcome::Cancelled) => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
-            Some(TurnOutcome::Incomplete { reason }) => match reason.as_str() {
-                "max_tokens" => Ok(acp::PromptResponse::new(acp::StopReason::MaxTokens)),
-                "max_steps" => Ok(acp::PromptResponse::new(acp::StopReason::MaxTurnRequests)),
-                _ => Err(internal(format!("the turn is incomplete: {reason}"))),
-            },
-            Some(TurnOutcome::Interrupted) => Err(internal("the turn was interrupted")),
-            Some(TurnOutcome::Failed { error }) => Err(internal(error)),
-            None => Err(internal("the turn ended without an outcome")),
-        }
+        stop_reason(wait.outcome).map(acp::PromptResponse::new)
     }
 
     fn cancel_count(&self, id: &str) -> u64 {
@@ -1003,6 +992,31 @@ fn acp_action(action: acp::ElicitationAction) -> ElicitationAction {
     }
 }
 
+fn stop_reason(outcome: Option<TurnOutcome>) -> BridgeResult<acp::StopReason> {
+    match outcome {
+        Some(TurnOutcome::Completed) => Ok(acp::StopReason::EndTurn),
+        Some(TurnOutcome::Cancelled) => Ok(acp::StopReason::Cancelled),
+        Some(TurnOutcome::Incomplete { reason }) => match reason.as_str() {
+            "max_tokens" => Ok(acp::StopReason::MaxTokens),
+            "max_steps" => Ok(acp::StopReason::MaxTurnRequests),
+            _ => Err(internal(format!("the turn is incomplete: {reason}"))),
+        },
+        Some(TurnOutcome::Interrupted) => Err(internal("the turn was interrupted")),
+        Some(TurnOutcome::Failed { error }) => Err(internal(error)),
+        None => Err(internal("the turn ended without an outcome")),
+    }
+}
+
+async fn cancel_elicitation(rpc: &RpcClient, elicitation_id: ElicitationId) {
+    let params = method::ElicitationParams {
+        elicitation_id,
+        action: ElicitationAction::Cancel,
+    };
+    if let Ok(params) = serde_json::to_value(params) {
+        let _: Result<Value, ErrorObject> = rpc.call(session::ELICITATION_RESPOND, params).await;
+    }
+}
+
 fn spawn_elicitation(
     connection: v1::ConnectionTo<Client>,
     session_id: String,
@@ -1022,12 +1036,7 @@ fn spawn_elicitation(
                 Role::Assistant,
                 &format!("{reason}, so the request was cancelled"),
             );
-            if let Ok(params) = serde_json::to_value(method::ElicitationParams {
-                elicitation_id: elicitation.id,
-                action: ElicitationAction::Cancel,
-            }) {
-                let _: Result<Value, ErrorObject> = rpc.call(session::ELICITATION_RESPOND, params).await;
-            }
+            cancel_elicitation(&rpc, elicitation.id).await;
             return;
         };
 
@@ -1064,12 +1073,7 @@ fn spawn_elicitation(
                 Err(_) => return,
             }
         }
-        if let Ok(params) = serde_json::to_value(method::ElicitationParams {
-            elicitation_id: elicitation.id,
-            action: ElicitationAction::Cancel,
-        }) {
-            let _: Result<Value, ErrorObject> = rpc.call(session::ELICITATION_RESPOND, params).await;
-        }
+        cancel_elicitation(&rpc, elicitation.id).await;
     });
 }
 

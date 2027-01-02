@@ -335,10 +335,7 @@ impl App {
             connection::Message::Event(event) => self.on_event(&event),
             connection::Message::History { generation, page } => self.on_history(generation, *page),
             connection::Message::HistoryFailed { generation, error } => {
-                if generation == self.history_generation {
-                    self.history_loading = false;
-                    self.say(NoticeLevel::Error, error);
-                }
+                self.on_history_failed(generation, error);
             }
             connection::Message::Disconnected(reason) => self.link = Link::Down(reason),
             connection::Message::Stopped => self.link = Link::Stopped,
@@ -361,6 +358,13 @@ impl App {
             connection::Message::Error(text) => self.say(NoticeLevel::Error, text),
         }
         self.follow_requests();
+    }
+
+    fn on_history_failed(&mut self, generation: u64, error: String) {
+        if generation == self.history_generation {
+            self.history_loading = false;
+            self.say(NoticeLevel::Error, error);
+        }
     }
 
     fn on_snapshot(&mut self, snapshot: Snapshot, rpc: RpcClient) {

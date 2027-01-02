@@ -636,7 +636,8 @@ fn finish_turn(telemetry: telemetry::Span, outcome: &TurnOutcome, journal_error:
     telemetry.finish(end, status);
 }
 
-fn finish_model(mut telemetry: streams::ModelTelemetry, message: &ChatMessage, error: Option<&PluginError>) {
+/// Records the shape of each block, but none of its content.
+fn record_blocks(span: &mut telemetry::Span, message: &ChatMessage) {
     for (index, block) in message.blocks.iter().enumerate() {
         let (kind, chars, tool) = match block {
             Block::Text { text } => ("text", telemetry::utf16_len(text), None),
@@ -656,9 +657,12 @@ fn finish_model(mut telemetry: streams::ModelTelemetry, message: &ChatMessage, e
         if let Some(tool) = tool {
             event.insert("tool".into(), tool.into());
         }
-        telemetry.span.add_event("rholet.ai.block", event);
+        span.add_event("rholet.ai.block", event);
     }
+}
 
+fn finish_model(mut telemetry: streams::ModelTelemetry, message: &ChatMessage, error: Option<&PluginError>) {
+    record_blocks(&mut telemetry.span, message);
     let stop = normalized_stop(message, error);
     let mut end = telemetry::attrs(json!({"stop": stop}));
     if let Some(response_id) = &telemetry.response_id {

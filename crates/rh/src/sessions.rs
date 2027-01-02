@@ -1,7 +1,7 @@
 use crate::args;
 use crate::stdio;
 use anyhow::{Context, Result, bail, ensure};
-use rholet_client::{Endpoint, Live, SessionConnection, Update};
+use rholet_client::{Endpoint, Live, RpcClient, SessionConnection, Update};
 use rholet_protocol::{
     Approval, Block, HistoryPage, Role, SessionId, SessionStatus, Snapshot, ToolStatus, TurnOutcome,
     method::{
@@ -168,37 +168,34 @@ pub async fn send_and_report(
     exit_code(outcome)
 }
 
-pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<()> {
-    let session = endpoint.connect().await?.attach(session).await?;
-    let snapshot: Snapshot = session.rpc.call(methods::GET, Empty {}).await?;
-    let mut state = snapshot.state;
-    let mut has_history = snapshot.has_history;
-    let mut before = snapshot.history_before;
-    while has_history {
-        let page: HistoryPage = session
-            .rpc
+/// Adds the older messages that the session left out of the snapshot for its size.
+async fn with_history(rpc: &RpcClient, mut snapshot: Snapshot) -> Result<Snapshot> {
+    while snapshot.has_history {
+        let before = snapshot.history_before;
+        let page: HistoryPage = rpc
             .call(methods::HISTORY, HistoryParams { before, limit: None })
             .await?;
-        let mut messages = page.messages;
-        messages.extend(state.messages);
-        state.messages = messages;
+        let state = &mut snapshot.state;
+        state.messages.splice(0..0, page.messages);
         for run in page.tools {
             if !state.tools.iter().any(|existing| existing.call_id == run.call_id) {
                 state.tools.push(run);
             }
         }
-        has_history = page.has_more;
-        before = page.next_before;
+        snapshot.has_history = page.has_more;
+        snapshot.history_before = page.next_before;
     }
+    snapshot.history_before = None;
+    Ok(snapshot)
+}
+
+pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<()> {
+    let session = endpoint.connect().await?.attach(session).await?;
+    let snapshot = with_history(&session.rpc, session.rpc.call(methods::GET, Empty {}).await?).await?;
     if as_json {
-        return stdio::print(json!(Snapshot {
-            seq: snapshot.seq,
-            status: snapshot.status,
-            state,
-            has_history: false,
-            history_before: None,
-        }));
+        return stdio::print(json!(snapshot));
     }
+    let state = snapshot.state;
     for message in &state.messages {
         stdio::print(match message.role {
             Role::User => "## User\n",
