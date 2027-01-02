@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use aws_lc_rs::digest::{self, SHA256};
 use rholet_store::{Paths, paths::create_private_dir};
 use rmcp::transport::auth::{AuthError, CredentialRefreshGuard, CredentialStore, StoredCredentials};
+use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     fs::{self, OpenOptions},
@@ -11,9 +12,21 @@ use std::{
 };
 use tokio::task;
 
+#[derive(Serialize, Deserialize)]
+pub struct SavedSignIn {
+    #[serde(flatten)]
+    pub credentials: StoredCredentials,
+    /// The secret that the authorization server gave the client when it registered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+}
+
 /// The sign-in for one address, shared by all sessions of this user.
 #[derive(Clone)]
-pub struct CredentialFile(PathBuf);
+pub struct CredentialFile {
+    path: PathBuf,
+    client_secret: Option<String>,
+}
 
 fn failed(e: impl fmt::Display) -> AuthError {
     AuthError::InternalError(format!("cannot use the stored sign-in: {e}"))
@@ -24,11 +37,22 @@ impl CredentialFile {
         let key = format!("{address}\n{}", client_id.unwrap_or_default());
         let digest = digest::digest(&SHA256, key.as_bytes());
         let name: String = digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
-        Self(paths.state_dir.join("mcp").join(format!("{name}.json")))
+        Self {
+            path: paths.state_dir.join("mcp").join(format!("{name}.json")),
+            client_secret: None,
+        }
     }
 
-    pub fn read(&self) -> Result<Option<StoredCredentials>, AuthError> {
-        match fs::read(&self.0) {
+    /// Saves this secret of a registered client with every sign-in.
+    pub fn with_client_secret(self, client_secret: Option<String>) -> Self {
+        Self {
+            client_secret,
+            ..self
+        }
+    }
+
+    pub fn read(&self) -> Result<Option<SavedSignIn>, AuthError> {
+        match fs::read(&self.path) {
             Ok(text) => serde_json::from_slice(&text).map_err(failed),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(failed(e)),
@@ -36,20 +60,27 @@ impl CredentialFile {
     }
 
     pub fn remove(&self) -> io::Result<bool> {
-        match fs::remove_file(&self.0) {
+        match fs::remove_file(&self.path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    fn write(&self, credentials: &StoredCredentials) -> anyhow::Result<()> {
-        let dir = self.0.parent().expect("the file is inside the state directory");
+    fn write(&self, credentials: StoredCredentials) -> anyhow::Result<()> {
+        let saved = SavedSignIn {
+            credentials,
+            client_secret: self.client_secret.clone(),
+        };
+        let dir = self
+            .path
+            .parent()
+            .expect("the file is inside the state directory");
         create_private_dir(dir)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(&serde_json::to_vec_pretty(credentials)?)?;
+        file.write_all(&serde_json::to_vec_pretty(&saved)?)?;
         file.as_file().sync_all()?;
-        file.persist(&self.0)?;
+        file.persist(&self.path)?;
         Ok(())
     }
 }
@@ -57,11 +88,11 @@ impl CredentialFile {
 #[async_trait]
 impl CredentialStore for CredentialFile {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
-        self.read()
+        Ok(self.read()?.map(|saved| saved.credentials))
     }
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
-        self.write(&credentials).map_err(failed)
+        self.write(credentials).map_err(failed)
     }
 
     async fn clear(&self) -> Result<(), AuthError> {
@@ -69,14 +100,18 @@ impl CredentialStore for CredentialFile {
     }
 
     async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
-        create_private_dir(self.0.parent().expect("the file is inside the state directory"))
-            .map_err(failed)?;
+        create_private_dir(
+            self.path
+                .parent()
+                .expect("the file is inside the state directory"),
+        )
+        .map_err(failed)?;
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(self.0.with_extension("lock"))
+            .open(self.path.with_extension("lock"))
             .map_err(failed)?;
         let lock = task::spawn_blocking(move || lock.lock().map(|()| lock))
             .await
@@ -114,9 +149,9 @@ mod tests {
             .await
             .unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&file.0), 0o600);
-        assert_eq!(mode(file.0.parent().unwrap()), 0o700);
-        assert_eq!(file.read().unwrap().unwrap().client_id, "rholet");
+        assert_eq!(mode(&file.path), 0o600);
+        assert_eq!(mode(file.path.parent().unwrap()), 0o700);
+        assert_eq!(file.read().unwrap().unwrap().credentials.client_id, "rholet");
         assert!(other.read().unwrap().is_none());
 
         let guard = file.acquire_refresh_guard().await.unwrap();

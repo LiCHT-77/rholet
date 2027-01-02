@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const CALLBACK: &str = "/callback";
+const CLIENT_NAME: &str = "Rholet";
+const OFFLINE_ACCESS: &str = "offline_access";
 const MAX_REQUEST: usize = 64 * 1024;
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
@@ -83,14 +85,18 @@ pub(crate) async fn credentials(paths: &Paths, server: &config::HttpEndpoint) ->
     match &server.auth {
         config::Auth::Oauth(client) => {
             let mut manager = open_manager(&server.url, private, client.issuer.as_deref()).await?;
-            manager.set_credential_store(store::CredentialFile::new(
-                paths,
-                &server.url,
-                client.client_id.as_deref(),
-            ));
+            let file = store::CredentialFile::new(paths, &server.url, client.client_id.as_deref());
+            let saved = file.read()?;
+            let registered_secret = saved.as_ref().and_then(|saved| saved.client_secret.clone());
+            manager.set_credential_store(file.with_client_secret(registered_secret.clone()));
+            let secret = match &client.client_id {
+                Some(_) => client.client_secret.clone(),
+                None => registered_secret,
+            };
             if manager.initialize_from_store().await?
-                && let (Some(id), Some(secret)) = (&client.client_id, &client.client_secret)
+                && let (Some(saved), Some(secret)) = (saved, secret)
             {
+                let id = saved.credentials.client_id;
                 let config = OAuthClientConfig::new(id, format!("http://127.0.0.1{CALLBACK}"));
                 manager.configure_client(config.with_client_secret(secret))?;
             }
@@ -179,7 +185,7 @@ async fn enterprise_token(
 ) -> Result<String> {
     let idp = &client.idp;
     let stored = store::CredentialFile::new(paths, &idp.issuer, Some(&idp.client_id)).read()?;
-    let stored = stored.and_then(|stored| stored.token_response);
+    let stored = stored.and_then(|stored| stored.credentials.token_response);
     let refresh_token = idp.refresh_token.clone().map(RefreshToken::new);
     let refresh_token = refresh_token.or_else(|| stored.as_ref()?.refresh_token().cloned());
     let id_token = idp.id_token.clone().or_else(|| {
@@ -230,16 +236,17 @@ async fn enterprise_token(
     }
 }
 
-/// Refuses a client that the authorization server cannot know. The SDK would register one
-/// dynamically, which MCP deprecated.
-fn check_client(client: &config::OauthClient, metadata: &AuthorizationMetadata) -> Result<()> {
+/// Whether the authorization server knows the client only after registering it. Fails when it
+/// cannot know the client at all.
+fn needs_registration(client: &config::OauthClient, metadata: &AuthorizationMetadata) -> Result<bool> {
     let reads_documents = metadata
         .additional_fields
         .get("client_id_metadata_document_supported")
         .is_some_and(|supported| supported == true);
     match (&client.client_id, &client.client_metadata_url) {
-        (Some(_), _) => Ok(()),
-        (None, Some(_)) if reads_documents => Ok(()),
+        (Some(_), _) => Ok(false),
+        (None, Some(_)) if reads_documents => Ok(false),
+        _ if metadata.registration_endpoint.is_some() => Ok(true),
         (None, Some(_)) => bail!(
             "the authorization server does not support auth.client_metadata_url; \
              register a client there and set auth.client_id"
@@ -251,6 +258,28 @@ fn check_client(client: &config::OauthClient, metadata: &AuthorizationMetadata) 
             "the sign-in needs a client; register one at the authorization server and set auth.client_id"
         ),
     }
+}
+
+async fn register(
+    manager: &mut AuthorizationManager,
+    metadata: &AuthorizationMetadata,
+    redirect_uri: &str,
+    requested: &[String],
+) -> Result<OAuthClientConfig> {
+    let mut scopes = scopes(requested, manager).await;
+    let mut supported = metadata.scopes_supported.iter().flatten();
+    // The SDK adds this scope to every sign-in that requests any.
+    if !scopes.is_empty()
+        && !scopes.iter().any(|scope| scope == OFFLINE_ACCESS)
+        && supported.any(|scope| scope == OFFLINE_ACCESS)
+    {
+        scopes.push(OFFLINE_ACCESS.into());
+    }
+    let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    let registered = manager.register_client(CLIENT_NAME, redirect_uri, &scopes).await;
+    registered.context(
+        "the authorization server did not register a client; register one there and set auth.client_id",
+    )
 }
 
 /// A sign-in that waits for the user to finish it in a browser.
@@ -312,41 +341,37 @@ impl SignIn {
 
         let file = store::CredentialFile::new(paths, address, client.client_id.as_deref());
         let mut manager = open_manager(address, private, client.issuer.as_deref()).await?;
-        let granted = file.read()?.map(|stored| stored.granted_scopes);
-        manager.set_credential_store(file);
+        let granted = file.read()?.map(|saved| saved.credentials.granted_scopes);
         let metadata = manager.resolve_metadata_from_challenge(challenge).await?.metadata;
-        check_client(client, &metadata)?;
-        manager.set_metadata(metadata);
+        let registers = needs_registration(client, &metadata)?;
+        manager.set_metadata(metadata.clone());
 
         let mut request = AuthorizationRequest::new(&redirect_uri).with_initial_scope_selection();
-        if let Some(id) = &client.client_id {
-            request = request.with_preregistered_client(id);
-        }
-        if let Some(secret) = &client.client_secret {
-            request = request.with_client_secret(secret);
-        }
-        if let Some(url) = &client.client_metadata_url {
-            request = request.with_client_metadata_url(url);
-        }
         if let Some(challenge) = challenge {
             request = request.with_challenge(challenge);
         }
+        let mut scopes = client.scopes.clone();
         let base = address.parse()?;
         let challenge = challenge.map(|header| WWWAuthenticateParams::parse(header, &base));
         if let Some(challenge) = challenge.filter(WWWAuthenticateParams::is_insufficient_scope) {
-            let mut scopes: BTreeSet<String> = granted.into_iter().flatten().collect();
-            scopes.extend(client.scopes.iter().cloned());
-            scopes.extend(
-                challenge
-                    .scope
-                    .iter()
-                    .flat_map(|s| s.split_whitespace())
-                    .map(Into::into),
-            );
-            request = request.with_scopes(scopes);
-        } else if !client.scopes.is_empty() {
-            request = request.with_scopes(client.scopes.iter().cloned());
+            let asked = challenge.scope.iter().flat_map(|s| s.split_whitespace());
+            let all = granted.into_iter().flatten().chain(scopes);
+            let all: BTreeSet<String> = all.chain(asked.map(Into::into)).collect();
+            scopes = all.into_iter().collect();
         }
+
+        if registers {
+            let registered = register(&mut manager, &metadata, &redirect_uri, &scopes).await?;
+            manager.set_credential_store(file.with_client_secret(registered.client_secret.clone()));
+            request.client_id = Some(registered.client_id);
+            request.client_secret = registered.client_secret;
+        } else {
+            manager.set_credential_store(file);
+            request.client_id = client.client_id.clone();
+            request.client_secret = client.client_secret.clone();
+            request.client_metadata_url = client.client_metadata_url.clone();
+        }
+        let request = request.with_scopes(scopes);
 
         let session = AuthorizationSession::new(manager, request).await;
         let session = session.map_err(|(_, error)| error)?;
