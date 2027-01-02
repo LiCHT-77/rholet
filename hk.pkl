@@ -9,6 +9,9 @@ local pushedNewContent = "hook_stdin == \"\" or any(split(hook_stdin, \"\\n\"), 
 local checks = new Mapping<String, Step> {
   default {
     clean_git_env = true
+    env {
+      ["CARGO_PROFILE_DEV_DEBUG"] = "0"
+    }
   }
   ["fmt"] {
     check = "nix develop -c cargo fmt --all --check"
@@ -26,7 +29,10 @@ local checks = new Mapping<String, Step> {
     check = "nix develop -c tsc -p ."
   }
   ["test"] {
-    check = "nix develop -c cargo test --workspace --locked"
+    check = "nix develop -c cargo nextest run --workspace --locked"
+  }
+  ["doctest"] {
+    check = "nix develop -c cargo test --workspace --locked --doc"
   }
 }
 

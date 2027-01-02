@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{self, RwLock, RwLockReadGuard};
@@ -45,6 +48,7 @@ pub struct Plugins {
     ops: Weak<dyn HostOps>,
     shutdown: CancellationToken,
     config: Mutex<Arc<Config>>,
+    event_queue_bytes: Arc<AtomicUsize>,
     specs: Mutex<BTreeMap<String, PluginSpec>>,
     registry: Mutex<Registry>,
     host: Mutex<Option<PluginHost>>,
@@ -63,6 +67,7 @@ impl Plugins {
         ops: Weak<dyn HostOps>,
         shutdown: CancellationToken,
     ) -> Self {
+        let event_queue_bytes = Arc::new(AtomicUsize::new(config.limits.event_queue_bytes.get()));
         Self {
             hub,
             paths,
@@ -71,6 +76,7 @@ impl Plugins {
             ops,
             shutdown,
             config: Mutex::new(Arc::new(config)),
+            event_queue_bytes,
             specs: Default::default(),
             registry: Default::default(),
             host: Default::default(),
@@ -82,6 +88,10 @@ impl Plugins {
 
     pub fn config(&self) -> Arc<Config> {
         self.config.lock().unwrap().clone()
+    }
+
+    pub(crate) fn event_queue_bytes(&self) -> Arc<AtomicUsize> {
+        self.event_queue_bytes.clone()
     }
 
     /// Waits for a reload of the configuration to end, and keeps the next one waiting.
@@ -168,6 +178,8 @@ impl Plugins {
             });
             specs.insert(name, spec);
         }
+        self.event_queue_bytes
+            .store(config.limits.event_queue_bytes.get(), Ordering::Relaxed);
         *self.config.lock().unwrap() = Arc::new(config);
         Ok(())
     }

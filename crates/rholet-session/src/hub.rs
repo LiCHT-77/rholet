@@ -11,7 +11,10 @@ use std::{
     mem,
     path::PathBuf,
     ptr,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -395,13 +398,27 @@ struct Queue {
     closed: bool,
 }
 
-#[derive(Default)]
 pub struct Outbox {
     queue: Mutex<Queue>,
     ready: Notify,
+    max_event_bytes: Arc<AtomicUsize>,
+}
+
+impl Default for Outbox {
+    fn default() -> Self {
+        Self::new(Arc::new(AtomicUsize::new(MAX_QUEUED_BYTES)))
+    }
 }
 
 impl Outbox {
+    pub fn new(max_event_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            queue: Default::default(),
+            ready: Default::default(),
+            max_event_bytes,
+        }
+    }
+
     pub fn reply(&self, line: String) {
         self.queue.lock().unwrap().lines.push_back(Line::Reply(line));
         self.ready.notify_one();
@@ -425,7 +442,9 @@ impl Outbox {
         if !queue.subscribed {
             return;
         }
-        if queue.events >= MAX_QUEUED_EVENTS || queue.event_bytes + line.len() > MAX_QUEUED_BYTES {
+        if queue.events >= MAX_QUEUED_EVENTS
+            || queue.event_bytes.saturating_add(line.len()) > self.max_event_bytes.load(Ordering::Relaxed)
+        {
             queue.lines.retain(|l| matches!(l, Line::Reply(_)));
             (queue.events, queue.event_bytes, queue.subscribed) = (0, 0, false);
             let lagged = Message::Notification {
@@ -475,7 +494,15 @@ mod tests {
     };
     use rholet_store::{Journal, journal};
     use serde_json::json;
-    use std::{collections::HashSet, fs, path::Path, sync::Arc};
+    use std::{
+        collections::HashSet,
+        fs,
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     fn hub(dir: &Path) -> Hub {
         let meta = SessionMeta {
@@ -536,6 +563,23 @@ mod tests {
         assert_eq!(
             slow.next().await.unwrap(),
             format!("snapshot {}", MAX_QUEUED_EVENTS + 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_the_byte_limit_affects_an_existing_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let max_event_bytes = Arc::new(AtomicUsize::new(usize::MAX));
+        let outbox = Arc::new(Outbox::new(max_event_bytes.clone()));
+        hub.subscribe(&outbox, |_| "snapshot".into());
+        assert_eq!(outbox.next().await.unwrap(), "snapshot");
+
+        max_event_bytes.store(1, Ordering::Relaxed);
+        hub.commit(notice("x")).unwrap();
+        assert_eq!(
+            outbox.next().await.unwrap(),
+            r#"{"jsonrpc":"2.0","method":"events.lagged","params":{}}"#
         );
     }
 

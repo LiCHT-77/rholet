@@ -26,7 +26,7 @@ const MAX_IN_FLIGHT: u32 = 64;
 pub async fn connection(session: Arc<session::Session>, stream: UnixStream, farewell: CancellationToken) {
     let (read, write) = stream.into_split();
     let (Wire { tx, rx }, written) = Wire::with_writer(read, write);
-    let outbox = Arc::new(hub::Outbox::default());
+    let outbox = Arc::new(hub::Outbox::new(session.plugins.event_queue_bytes()));
     let writer = {
         let outbox = outbox.clone();
         async move {

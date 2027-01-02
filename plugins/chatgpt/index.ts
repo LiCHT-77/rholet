@@ -218,6 +218,7 @@ export default definePlugin((rholet) => {
     base_url = "https://api.openai.com/v1",
     headers: extraHeaders = {},
     extra_body = {},
+    revoke_retry_base_ms,
   } = rholet.config;
   const auth: ProviderAuth = {
     type: "oauth",
@@ -230,6 +231,7 @@ export default definePlugin((rholet) => {
     agent_name_hint: "Rholet",
     host_id_parameter: "ext_agent_host_id",
     usage_url: "https://chatgpt.com/settings/usage",
+    ...(revoke_retry_base_ms === undefined ? {} : { revoke_retry_base_ms }),
   };
 
   const connect = async (signal: AbortSignal) => {

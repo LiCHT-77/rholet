@@ -1,7 +1,7 @@
 mod common;
 
 use common::{
-    Home, eventually, kill,
+    Client, Home, eventually, kill,
     mcp::{Answer, Stub, not_found, text, tool},
 };
 use rholet_protocol::Event;
@@ -40,7 +40,10 @@ async fn home_with(stub: &Stub) -> Home {
     let home = Home::new("").await;
     let extra = json!({"plugins": {
         "permissions": {"config": {"mode": "auto"}},
-        "mcp": {"config": {"servers": {"hub": {"url": format!("{}/mcp", stub.url)}}}},
+        "mcp": {"config": {
+            "event_timing": {"min_poll_ms": 10, "gather_ms": 10, "retry_base_ms": 10, "confirm_timeout_ms": 100},
+            "servers": {"hub": {"url": format!("{}/mcp", stub.url)}},
+        }},
     }});
     home.configure(&extra.to_string());
     home
@@ -48,6 +51,16 @@ async fn home_with(stub: &Stub) -> Home {
 
 const SUBSCRIBE: &str =
     r#"call mcp__subscribe_event {"server": "hub", "event": "issue.opened", "arguments": {"repo": "a/b"}}"#;
+
+async fn events_ready(client: &Client) {
+    eventually("hub events are registered", async || {
+        let status = client.prompt("/mcp").await;
+        status["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("hub:") && output.contains("1 events"))
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn a_pushed_event_wakes_the_model_once_and_is_not_missed_after_a_crash() {
@@ -59,6 +72,7 @@ async fn a_pushed_event_wakes_the_model_once_and_is_not_missed_after_a_crash() {
     .await;
     let home = home_with(&stub).await;
     let mut client = home.session().await;
+    events_ready(&client).await;
     assert_eq!(client.ask(SUBSCRIBE).await, "done: Subscribed as e1.");
     let opened = &stub.asked("events/stream")[0];
     assert_eq!(opened.headers["mcp-name"], "issue.opened");
@@ -115,17 +129,26 @@ async fn polling_drains_what_is_there_and_ends_when_access_is_revoked() {
     .await;
     let home = home_with(&stub).await;
     let mut client = home.session().await;
-    assert_eq!(client.ask(SUBSCRIBE).await, "done: Subscribed as e1.");
-    let mut told = String::new();
-    while !told.contains("Access revoked") {
+    events_ready(&client).await;
+    client.prompt(SUBSCRIBE).await;
+    let subscribed = client.until(|e| matches!(e, Event::ToolFinished { .. })).await;
+    let Event::ToolFinished { content, .. } = subscribed else {
+        unreachable!()
+    };
+    assert!(
+        format!("{content:?}").contains("Subscribed as e1."),
+        "{content:?}"
+    );
+    let mut transcript = String::new();
+    while !transcript.contains("Access revoked") {
         client.until_idle().await;
-        told.push_str(&client.state().final_text().unwrap());
+        transcript = serde_json::to_string(&client.state().messages).unwrap();
     }
     assert!(
-        told.contains("issue 1")
-            && told.contains("issue 2")
-            && told.contains("Events of subscription e1 were lost"),
-        "{told}"
+        transcript.contains("issue 1")
+            && transcript.contains("issue 2")
+            && transcript.contains("Events of subscription e1 were lost"),
+        "{transcript}"
     );
     let cursors: Vec<_> = stub.asked("events/poll");
     let cursors: Vec<_> = cursors.iter().map(|ask| ask.params()["cursor"].clone()).collect();
@@ -146,6 +169,7 @@ async fn an_event_that_cannot_be_delivered_here_is_not_subscribed_to() {
     .await;
     let home = home_with(&stub).await;
     let mut client = home.session().await;
+    events_ready(&client).await;
     let listed = client.ask(r#"call mcp__list_events {"server": "hub"}"#).await;
     assert!(
         listed.contains("unavailable") && !listed.contains("broken"),
@@ -168,10 +192,14 @@ async fn a_subscription_that_the_server_never_confirms_fails() {
         let server = json!({"url": format!("{}/mcp", stub.url), "timeout_seconds": 1});
         let extra = json!({"plugins": {
             "permissions": {"config": {"mode": "auto"}},
-            "mcp": {"config": {"servers": {"hub": server}}},
+            "mcp": {"config": {
+                "event_timing": {"min_poll_ms": 10, "gather_ms": 10, "retry_base_ms": 10, "confirm_timeout_ms": 100},
+                "servers": {"hub": server},
+            }},
         }});
         home.configure(&extra.to_string());
         let mut client = home.session().await;
+        events_ready(&client).await;
         let refused = client.ask(SUBSCRIBE).await;
         assert!(refused.contains("did not confirm the subscription"), "{refused}");
         assert_eq!(stub.asked("events/stream").len(), 1);
@@ -203,6 +231,7 @@ async fn an_event_cannot_run_commands_unless_the_user_agrees() {
     .await;
     let home = home_with(&stub).await;
     let mut client = home.session().await;
+    events_ready(&client).await;
     client.ask(SUBSCRIBE).await;
     client
         .ask(r#"call bash {"command": "echo mine > mine.txt"}"#)
@@ -246,6 +275,7 @@ async fn an_event_cannot_call_server_tools_unless_the_user_agrees() {
     .await;
     let home = home_with(&stub).await;
     let mut client = home.session().await;
+    events_ready(&client).await;
     client.ask(SUBSCRIBE).await;
     assert_eq!(client.ask("call mcp__hub__send {}").await, "done: sent");
 

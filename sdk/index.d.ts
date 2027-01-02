@@ -562,6 +562,8 @@ interface OAuthProviderAuthBase {
   /** Extra static authorization parameters. */
   authorization_params?: Record<string, string>;
   usage_url?: string;
+  /** Base delay before another attempt to revoke a refresh token. It is multiplied by the attempt number. */
+  revoke_retry_base_ms?: number;
 }
 
 /** OpenID Connect authorization-code sign-in with PKCE and refresh tokens. */

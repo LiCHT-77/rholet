@@ -7,6 +7,7 @@ export const EVENTS = "io.modelcontextprotocol/events";
 
 const STATE = "events";
 const MIN_POLL_MS = 1000;
+const RETRY_BASE_MS = 1000;
 const DEFAULT_POLL_MS = 30_000;
 const DEFAULT_TIMEOUT_SECONDS = 60;
 const HEARTBEAT_MS = 30_000;
@@ -45,6 +46,13 @@ interface Running {
   finished: Promise<void>;
 }
 
+interface EventTiming {
+  minPollMs: number;
+  gatherMs: number;
+  retryBaseMs: number;
+  confirmTimeoutMs?: number;
+}
+
 const describe = (type: any) =>
   JSON.stringify({
     event: type.name,
@@ -62,13 +70,22 @@ const modeOf = ({ delivery = [] }: any): Subscription["mode"] | undefined =>
 export class Events {
   readonly #types = new Map<string, any[]>();
   readonly #running = new Map<string, Running>();
+  readonly #timing: EventTiming;
   #waiting: string[] = [];
   #telling?: Promise<void>;
 
   constructor(
     readonly rholet: Rholet,
     readonly find: (name: string) => Server,
-  ) {}
+  ) {
+    const timing = rholet.config.event_timing ?? {};
+    this.#timing = {
+      minPollMs: timing.min_poll_ms ?? MIN_POLL_MS,
+      gatherMs: timing.gather_ms ?? GATHER_MS,
+      retryBaseMs: timing.retry_base_ms ?? RETRY_BASE_MS,
+      confirmTimeoutMs: timing.confirm_timeout_ms,
+    };
+  }
 
   #all(): Record<string, Subscription> {
     return this.rholet.state.get(STATE) ?? {};
@@ -203,7 +220,7 @@ export class Events {
           }
           const wasStable = Date.now() - since > STABLE_AFTER_MS;
           [failures, corrections] = wasStable ? [0, 0] : [failures + 1, corrections];
-          await wait(Math.min(MAX_RETRY_MS, 1000 * 2 ** failures) * (0.5 + Math.random()));
+          await wait(Math.min(MAX_RETRY_MS, this.#timing.retryBaseMs * 2 ** failures) * (0.5 + Math.random()));
         }
         throw new Error("the subscription was cancelled");
       };
@@ -245,7 +262,7 @@ export class Events {
       await this.#deliver(id, result.events ?? [], result.cursor, result.truncated);
       if (result.hasMore && ++drained < MAX_DRAIN) continue;
       drained = 0;
-      await this.rholet.sleep(Math.max(MIN_POLL_MS, result.nextPollMs ?? DEFAULT_POLL_MS), { signal });
+      await this.rholet.sleep(Math.max(this.#timing.minPollMs, result.nextPollMs ?? DEFAULT_POLL_MS), { signal });
     }
   }
 
@@ -295,7 +312,7 @@ export class Events {
       }
     };
     if ("url" in server.config) watch().catch(() => {});
-    const confirmBy = (server.config.timeout_seconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000;
+    const confirmBy = this.#timing.confirmTimeoutMs ?? (server.config.timeout_seconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000;
     this.rholet.sleep(confirmBy, { signal: closed.signal }).then(() => isActive || close(), () => {});
     try {
       const options = { signal: closed.signal, headers, stream, timeoutMs: 0 };
@@ -334,7 +351,7 @@ export class Events {
   #tell(text: string) {
     this.#waiting.push(text);
     this.#telling ??= (async () => {
-      await this.rholet.sleep(GATHER_MS);
+      await this.rholet.sleep(this.#timing.gatherMs);
       const texts = this.#waiting;
       [this.#waiting, this.#telling] = [[], undefined];
       await report(this.rholet, texts.join("\n"));

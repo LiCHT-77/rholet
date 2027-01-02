@@ -158,7 +158,12 @@ pub struct Identity {
 }
 
 /// Ends the access of a refresh token, again after failures that may pass.
-pub async fn revoke(issuer: &str, client_id: &str, refresh_token: &str) -> Result<(), Failure> {
+pub async fn revoke(
+    issuer: &str,
+    client_id: &str,
+    refresh_token: &str,
+    retry_base_ms: u64,
+) -> Result<(), Failure> {
     let mut attempt = 1;
     loop {
         let revoked = async {
@@ -169,7 +174,7 @@ pub async fn revoke(issuer: &str, client_id: &str, refresh_token: &str) -> Resul
         };
         match revoked.await {
             Err(failure) if failure.retryable && attempt < REVOKE_ATTEMPTS => {
-                time::sleep(Duration::from_millis(500) * attempt).await;
+                time::sleep(Duration::from_millis(retry_base_ms).saturating_mul(attempt)).await;
                 attempt += 1;
             }
             result => return result,

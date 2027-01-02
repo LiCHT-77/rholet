@@ -292,7 +292,13 @@ impl Login {
         if let Some(old) = replaced
             && let store::Session::SignedIn(tokens) = &old.session
         {
-            let _ = oauth::revoke(&old.issuer, &old.client_id, &tokens.refresh_token).await;
+            let _ = oauth::revoke(
+                &old.issuer,
+                &old.client_id,
+                &tokens.refresh_token,
+                self.spec.revoke_retry_base_ms,
+            )
+            .await;
         }
         ensure!(
             !declined,

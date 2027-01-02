@@ -430,10 +430,10 @@ async fn acp_lists_loads_resumes_closes_and_deletes_sessions() {
 
 #[tokio::test]
 async fn acp_large_image_prompt_survives_subscription_lag() {
-    let home = Home::new("").await;
+    let home = Home::new(r#"{"limits":{"event_queue_bytes":65536}}"#).await;
     let mut acp = Acp::start(&home).await;
     let session = acp.new_session(&home).await;
-    let data = STANDARD.encode(vec![0; 9 * 1024 * 1024]);
+    let data = STANDARD.encode(vec![0; 96 * 1024]);
 
     let response = acp
         .prompt_blocks(
