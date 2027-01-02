@@ -67,49 +67,47 @@ fn failure(e: reqwest::Error) -> PluginError {
     }
 }
 
-impl Resources {
-    pub(super) async fn http_request(&self, args: Value) -> OpResult {
-        let args: Request = parse(args)?;
-        let method = args
-            .method
-            .to_uppercase()
-            .parse::<reqwest::Method>()
-            .map_err(PluginError::new)?;
-        let mut request = client()?.request(method, &args.url);
-        for (name, value) in &args.headers {
-            request = request.header(name, value);
-        }
-        if let Some(body) = args.body {
-            request = request.body(body);
-        }
-        if let Some(ms) = args.timeout_ms {
-            request = request.timeout(Duration::from_millis(ms));
-        }
-        let response = request.send().await.map_err(failure)?;
-        let status = response.status().as_u16();
-        let headers: BTreeMap<_, _> = response
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
-            .collect();
-        let rid = self.insert(Body(Mutex::new((response, Utf8Stream::default()))));
-        Ok(json!({"status": status, "headers": headers, "rid": rid}))
+pub async fn request(resources: &Resources, args: Value) -> OpResult {
+    let args: Request = parse(args)?;
+    let method = args
+        .method
+        .to_uppercase()
+        .parse::<reqwest::Method>()
+        .map_err(PluginError::new)?;
+    let mut request = client()?.request(method, &args.url);
+    for (name, value) in &args.headers {
+        request = request.header(name, value);
     }
+    if let Some(body) = args.body {
+        request = request.body(body);
+    }
+    if let Some(ms) = args.timeout_ms {
+        request = request.timeout(Duration::from_millis(ms));
+    }
+    let response = request.send().await.map_err(failure)?;
+    let status = response.status().as_u16();
+    let headers: BTreeMap<_, _> = response
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
+    let rid = resources.insert(Body(Mutex::new((response, Utf8Stream::default()))));
+    Ok(json!({"status": status, "headers": headers, "rid": rid}))
+}
 
-    pub(super) async fn http_read(&self, args: Value) -> OpResult {
-        let body: Rc<Body> = self.get(parse::<Rid>(args)?.rid, "the response body is closed")?;
-        let (response, utf8) = &mut *body.0.lock().await;
-        loop {
-            let (text, done) = match response.chunk().await.map_err(failure)? {
-                Some(bytes) => (utf8.push(&bytes), false),
-                None => (utf8.finish(), true),
-            };
-            if !text.is_empty() {
-                return Ok(text.into());
-            }
-            if done {
-                return Ok(Value::Null);
-            }
+pub async fn read(resources: &Resources, args: Value) -> OpResult {
+    let body: Rc<Body> = resources.get(parse::<Rid>(args)?.rid, "the response body is closed")?;
+    let (response, utf8) = &mut *body.0.lock().await;
+    loop {
+        let (text, done) = match response.chunk().await.map_err(failure)? {
+            Some(bytes) => (utf8.push(&bytes), false),
+            None => (utf8.finish(), true),
+        };
+        if !text.is_empty() {
+            return Ok(text.into());
+        }
+        if done {
+            return Ok(Value::Null);
         }
     }
 }

@@ -2,7 +2,7 @@ use crate::{
     catalog::{Entry, PluginSpec},
     error::{OpResult, PluginError},
     modules::PluginModules,
-    ops::Resources,
+    ops::{self, resources::Resources},
     transpile::transpile,
 };
 use futures_util::{FutureExt, future::BoxFuture};
@@ -378,7 +378,7 @@ impl Engine {
             let operation = async move {
                 match serde_json::from_str(&args) {
                     Err(e) => Err(e.into()),
-                    Ok(args) => match local.call(&name, args).await {
+                    Ok(args) => match ops::call(&local, &name, args).await {
                         Ok(result) => result,
                         Err(args) => ops.call(plugin, name, args).await,
                     },
