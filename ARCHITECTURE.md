@@ -20,9 +20,9 @@ fn stop(hub: &hub::Hub, process: &process::ExecProcess) { /* ... */ }
 - glob import は、テストでも使わない。
 - re-export は、クレートルートで公開 API を作るときだけ使う。
 - クレートルート(`lib.rs`、`main.rs`)には、モジュールの宣言、公開 API、`fn main` だけを置く。ルートは子を `use` なしで参照できるので、処理を書くと依存が見えなくなる。
-- 単体テストは、ファイルの末尾の `mod tests` に置く。
+- 単体テストは、ファイルの末尾の `mod tests` に置く。テストは計測しないので、その後ろには何も書かない。
 
-`plugins` の TypeScript は、同じディレクトリのモジュールを `from "./module"` で import する。
+`plugins` の TypeScript は、同じディレクトリのモジュールを 行末の `from "./module";` で import する。`./` や `../` で始まる文字列をほかの形で書くと違反になる。
 
 ## 型
 
@@ -39,7 +39,7 @@ fn stop(hub: &hub::Hub, process: &process::ExecProcess) { /* ... */ }
 | glob import | Clippy `wildcard_imports`、`enum_glob_use`。Clippy が見ないテストと `pub use` は `rholet-complexity` |
 | 関数の中の長いパス | Clippy `absolute_paths` |
 | ワークスペース内のパスを `use` 以外に書かない | `rholet-complexity` |
-| モジュール単位の import、re-export、ルートの中身 | `rholet-complexity` |
+| モジュール単位の import、re-export、ルートの中身、テストの位置 | `rholet-complexity` |
 | impl を 1 か所にまとめる | Clippy `multiple_inherent_impl` |
 | 型の定義と impl を同じファイルに置く | `rholet-complexity` |
 | ファイルとモジュールの対応 | Clippy `mod_module_files`、`inline_modules`、`rholet-complexity` |
@@ -71,7 +71,7 @@ fn stop(hub: &hub::Hub, process: &process::ExecProcess) { /* ... */ }
 
 - import していない型の値を、フィールドや戻り値から受け取って使う依存。`session.hub.commit(...)` は、`hub` を import しなくても書ける。
 - トレイトの実装を通した依存。`Session` は `HostOps` として `Plugins` に渡るが、`Plugins` は `Session` を知らない。
-- マクロの展開結果、TypeScript の動的な `import()`、実行時に名前で選ぶプラグインの操作。
+- マクロの展開結果、TypeScript の、パスを計算して渡す `import()`、実行時に名前で選ぶプラグインの操作。
 
 行を読むだけなので、次の限界もある。
 

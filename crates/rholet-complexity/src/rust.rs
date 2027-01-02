@@ -107,7 +107,13 @@ fn imports(
             .iter()
             .any(|root| *file == format!("{directory}/src/{root}.rs"));
         let mut imported = BTreeSet::new();
-        for line in source.lines().take_while(|line| !line.ends_with("mod tests {")) {
+        violations.extend(after_tests(source).map(|line| {
+            format!(
+                "{file}: nothing may follow the tests, which are not measured: {}",
+                line.trim()
+            )
+        }));
+        for line in source.lines().take_while(|line| !starts_tests(line)) {
             let violation = match read_line(line, dependencies) {
                 _ if is_root => (sources.len() > 1 && is_code(line)).then_some("a crate root holds no code"),
                 Line::Module(path) => import(format!("{directory}/src/{path}.rs"), sources, &mut imported),
@@ -129,6 +135,16 @@ fn imports(
         }
     }
     edges
+}
+
+fn starts_tests(line: &str) -> bool {
+    matches!(line, "mod tests {" | "pub(crate) mod tests {")
+}
+
+fn after_tests(source: &str) -> Option<&str> {
+    let tests = source.lines().skip_while(|line| !starts_tests(line));
+    let mut after = tests.skip_while(|line| *line != "}").skip(1);
+    after.find(|line| !line.is_empty())
 }
 
 fn import(
@@ -155,15 +171,15 @@ fn read_line(line: &str, dependencies: &BTreeSet<String>) -> Line {
     };
     if line.trim_start().starts_with("//") {
         Line::Other
-    } else if let Some(name) = item.strip_prefix("mod ").and_then(|item| item.strip_suffix(';')) {
-        Line::Child(name.to_owned())
+    } else if let Some(name) = item.strip_prefix("mod ") {
+        Line::Child(name.trim_end_matches(';').to_owned())
     } else if let Some(path) = item.strip_prefix("use ") {
         if visibility.is_empty() {
             read_import(path.trim_end_matches(';'), dependencies)
         } else {
             Line::Violation("only a crate root re-exports")
         }
-    } else if names_workspace(line, dependencies) {
+    } else if item.starts_with("extern crate ") || names_workspace(line, dependencies) {
         Line::Violation("declare the dependency with a `use` at the top of the file")
     } else if line.starts_with("impl") && !line.contains(" for ") && line.contains("::") {
         Line::Violation("the methods of a type belong next to its definition")
@@ -260,6 +276,26 @@ mod tests {
             "c/src/lib.rs: a crate root holds no code: fn helper() {}",
         ];
         assert_eq!(violations, expected);
+    }
+
+    #[test]
+    fn nothing_hides_behind_the_tests() {
+        let violations = |source: &str| {
+            let files = [("c/src/a.rs", source), ("c/src/b.rs", "")];
+            let files = files.map(|(file, source)| (file.to_owned(), source.to_owned()));
+            let mut violations = Vec::new();
+            imports("c", &files.into(), &[].into(), &mut violations);
+            violations
+        };
+        let tests = "#[cfg(test)]\npub(crate) mod tests {\n    use crate::b::Item;\n}\n";
+        assert_eq!(violations(tests), [""; 0]);
+        assert_eq!(
+            violations(&format!("{tests}\nuse crate::b;\n")),
+            ["c/src/a.rs: nothing may follow the tests, which are not measured: use crate::b;"]
+        );
+        assert_eq!(violations("// mod tests {\nuse crate::b::Item;\n").len(), 1);
+        assert_eq!(violations("mod b; // why\n").len(), 1);
+        assert_eq!(violations("extern crate alloc as b;\n").len(), 1);
     }
 
     #[test]
