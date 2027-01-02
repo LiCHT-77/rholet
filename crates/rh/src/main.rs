@@ -1,26 +1,26 @@
 mod account;
 mod acp;
 mod args;
+mod connect;
 mod plugin;
 mod run;
 mod sessions;
+mod stdio;
 
 use anyhow::{Context, Result, bail};
 use args::{Args, Command, ConfigCommand};
 use clap::{CommandFactory, Parser};
-use rholet_client::{Endpoint, LocalBroker, Wire, gateway};
-use rholet_protocol::{
-    Message, RpcId,
-    method::{CreateParams, SessionParams, broker},
-};
+use rholet_client::{Endpoint, LocalBroker, gateway};
+use rholet_protocol::method::CreateParams;
 use rholet_store::{Config, Index, Paths, config::find_project};
 use rholet_tui::resume::{ProgramResume, TOKEN_ENV};
 use serde_json::json;
 use std::{
-    io::{ErrorKind, IsTerminal, Read, Write},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
+use stdio::{print, read_prompt, read_text};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -71,42 +71,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-pub fn print(text: impl std::fmt::Display) -> Result<()> {
-    Ok(writeln!(std::io::stdout(), "{text}")?)
-}
-
-/// Writes one confirmed answer. Like the former streaming output, it terminates the final line
-/// without adding a second newline when the answer already ends with one.
-pub fn print_answer(text: &str) -> Result<()> {
-    use std::io::Write;
-    let mut stdout = std::io::stdout();
-    stdout.write_all(text.as_bytes())?;
-    if !text.ends_with('\n') {
-        stdout.write_all(b"\n")?;
-    }
-    Ok(stdout.flush()?)
-}
-
-pub fn read_text(words: &[String]) -> Result<String> {
-    if !words.is_empty() && words != ["-"] {
-        return Ok(words.join(" "));
-    }
-    if words.is_empty() && std::io::stdin().is_terminal() {
-        bail!("give a prompt as an argument or on stdin");
-    }
-    let mut text = String::new();
-    std::io::stdin().read_to_string(&mut text)?;
-    Ok(text.trim_end().to_owned())
-}
-
-pub fn read_prompt(words: &[String]) -> Result<String> {
-    let prompt = read_text(words)?;
-    if prompt.trim().is_empty() {
-        bail!("the prompt is empty");
-    }
-    Ok(prompt)
 }
 
 fn session_cwd(cwd: Option<PathBuf>, remote: bool) -> Result<Option<String>> {
@@ -248,7 +212,7 @@ async fn dispatch(args: Args, resume_token: Option<String>) -> Result<ExitCode> 
             }
         }
         Some(Command::Acp) => acp::run(endpoint.clone()).await?,
-        Some(Command::Connect { session }) => connect(&endpoint, session).await?,
+        Some(Command::Connect { session }) => connect::connect(&endpoint, session).await?,
         Some(Command::Serve { listen, print_token }) => {
             ensure_local("rh serve")?;
             let token = gateway::token(&paths)?;
@@ -327,39 +291,6 @@ fn config(paths: &Paths, command: ConfigCommand) -> Result<()> {
             print(serde_json::to_string_pretty(&config)?.trim_end())
         }
     }
-}
-
-async fn connect(endpoint: &Endpoint, session: Option<String>) -> Result<()> {
-    let (mut wire, complaints) = endpoint.open().await?;
-    if let Some(session_id) = session {
-        let params = json!(SessionParams { session_id });
-        let attach = Message::Request {
-            id: RpcId::Null,
-            method: broker::ATTACH.into(),
-            params,
-        };
-        wire.tx.send(attach.to_line()).await?;
-        let reply = wire.rx.recv().await;
-        let reply = reply.with_context(|| complaints.lock().unwrap().trim_end().to_owned())?;
-        if let Message::Response { result, .. } = Message::parse(&reply)? {
-            result?;
-        }
-    }
-    let (near, mut far) = Wire::pair();
-    let stdio = tokio::spawn(async move {
-        // The last answers have to be out before the process ends.
-        while let Some(line) = far.rx.recv().await {
-            print(line)?;
-        }
-        Ok::<_, anyhow::Error>(())
-    });
-    let input = Wire::from_io(tokio::io::stdin(), tokio::io::sink());
-    let client = Wire {
-        tx: near.tx,
-        rx: input.rx,
-    };
-    client.bridge(wire).await;
-    stdio.await?
 }
 
 #[cfg(test)]

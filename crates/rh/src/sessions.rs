@@ -1,4 +1,7 @@
-use crate::{args::ApprovalTarget, print, print_answer};
+use crate::{
+    args::ApprovalTarget,
+    stdio::{print, print_answer},
+};
 use anyhow::{Context, Result, bail, ensure};
 use rholet_client::{Endpoint, Live, SessionConnection, Update};
 use rholet_protocol::{
