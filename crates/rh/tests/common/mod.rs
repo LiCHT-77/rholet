@@ -3,19 +3,21 @@
 pub mod mcp;
 
 use rholet_client::{Broker, Endpoint, Live, LocalBroker, SessionConnection, Update};
-use rholet_protocol::{Event, EventEnvelope, SessionId, method::CreateParams};
-use rholet_store::Paths;
+use rholet_protocol::{ErrorObject, Event, EventEnvelope, SessionId, SessionState, method::CreateParams};
+use rholet_store::{Paths, lock};
 use serde_json::{Value, json};
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{self, Command, Output, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    task, time,
 };
 
 pub const RH: &str = env!("CARGO_BIN_EXE_rh");
@@ -344,7 +346,7 @@ impl Model {
                             {
                                 return;
                             }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            time::sleep(Duration::from_millis(50)).await;
                         }
                     }
                 });
@@ -390,7 +392,7 @@ export default definePlugin((rholet) => {
   });
 });
 "#;
-        std::fs::write(self.path("config/rholet/page.ts"), code).unwrap();
+        fs::write(self.path("config/rholet/page.ts"), code).unwrap();
     }
 
     /// Adds the `flood` tool that [`FLOOD_CONFIG`] enables. Its result is too large for the event
@@ -406,7 +408,7 @@ export default definePlugin((rholet) => {
   });
 };
 "#;
-        std::fs::write(self.path("config/rholet/flood.ts"), code).unwrap();
+        fs::write(self.path("config/rholet/flood.ts"), code).unwrap();
     }
 
     pub async fn new(extra_config: &str) -> Self {
@@ -491,7 +493,7 @@ export default definePlugin((rholet) => {
     }
 
     pub async fn output(&self, mut command: Command) -> Output {
-        tokio::task::spawn_blocking(move || command.output().unwrap())
+        task::spawn_blocking(move || command.output().unwrap())
             .await
             .unwrap()
     }
@@ -511,7 +513,6 @@ export default definePlugin((rholet) => {
     }
 
     fn write_wrapper(&self, name: &str, setup: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let wrapper = self.path(name);
         let env: Vec<_> = self
             .env()
@@ -571,7 +572,7 @@ export default definePlugin((rholet) => {
     }
 
     pub fn pid(&self, id: &SessionId) -> u32 {
-        rholet_store::lock::probe(&self.paths().lock_file(id))
+        lock::probe(&self.paths().lock_file(id))
             .expect("the session runs")
             .pid
     }
@@ -584,7 +585,7 @@ impl Drop for Home {
             .flatten()
             .flatten()
         {
-            if let Some(live) = rholet_store::lock::probe(&entry.path().join("lock")) {
+            if let Some(live) = lock::probe(&entry.path().join("lock")) {
                 kill(live.pid, "TERM");
             }
         }
@@ -609,7 +610,7 @@ pub fn pid_is_live(pid: &str) -> bool {
 
 /// Differs between test processes, so that `is_running` never finds the command of another run.
 pub fn long_sleep(seconds: u32) -> String {
-    format!("sleep {seconds}.{}", std::process::id())
+    format!("sleep {seconds}.{}", process::id())
 }
 
 pub fn is_running(pattern: &str) -> bool {
@@ -629,7 +630,7 @@ pub async fn eventually(what: &str, check: impl AsyncFn() -> bool) {
         if check().await {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
     }
     panic!("never happened: {what}");
 }
@@ -649,7 +650,7 @@ impl Client {
             .unwrap_or_else(|e| panic!("{method}: {e}"))
     }
 
-    pub async fn error(&self, method: &str, params: Value) -> rholet_protocol::ErrorObject {
+    pub async fn error(&self, method: &str, params: Value) -> ErrorObject {
         self.session.rpc.call::<Value>(method, params).await.unwrap_err()
     }
 
@@ -658,7 +659,7 @@ impl Client {
     }
 
     pub async fn next(&mut self) -> Event {
-        let next = tokio::time::timeout(Duration::from_secs(20), self.session.notifications.recv());
+        let next = time::timeout(Duration::from_secs(20), self.session.notifications.recv());
         let notification = next
             .await
             .expect("an event arrives in time")
@@ -692,7 +693,7 @@ impl Client {
         self.live.0.state.final_text().unwrap_or_default()
     }
 
-    pub fn state(&self) -> &rholet_protocol::SessionState {
+    pub fn state(&self) -> &SessionState {
         &self.live.0.state
     }
 }

@@ -1,98 +1,17 @@
 //! Parameter and result shapes of the public API.
 
-use crate::*;
-use serde::{Deserialize, Serialize};
+pub mod broker;
+pub mod notification;
+pub mod session;
+
+use crate::events;
+use crate::ids;
+use crate::records;
+use serde::{Deserialize, Serialize, de};
 use serde_json::Value;
+use std::{fmt, str::FromStr};
 
 pub const PROTOCOL_VERSION: u32 = 6;
-
-pub mod session {
-    pub const GET: &str = "session.get";
-    pub const HISTORY: &str = "session.history";
-    pub const EVENTS: &str = "session.events";
-    pub const SUMMARY: &str = "session.summary";
-    pub const SUBSCRIBE: &str = "session.subscribe";
-    pub const UNSUBSCRIBE: &str = "session.unsubscribe";
-    pub const PROMPT: &str = "session.prompt";
-    pub const CANCEL: &str = "session.cancel";
-    pub const UPDATE: &str = "session.update";
-    pub const CONFIG_RELOAD: &str = "config.reload";
-    pub const WAIT: &str = "session.wait";
-    pub const SHUTDOWN: &str = "session.shutdown";
-    pub const APPROVAL_LIST: &str = "approval.list";
-    pub const APPROVAL_RESPOND: &str = "approval.respond";
-    pub const ELICITATION_LIST: &str = "elicitation.list";
-    pub const ELICITATION_RESPOND: &str = "elicitation.respond";
-    pub const COMMAND_LIST: &str = "command.list";
-    pub const COMMAND_RUN: &str = "command.run";
-    pub const TOOL_LIST: &str = "tool.list";
-    pub const EXEC_LIST: &str = "exec.list";
-    pub const EXEC_WAIT: &str = "exec.wait";
-    pub const EXEC_READ: &str = "exec.read";
-    pub const EXEC_STOP: &str = "exec.stop";
-    pub const MODEL_LIST: &str = "model.list";
-    pub const PLUGIN_LIST: &str = "plugin.list";
-    pub const PLUGIN_ENABLE: &str = "plugin.enable";
-    pub const PLUGIN_DISABLE: &str = "plugin.disable";
-    pub const PLUGIN_RELOAD: &str = "plugin.reload";
-    pub const PLUGIN_CALL: &str = "plugin.call";
-    pub const DISCOVER: &str = "rpc.discover";
-
-    pub const ALL: &[&str] = &[
-        GET,
-        HISTORY,
-        EVENTS,
-        SUMMARY,
-        SUBSCRIBE,
-        UNSUBSCRIBE,
-        PROMPT,
-        CANCEL,
-        UPDATE,
-        CONFIG_RELOAD,
-        WAIT,
-        SHUTDOWN,
-        APPROVAL_LIST,
-        APPROVAL_RESPOND,
-        ELICITATION_LIST,
-        ELICITATION_RESPOND,
-        COMMAND_LIST,
-        COMMAND_RUN,
-        TOOL_LIST,
-        EXEC_LIST,
-        EXEC_WAIT,
-        EXEC_READ,
-        EXEC_STOP,
-        MODEL_LIST,
-        PLUGIN_LIST,
-        PLUGIN_ENABLE,
-        PLUGIN_DISABLE,
-        PLUGIN_RELOAD,
-        PLUGIN_CALL,
-        DISCOVER,
-    ];
-}
-
-pub mod broker {
-    pub const LIST: &str = "sessions.list";
-    pub const CREATE: &str = "sessions.create";
-    pub const START: &str = "sessions.start";
-    pub const STOP: &str = "sessions.stop";
-    pub const DELETE: &str = "sessions.delete";
-    pub const ATTACH: &str = "sessions.attach";
-    pub const DISCOVER: &str = "rpc.discover";
-
-    pub const ALL: &[&str] = &[LIST, CREATE, START, STOP, DELETE, ATTACH, DISCOVER];
-}
-
-pub mod notification {
-    pub const EVENT: &str = "event";
-    /// The connection fell behind and its queued events were dropped. Subscribe again to get a
-    /// fresh snapshot.
-    pub const LAGGED: &str = "events.lagged";
-    /// The session was stopped on purpose. A connection that ends without it means a crash or a
-    /// network failure.
-    pub const CLOSED: &str = "session.closed";
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,7 +36,7 @@ pub struct ImageInput {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PromptResult {
-    Queued { prompt_id: PromptId },
+    Queued { prompt_id: ids::PromptId },
     Command { name: String, output: String },
 }
 
@@ -140,7 +59,7 @@ pub struct UpdateParams {
 pub struct WaitParams {
     /// Wait for the turn that consumed this prompt, instead of merely waiting for the session to idle.
     #[serde(default)]
-    pub prompt_id: Option<PromptId>,
+    pub prompt_id: Option<ids::PromptId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,13 +74,13 @@ impl EventCursor {
     }
 }
 
-impl std::fmt::Display for EventCursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for EventCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.generation, self.sequence)
     }
 }
 
-impl std::str::FromStr for EventCursor {
+impl FromStr for EventCursor {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
@@ -188,7 +107,7 @@ impl Serialize for EventCursor {
 impl<'de> Deserialize<'de> for EventCursor {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
+        text.parse().map_err(de::Error::custom)
     }
 }
 
@@ -204,7 +123,7 @@ pub struct EventsParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EventsPage {
     /// Durable events in ascending sequence order. Volatile streaming events are not replayable.
-    pub events: Vec<crate::EventEnvelope>,
+    pub events: Vec<events::EventEnvelope>,
     pub has_more: bool,
     /// Pass this opaque cursor as `after` to fetch the next page.
     pub next_after: EventCursor,
@@ -217,13 +136,13 @@ pub struct EventsPage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecParams {
-    pub exec_id: ExecId,
+    pub exec_id: ids::ExecId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecWaitParams {
-    pub exec_id: ExecId,
+    pub exec_id: ids::ExecId,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// First unread output byte. Output arriving after it wakes the wait.
@@ -234,7 +153,7 @@ pub struct ExecWaitParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecReadParams {
-    pub exec_id: ExecId,
+    pub exec_id: ids::ExecId,
     /// First output byte to read. Omit it for a bounded head+tail snapshot of the whole log.
     #[serde(default)]
     pub offset: Option<u64>,
@@ -256,7 +175,7 @@ pub enum ExecWaitReason {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecWaitResult {
-    pub exec: Exec,
+    pub exec: records::Exec,
     pub reason: ExecWaitReason,
 }
 
@@ -271,17 +190,17 @@ pub struct ExecOutput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WaitResult {
-    pub outcome: Option<TurnOutcome>,
+    pub outcome: Option<records::TurnOutcome>,
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<TurnId>,
+    pub turn_id: Option<ids::TurnId>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct HistoryParams {
     /// Return messages older than this message id. Without it, return the newest page.
-    pub before: Option<MessageId>,
+    pub before: Option<ids::MessageId>,
     /// Maximum number of messages. The server may return fewer to stay within the wire size limit.
     pub limit: Option<usize>,
 }
@@ -289,17 +208,17 @@ pub struct HistoryParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalParams {
-    pub approval_id: ApprovalId,
-    pub decision: Decision,
+    pub approval_id: ids::ApprovalId,
+    pub decision: records::Decision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ElicitationParams {
-    pub elicitation_id: ElicitationId,
+    pub elicitation_id: ids::ElicitationId,
     #[serde(flatten)]
-    pub action: ElicitationAction,
+    pub action: records::ElicitationAction,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -372,7 +291,7 @@ pub struct CreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_from_config: Option<bool>,
     pub title: Option<String>,
-    pub parent: Option<SessionId>,
+    pub parent: Option<ids::SessionId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -384,14 +303,14 @@ pub struct SessionParams {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionRef {
-    pub session_id: SessionId,
+    pub session_id: ids::SessionId,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
     #[serde(flatten)]
-    pub meta: SessionMeta,
-    pub status: SessionStatus,
+    pub meta: records::SessionMeta,
+    pub status: records::SessionStatus,
     pub updated_at: u64,
     pub message_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,7 +319,8 @@ pub struct SessionSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CreateParams, ElicitationParams, UpdateParams};
+    use crate::records;
 
     #[test]
     fn unset_effort_is_not_sent_to_older_peers() {
@@ -420,7 +340,7 @@ mod tests {
             "content": {"choice": "a"}
         }))
         .unwrap();
-        assert!(matches!(params.action, ElicitationAction::Accept { .. }));
+        assert!(matches!(params.action, records::ElicitationAction::Accept { .. }));
         let serialized = serde_json::to_value(&params).unwrap();
         assert_eq!(serialized["action"], "accept");
         assert_eq!(serialized["content"]["choice"], "a");

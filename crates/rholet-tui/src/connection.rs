@@ -1,8 +1,8 @@
 use anyhow::Result;
 use rholet_client::{Endpoint, Live, RpcClient, SessionConnection, Update};
 use rholet_protocol::{
-    ErrorObject, EventEnvelope, HistoryPage, SessionId, SessionSummary, Snapshot,
-    method::{CommandInfo, CreateParams, Empty, session as methods},
+    ErrorObject, EventEnvelope, HistoryPage, MessageId, SessionId, SessionSummary, Snapshot,
+    method::{CommandInfo, CreateParams, Empty, HistoryParams, session as methods},
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -179,13 +179,13 @@ impl Connection {
         });
     }
 
-    pub fn load_history(&self, rpc: &RpcClient, before: rholet_protocol::MessageId, generation: u64) {
+    pub fn load_history(&self, rpc: &RpcClient, before: MessageId, generation: u64) {
         let (rpc, messages) = (rpc.clone(), self.messages.clone());
         tokio::spawn(async move {
             match rpc
                 .call::<HistoryPage>(
                     methods::HISTORY,
-                    rholet_protocol::method::HistoryParams {
+                    HistoryParams {
                         before: Some(before),
                         limit: None,
                     },
@@ -279,20 +279,43 @@ impl Connection {
             }
         });
     }
+}
 
-    #[cfg(test)]
-    pub fn detached() -> (Self, mpsc::UnboundedReceiver<Message>) {
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{Connection, Message, RETRY, relay, retry_delay};
+    use rholet_client::{Endpoint, LocalBroker, RpcClient, SessionConnection, Wire};
+    use rholet_protocol::{
+        Event, PROTOCOL_VERSION, SessionState,
+        method::{notification, session as methods},
+    };
+    use rholet_store::{Index, Journal, Paths, SessionLock, paths::create_private_dir};
+    use serde_json::{Value, json};
+    use std::{
+        env, fs,
+        path::PathBuf,
+        process,
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        time::Duration,
+    };
+    use tokio::{
+        net::UnixListener,
+        sync::mpsc::{self, UnboundedReceiver},
+        time::{self, Instant},
+    };
+
+    pub(crate) fn detached() -> (Connection, mpsc::UnboundedReceiver<Message>) {
         let (messages, inbox) = mpsc::unbounded_channel();
-        let paths = rholet_store::Paths {
+        let paths = Paths {
             config_dir: "/nonexistent".into(),
             data_dir: "/nonexistent".into(),
             state_dir: "/nonexistent".into(),
             runtime_dir: "/nonexistent".into(),
         };
-        let endpoint = Endpoint::Local(rholet_client::LocalBroker::new(paths, "/nonexistent".into()));
+        let endpoint = Endpoint::Local(LocalBroker::new(paths, "/nonexistent".into()));
         let follower = tokio::spawn(async {}).abort_handle();
         (
-            Self {
+            Connection {
                 endpoint,
                 messages,
                 follower,
@@ -302,17 +325,6 @@ impl Connection {
             inbox,
         )
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rholet_client::{LocalBroker, Wire};
-    use rholet_protocol::{Event, PROTOCOL_VERSION, SessionState, method::notification};
-    use rholet_store::{Index, Journal, Paths, SessionLock, paths::create_private_dir};
-    use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    use tokio::{net::UnixListener, sync::mpsc::UnboundedReceiver};
 
     async fn notify(server: &Wire, method: &str) {
         let line = json!({"jsonrpc": "2.0", "method": method, "params": {}}).to_string();
@@ -379,7 +391,7 @@ mod tests {
 
     /// Running sessions whose processes are played by the test.
     struct Machine {
-        dir: std::path::PathBuf,
+        dir: PathBuf,
         paths: Paths,
     }
 
@@ -392,8 +404,8 @@ mod tests {
     impl Machine {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let name = format!("rholet-tui-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
-            let dir = std::env::temp_dir().join(name);
+            let name = format!("rholet-tui-{}-{}", process::id(), NEXT.fetch_add(1, Relaxed));
+            let dir = env::temp_dir().join(name);
             create_private_dir(&dir).unwrap();
             let paths = Paths {
                 config_dir: dir.join("config"),
@@ -435,7 +447,7 @@ mod tests {
 
     impl Drop for Machine {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = fs::remove_dir_all(&self.dir);
         }
     }
 
@@ -488,7 +500,7 @@ mod tests {
         notify(&server, notification::CLOSED).await;
         drop(server);
         assert!(matches!(inbox.recv().await, Some(Message::Stopped)));
-        let again = tokio::time::timeout(RETRY[0] * 3, session.listener.accept()).await;
+        let again = time::timeout(RETRY[0] * 3, session.listener.accept()).await;
         assert!(again.is_err(), "a stopped session was attached again");
     }
 
@@ -521,7 +533,7 @@ mod tests {
         );
 
         let machine = Machine::new();
-        let (mut connection, mut inbox) = Connection::detached();
+        let (mut connection, mut inbox) = detached();
         connection.endpoint = machine.endpoint();
         connection.switch("missing".into());
         let mut failed = Vec::new();
@@ -530,7 +542,7 @@ mod tests {
                 Some(Message::Disconnected(reason)) => assert!(reason.contains("missing"), "{reason}"),
                 _ => panic!("there is no such session"),
             }
-            failed.push(tokio::time::Instant::now());
+            failed.push(Instant::now());
         }
         assert!(failed[2] - failed[1] >= Duration::from_millis(900));
     }
@@ -540,7 +552,7 @@ mod tests {
         let machine = Machine::new();
         machine.add("one");
         machine.add("two");
-        let (mut connection, mut inbox) = Connection::detached();
+        let (mut connection, mut inbox) = detached();
         connection.endpoint = machine.endpoint();
         connection.list_sessions();
         let Some(Message::Sessions(list)) = inbox.recv().await else {
@@ -554,9 +566,9 @@ mod tests {
     #[tokio::test]
     async fn a_new_session_keeps_the_directory_and_the_model_settings() {
         let machine = Machine::new();
-        let (mut connection, mut inbox) = Connection::detached();
+        let (mut connection, mut inbox) = detached();
         connection.endpoint = machine.endpoint();
-        let cwd = std::fs::canonicalize(&machine.dir).unwrap();
+        let cwd = fs::canonicalize(&machine.dir).unwrap();
         let cwd = cwd.to_str().unwrap();
         connection.create_session(
             cwd.into(),
@@ -580,7 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_call_that_printed_something_reports_output() {
-        let (connection, mut inbox) = Connection::detached();
+        let (connection, mut inbox) = detached();
         let (near, mut server) = Wire::pair();
         let rpc = RpcClient::new(near).0;
         for result in [json!({"output": ""}), json!({}), json!({"output": "done"})] {

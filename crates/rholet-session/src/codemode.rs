@@ -1,6 +1,7 @@
-use crate::{session::Session, tools::ToolCall};
+use crate::session;
+use crate::tools;
 use rholet_plugin::{OpResult, PluginError};
-use rholet_protocol::{Block, CallId};
+use rholet_protocol::{Block, CallId, Event};
 use rquickjs::{CatchResultExt, Context, Function, Object, Runtime, Value as JsValue, context::EvalOptions};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -8,8 +9,13 @@ use std::{
     any::Any,
     cell::RefCell,
     collections::HashSet,
+    mem,
+    panic::{self, AssertUnwindSafe},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        self, Arc,
+        mpsc::{Receiver, RecvTimeoutError, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -70,7 +76,7 @@ struct ToolRequest {
     id: u32,
     name: String,
     args: Option<String>,
-    reply: std::sync::mpsc::Sender<ToolResponse>,
+    reply: Sender<ToolResponse>,
 }
 
 struct ToolResponse {
@@ -830,7 +836,7 @@ fn done_value(outcome: &WorkerOutcome) -> Option<String> {
     })
 }
 
-fn apply_store_writes(session: &Session, plugin: &str, done: Option<&Done>) -> OpResult<()> {
+fn apply_store_writes(session: &session::Session, plugin: &str, done: Option<&Done>) -> OpResult<()> {
     let Some(writes) = done
         .filter(|done| done.ok)
         .and_then(|done| done.writes.as_deref())
@@ -879,7 +885,7 @@ fn apply_store_writes(session: &Session, plugin: &str, done: Option<&Done>) -> O
                 }
             }
             let value = Value::Object(store);
-            (current != &value).then(|| rholet_protocol::Event::PluginStateChanged {
+            (current != &value).then(|| Event::PluginStateChanged {
                 plugin: plugin.into(),
                 key: "store".into(),
                 value,
@@ -1022,8 +1028,8 @@ struct RunningScript<'a, 'js> {
     limit: &'a Limit,
     tools: &'a [CodemodeTool],
     calls: &'a mpsc::UnboundedSender<ToolRequest>,
-    reply: std::sync::mpsc::Sender<ToolResponse>,
-    responses: std::sync::mpsc::Receiver<ToolResponse>,
+    reply: Sender<ToolResponse>,
+    responses: Receiver<ToolResponse>,
     pending: HashSet<u32>,
     output: Vec<OutputItem>,
     done: Option<Done>,
@@ -1063,8 +1069,8 @@ impl RunningScript<'_, '_> {
                     self.pending.remove(&response.id);
                     self.settle(response.id, response.result)?;
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
                     return Err("the session stopped while tool calls were running".into());
                 }
             }
@@ -1074,7 +1080,7 @@ impl RunningScript<'_, '_> {
     /// Returns whether a global was answered, which lets the script go on at once.
     fn handle_events(&mut self) -> Result<bool, String> {
         let mut settled_global = false;
-        for event in std::mem::take(&mut *self.events.borrow_mut()) {
+        for event in mem::take(&mut *self.events.borrow_mut()) {
             match event {
                 VmEvent::Output(item) => self.output.push(item),
                 VmEvent::Done { ok, payload, writes } => {
@@ -1185,7 +1191,7 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
             };
         }
 
-        let (reply, responses) = std::sync::mpsc::channel();
+        let (reply, responses) = sync::mpsc::channel();
         let mut script = RunningScript {
             ctx: &ctx,
             prelude,
@@ -1211,9 +1217,9 @@ fn run_worker(config: WorkerConfig) -> WorkerOutcome {
     })
 }
 
-async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpResult<Value> {
+async fn execute(session: Arc<session::Session>, plugin: String, script: String) -> OpResult<Value> {
     let (code, options) = split_options(&script).map_err(PluginError::new)?;
-    let tools = parse_tools(session.tool_definitions());
+    let tools = parse_tools(session.tools.definitions());
     let max_output_chars = options
         .max_output_tokens
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
@@ -1239,11 +1245,9 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
         {"name": "describeNamespace", "spread": true},
     ]))?;
     let cancel = session
-        .turn
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|turn| turn.cancel.clone())
+        .turns
+        .current()
+        .map(|turn| turn.cancel)
         .unwrap_or_else(|| session.shutdown.clone());
     let worker_cancel = cancel.child_token();
     let _worker_guard = worker_cancel.clone().drop_guard();
@@ -1270,8 +1274,8 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
                 cancel: thread_cancel,
                 timeout,
             };
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker(config)))
-                .unwrap_or_else(|panic| {
+            let outcome =
+                panic::catch_unwind(AssertUnwindSafe(|| run_worker(config))).unwrap_or_else(|panic| {
                     let message = if let Some(text) = panic.downcast_ref::<&str>() {
                         *text
                     } else if let Some(text) = panic.downcast_ref::<String>() {
@@ -1333,8 +1337,12 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
                         },
                         None => json!({}),
                     };
-                    let call = ToolCall::new(CallId::generate(), request.name.clone(), input);
-                    let result = session.run_tool(call, &cancel).await;
+                    let call = tools::ToolCall::new(CallId::generate(), request.name.clone(), input);
+                    let turn = session.turns.current();
+                    let result = session
+                        .tools
+                        .run(call, turn.as_ref().map(|turn| &turn.id), &cancel)
+                        .await;
                     let response = match result {
                         Ok(result) if !result.is_error => Ok(Some(content_value(&result.content).to_string())),
                         Ok(result) => Err(content_error(&result.content)),
@@ -1355,7 +1363,7 @@ async fn execute(session: Arc<Session>, plugin: String, script: String) -> OpRes
     }
 }
 
-pub async fn run(session: Arc<Session>, plugin: String, args: Value) -> OpResult<Value> {
+pub async fn run(session: Arc<session::Session>, plugin: String, args: Value) -> OpResult<Value> {
     let script = args["script"]
         .as_str()
         .ok_or_else(|| PluginError::new("script must be a string"))?
@@ -1365,7 +1373,14 @@ pub async fn run(session: Arc<Session>, plugin: String, args: Value) -> OpResult
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CodemodeTool, WorkerConfig, WorkerOutcome, api_answer, first_sentence, format_result, identifier,
+        namespace_tools, parse_tools, run_worker, search_tools, truncate_middle, ts_type,
+    };
+    use serde_json::{Map, Value, json};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     fn tool(name: &str, description: &str) -> Value {
         json!({"name": name, "description": description, "parameters": {"type": "object"}})

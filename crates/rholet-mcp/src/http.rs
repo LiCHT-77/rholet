@@ -175,7 +175,7 @@ impl StreamableHttpClient for RoutedClient {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{encode, is_sent_anyway};
 
     #[test]
     fn headers_of_the_transport_may_only_be_repeated() {

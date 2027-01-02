@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use rholet_protocol::{ExecId, SessionId};
+use rustix::process;
 use std::{
     env, fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -36,7 +37,7 @@ impl Paths {
                 || {
                     absolute("TMPDIR")
                         .unwrap_or_else(|| "/tmp".into())
-                        .join(format!("rholet-{}", rustix::process::getuid().as_raw()))
+                        .join(format!("rholet-{}", process::getuid().as_raw()))
                 },
                 |p| p.join("rholet"),
             ),
@@ -111,7 +112,7 @@ pub fn create_runtime_dir(path: &Path) -> Result<()> {
     create_private_dir(path)?;
     let meta = fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_dir() && meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o077 == 0,
+        meta.is_dir() && meta.uid() == process::getuid().as_raw() && meta.mode() & 0o077 == 0,
         "{} must be a directory owned by you with mode 0700",
         path.display()
     );
@@ -120,7 +121,8 @@ pub fn create_runtime_dir(path: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Paths, create_runtime_dir};
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
     fn resolve(vars: &[(&str, &str)]) -> Paths {
         Paths::resolve(|key| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.into())).unwrap()
@@ -144,7 +146,6 @@ mod tests {
 
     #[test]
     fn a_world_accessible_runtime_dir_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(create_runtime_dir(dir.path()).is_err());

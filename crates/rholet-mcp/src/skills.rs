@@ -75,8 +75,8 @@ fn same(a: &Value, b: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
+    use super::verify_skill_file;
+    use serde_json::{Value, json};
 
     const URI: &str = "skill://a/SKILL.md";
 

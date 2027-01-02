@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use rholet_protocol::{Event, EventCursor, EventEnvelope, SessionState, SessionSummary};
+use rholet_protocol::{Event, EventCursor, EventEnvelope, SessionState, SessionStatus, SessionSummary};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -139,7 +139,7 @@ impl Journal {
                 len += line.len() as u64;
             }
             file.sync_all()?;
-            std::fs::rename(&temp, &self.path)
+            fs::rename(&temp, &self.path)
                 .with_context(|| format!("cannot replace {}", self.path.display()))?;
             if let Some(parent) = self.path.parent()
                 && let Ok(dir) = File::open(parent)
@@ -153,7 +153,7 @@ impl Journal {
             Ok(())
         })();
         if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
+            let _ = fs::remove_file(&temp);
         }
         result
     }
@@ -289,10 +289,10 @@ pub fn compact_events(state: &SessionState, seq: u64, at: u64) -> Vec<EventEnvel
 }
 
 pub fn summarize(path: &Path) -> Result<Option<SessionSummary>> {
-    let text = std::fs::read(path)?;
+    let text = fs::read(path)?;
     let events = parse(complete_lines(&text), path)?;
     Ok(fold(&events).map(|state| SessionSummary {
-        status: rholet_protocol::SessionStatus::Stopped,
+        status: SessionStatus::Stopped,
         updated_at: events.last().map_or(0, |e| e.at),
         message_count: state.messages.len() as u64,
         meta: state.meta,
@@ -302,8 +302,12 @@ pub fn summarize(path: &Path) -> Result<Option<SessionSummary>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rholet_protocol::{Event, SessionMeta};
+    use super::{Journal, compact_events, fold, summarize};
+    use rholet_protocol::{Event, EventCursor, EventEnvelope, SessionMeta, SessionState};
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write,
+    };
 
     fn created() -> EventEnvelope {
         EventEnvelope {
@@ -362,7 +366,7 @@ mod tests {
     fn a_broken_line_in_the_middle_is_an_error_that_names_the_line() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("j");
-        std::fs::write(&path, "nope\n{}\n").unwrap();
+        fs::write(&path, "nope\n{}\n").unwrap();
         assert!(
             Journal::open(&path)
                 .err()
@@ -459,7 +463,7 @@ mod tests {
         let mut ends = Vec::new();
         for event in [created(), notice(2), notice(4)] {
             journal.append(&event).unwrap();
-            ends.push(std::fs::metadata(&path).unwrap().len() as usize);
+            ends.push(fs::metadata(&path).unwrap().len() as usize);
         }
         assert!(!journal.is_empty());
         let mut raw = OpenOptions::new().append(true).open(&path).unwrap();

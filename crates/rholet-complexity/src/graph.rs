@@ -1,92 +1,83 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
-pub struct Graph(BTreeMap<String, BTreeSet<String>>);
+/// The nodes that each node depends on.
+pub type Edges = BTreeMap<String, BTreeSet<String>>;
 
-impl Graph {
-    pub fn add_module(&mut self, module: &str) {
-        self.0.entry(module.to_owned()).or_default();
-    }
+/// Groups of nodes that all reach each other.
+pub fn cycles(edges: &Edges) -> BTreeSet<BTreeSet<String>> {
+    let reach: BTreeMap<_, _> = edges
+        .keys()
+        .map(|node| (node.as_str(), reach(edges, node)))
+        .collect();
+    reach
+        .iter()
+        .map(|(node, reached)| {
+            let mutual = reached.iter().filter(|other| reach[*other].contains(node));
+            mutual.map(|other| (*other).to_owned()).collect::<BTreeSet<_>>()
+        })
+        .filter(|cycle| cycle.len() > 1)
+        .collect()
+}
 
-    pub fn add_dependency(&mut self, from: &str, to: &str) {
-        self.add_module(to);
-        let dependencies = self.0.entry(from.to_owned()).or_default();
-        if from != to {
-            dependencies.insert(to.to_owned());
-        }
-    }
+/// The share of `nodes` that one of them reaches on average, itself included.
+pub fn propagation_cost(edges: &Edges, nodes: &BTreeSet<String>) -> f64 {
+    let reached = |node: &String| {
+        reach(edges, node)
+            .into_iter()
+            .filter(|other| nodes.contains(*other))
+            .count()
+    };
+    let total: usize = nodes.iter().map(reached).sum();
+    total as f64 / nodes.len().pow(2).max(1) as f64
+}
 
-    pub fn extend(&mut self, other: Self) {
-        self.0.extend(other.0);
-    }
-
-    #[cfg(test)]
-    pub fn dependencies(&self, module: &str) -> impl Iterator<Item = &str> {
-        self.0[module].iter().map(String::as_str)
-    }
-
-    pub fn fan_out(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.0.iter().map(|(module, to)| (module.as_str(), to.len()))
-    }
-
-    pub fn propagation_cost(&self) -> f64 {
-        let reached: usize = self.0.keys().map(|module| self.reach(module).len()).sum();
-        reached as f64 / self.0.len().pow(2).max(1) as f64
-    }
-
-    pub fn cycles(&self) -> BTreeSet<BTreeSet<String>> {
-        let reach: BTreeMap<_, _> = self.0.keys().map(|m| (m.as_str(), self.reach(m))).collect();
-        reach
-            .iter()
-            .map(|(module, reached)| {
-                let mutual = reached.iter().filter(|other| reach[*other].contains(module));
-                mutual.map(|m| (*m).to_owned()).collect::<BTreeSet<_>>()
-            })
-            .filter(|cycle| cycle.len() > 1)
-            .collect()
-    }
-
-    fn reach<'a>(&'a self, from: &'a str) -> BTreeSet<&'a str> {
-        let mut seen = BTreeSet::from([from]);
-        let mut pending = vec![from];
-        while let Some(module) = pending.pop() {
-            for next in &self.0[module] {
-                if seen.insert(next) {
-                    pending.push(next);
-                }
+fn reach<'a>(edges: &'a Edges, from: &'a str) -> BTreeSet<&'a str> {
+    let mut seen = BTreeSet::from([from]);
+    let mut pending = vec![from];
+    while let Some(node) = pending.pop() {
+        for next in &edges[node] {
+            if seen.insert(next) {
+                pending.push(next);
             }
         }
-        seen
     }
+    seen
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Edges, cycles, propagation_cost};
+    use std::collections::BTreeSet;
 
-    fn graph(edges: &[(&str, &str)]) -> Graph {
-        let mut graph = Graph::default();
-        for (from, to) in edges {
-            graph.add_dependency(from, to);
-        }
-        graph
+    fn graph(edges: &[(&str, &[&str])]) -> Edges {
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        edges
+            .iter()
+            .map(|(from, to)| ((*from).to_owned(), owned(to)))
+            .collect()
     }
 
     #[test]
     fn a_chain_has_no_cycle_and_reaches_forward_only() {
-        let graph = graph(&[("a", "b"), ("b", "c")]);
-        assert!(graph.cycles().is_empty());
-        assert_eq!(graph.propagation_cost(), 6.0 / 9.0);
+        let graph = graph(&[("a", &["b"]), ("b", &["c"]), ("c", &[])]);
+        assert!(cycles(&graph).is_empty());
         assert_eq!(
-            graph.fan_out().collect::<Vec<_>>(),
-            [("a", 1), ("b", 1), ("c", 0)]
+            propagation_cost(&graph, &graph.keys().cloned().collect()),
+            6.0 / 9.0
         );
     }
 
     #[test]
-    fn modules_that_reach_each_other_form_one_cycle() {
-        let graph = graph(&[("a", "b"), ("b", "c"), ("c", "a"), ("c", "d"), ("d", "d")]);
+    fn only_the_given_nodes_count_but_the_others_pass_on() {
+        let graph = graph(&[("a", &["crate"]), ("crate", &["b"]), ("b", &[])]);
+        let nodes = ["a", "b"].map(str::to_owned).into();
+        assert_eq!(propagation_cost(&graph, &nodes), 3.0 / 4.0);
+    }
+
+    #[test]
+    fn nodes_that_reach_each_other_form_one_cycle() {
+        let graph = graph(&[("a", &["b"]), ("b", &["c"]), ("c", &["a", "d"]), ("d", &[])]);
         let cycle = ["a", "b", "c"].map(str::to_owned).into();
-        assert_eq!(graph.cycles(), BTreeSet::from([cycle]));
+        assert_eq!(cycles(&graph), BTreeSet::from([cycle]));
     }
 }

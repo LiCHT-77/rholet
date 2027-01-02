@@ -39,7 +39,6 @@ jsonschema = { version = "0.68", default-features = false }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 oauth2 = { version = "5", default-features = false }
 oxc = { version = "0.164", features = ["codegen", "semantic", "transformer"] }
-proc-macro2 = "1"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "rustls", "system-proxy"] }
@@ -59,7 +58,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sse-stream = "0.2"
 strum = { version = "0.28", features = ["derive"] }
-syn = { version = "3", features = ["full", "visit"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.55", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
@@ -80,6 +78,12 @@ unsafe_code = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+absolute_paths = "warn"
+enum_glob_use = "warn"
+inline_modules = "warn"
+mod_module_files = "warn"
+multiple_inherent_impl = "warn"
+wildcard_imports = "warn"
 
 [profile.release]
 codegen-units = 1

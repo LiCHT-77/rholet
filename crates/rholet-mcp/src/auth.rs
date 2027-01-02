@@ -1,7 +1,5 @@
-use crate::{
-    config::{Auth, ClientCredentials, Enterprise, HttpEndpoint, IdentityProvider, OauthClient},
-    store::CredentialFile,
-};
+use crate::config;
+use crate::store;
 use anyhow::{Context, Result, anyhow, bail};
 use oauth2::{ClientSecret, RefreshToken, TokenResponse};
 use rholet_store::Paths;
@@ -15,7 +13,9 @@ use std::{collections::BTreeSet, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    runtime::Handle,
     sync::{Mutex, mpsc},
+    task,
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -32,7 +32,7 @@ pub(crate) struct Credentials {
     pub token: Option<String>,
 }
 
-async fn manager(address: &str, private: bool, issuer: Option<&str>) -> Result<AuthorizationManager> {
+async fn open_manager(address: &str, private: bool, issuer: Option<&str>) -> Result<AuthorizationManager> {
     let mut manager = if private {
         AuthorizationManager::new_allowing_private_addresses(address).await?
     } else {
@@ -54,15 +54,15 @@ async fn scopes(configured: &[String], manager: &AuthorizationManager) -> Vec<St
     }
 }
 
-fn sign_in_file(paths: &Paths, server: &HttpEndpoint) -> Option<CredentialFile> {
+fn sign_in_file(paths: &Paths, server: &config::HttpEndpoint) -> Option<store::CredentialFile> {
     match &server.auth {
-        Auth::Oauth(client) => Some(CredentialFile::new(
+        config::Auth::Oauth(client) => Some(store::CredentialFile::new(
             paths,
             &server.url,
             client.client_id.as_deref(),
         )),
-        Auth::ClientCredentials(_) => None,
-        Auth::Enterprise(Enterprise { idp, .. }) => Some(CredentialFile::new(
+        config::Auth::ClientCredentials(_) => None,
+        config::Auth::Enterprise(config::Enterprise { idp, .. }) => Some(store::CredentialFile::new(
             paths,
             &idp.issuer,
             Some(idp.client_id.as_str()),
@@ -71,19 +71,19 @@ fn sign_in_file(paths: &Paths, server: &HttpEndpoint) -> Option<CredentialFile> 
 }
 
 /// Forgets the sign-in. `false` means there was none.
-pub fn sign_out(paths: &Paths, server: &HttpEndpoint) -> Result<bool> {
+pub fn sign_out(paths: &Paths, server: &config::HttpEndpoint) -> Result<bool> {
     Ok(match sign_in_file(paths, server) {
         Some(file) => file.remove()?,
         None => false,
     })
 }
 
-pub(crate) async fn credentials(paths: &Paths, server: &HttpEndpoint) -> Result<Credentials> {
+pub(crate) async fn credentials(paths: &Paths, server: &config::HttpEndpoint) -> Result<Credentials> {
     let private = server.allow_private_addresses;
     match &server.auth {
-        Auth::Oauth(client) => {
-            let mut manager = manager(&server.url, private, client.issuer.as_deref()).await?;
-            manager.set_credential_store(CredentialFile::new(
+        config::Auth::Oauth(client) => {
+            let mut manager = open_manager(&server.url, private, client.issuer.as_deref()).await?;
+            manager.set_credential_store(store::CredentialFile::new(
                 paths,
                 &server.url,
                 client.client_id.as_deref(),
@@ -96,22 +96,22 @@ pub(crate) async fn credentials(paths: &Paths, server: &HttpEndpoint) -> Result<
             }
             Ok(Credentials { manager, token: None })
         }
-        Auth::ClientCredentials(client) => {
-            let mut manager = manager(&server.url, private, client.issuer.as_deref()).await?;
+        config::Auth::ClientCredentials(client) => {
+            let mut manager = open_manager(&server.url, private, client.issuer.as_deref()).await?;
             manager.set_metadata(manager.resolve_metadata().await?.metadata);
             let config = client_credentials(client, &server.url, &manager).await?;
             manager.configure_client_credentials(&config)?;
             // The SDK's future for signed assertions cannot move between threads.
-            let runtime = tokio::runtime::Handle::current();
+            let runtime = Handle::current();
             let exchange = move || {
                 let exchanged = runtime.block_on(manager.exchange_client_credentials(&config));
                 exchanged.map(|_| manager)
             };
-            let manager = tokio::task::spawn_blocking(exchange).await??;
+            let manager = task::spawn_blocking(exchange).await??;
             Ok(Credentials { manager, token: None })
         }
-        Auth::Enterprise(client) => {
-            let manager = manager(&server.url, private, client.issuer.as_deref()).await?;
+        config::Auth::Enterprise(client) => {
+            let manager = open_manager(&server.url, private, client.issuer.as_deref()).await?;
             let token = enterprise_token(paths, server, client, &manager).await?;
             Ok(Credentials {
                 manager,
@@ -122,7 +122,7 @@ pub(crate) async fn credentials(paths: &Paths, server: &HttpEndpoint) -> Result<
 }
 
 async fn client_credentials(
-    client: &ClientCredentials,
+    client: &config::ClientCredentials,
     resource: &str,
     manager: &AuthorizationManager,
 ) -> Result<ClientCredentialsConfig> {
@@ -173,12 +173,12 @@ fn registration(
 
 async fn enterprise_token(
     paths: &Paths,
-    server: &HttpEndpoint,
-    client: &Enterprise,
+    server: &config::HttpEndpoint,
+    client: &config::Enterprise,
     manager: &AuthorizationManager,
 ) -> Result<String> {
     let idp = &client.idp;
-    let stored = CredentialFile::new(paths, &idp.issuer, Some(&idp.client_id)).read()?;
+    let stored = store::CredentialFile::new(paths, &idp.issuer, Some(&idp.client_id)).read()?;
     let stored = stored.and_then(|stored| stored.token_response);
     let refresh_token = idp.refresh_token.clone().map(RefreshToken::new);
     let refresh_token = refresh_token.or_else(|| stored.as_ref()?.refresh_token().cloned());
@@ -203,7 +203,7 @@ async fn enterprise_token(
     let token_endpoint = match &idp.token_endpoint {
         Some(endpoint) => endpoint.clone(),
         None => {
-            let idp = self::manager(&idp.issuer, server.allow_private_addresses, Some(&idp.issuer)).await?;
+            let idp = open_manager(&idp.issuer, server.allow_private_addresses, Some(&idp.issuer)).await?;
             idp.resolve_metadata().await?.metadata.token_endpoint
         }
     };
@@ -232,7 +232,7 @@ async fn enterprise_token(
 
 /// Refuses a client that the authorization server cannot know. The SDK would register one
 /// dynamically, which MCP deprecated.
-fn check_client(client: &OauthClient, metadata: &AuthorizationMetadata) -> Result<()> {
+fn check_client(client: &config::OauthClient, metadata: &AuthorizationMetadata) -> Result<()> {
     let reads_documents = metadata
         .additional_fields
         .get("client_id_metadata_document_supported")
@@ -267,22 +267,26 @@ pub struct SignIn {
 
 impl SignIn {
     /// `challenge` is the `WWW-Authenticate` header of the refusal that led here.
-    pub async fn start(paths: &Paths, server: &HttpEndpoint, challenge: Option<&str>) -> Result<Self> {
+    pub async fn start(
+        paths: &Paths,
+        server: &config::HttpEndpoint,
+        challenge: Option<&str>,
+    ) -> Result<Self> {
         let private = server.allow_private_addresses;
         match &server.auth {
-            Auth::Oauth(client) => Self::open(paths, &server.url, private, client, challenge).await,
-            Auth::ClientCredentials(_) => {
+            config::Auth::Oauth(client) => Self::open(paths, &server.url, private, client, challenge).await,
+            config::Auth::ClientCredentials(_) => {
                 bail!("this server uses client credentials, which need no sign-in")
             }
-            Auth::Enterprise(Enterprise { idp, .. }) => {
-                let IdentityProvider {
+            config::Auth::Enterprise(config::Enterprise { idp, .. }) => {
+                let config::IdentityProvider {
                     issuer,
                     client_id,
                     client_secret,
                     redirect_port,
                     ..
                 } = idp;
-                let client = OauthClient {
+                let client = config::OauthClient {
                     client_id: Some(client_id.clone()),
                     client_secret: client_secret.clone(),
                     issuer: Some(issuer.clone()),
@@ -299,15 +303,15 @@ impl SignIn {
         paths: &Paths,
         address: &str,
         private: bool,
-        client: &OauthClient,
+        client: &config::OauthClient,
         challenge: Option<&str>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", client.redirect_port)).await;
         let listener = listener.context("cannot wait for the browser")?;
         let redirect_uri = format!("http://127.0.0.1:{}{CALLBACK}", listener.local_addr()?.port());
 
-        let file = CredentialFile::new(paths, address, client.client_id.as_deref());
-        let mut manager = manager(address, private, client.issuer.as_deref()).await?;
+        let file = store::CredentialFile::new(paths, address, client.client_id.as_deref());
+        let mut manager = open_manager(address, private, client.issuer.as_deref()).await?;
         let granted = file.read()?.map(|stored| stored.granted_scopes);
         manager.set_credential_store(file);
         let metadata = manager.resolve_metadata_from_challenge(challenge).await?.metadata;

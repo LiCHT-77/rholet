@@ -1,4 +1,4 @@
-use crate::{Notification, RpcClient};
+use crate::rpc;
 use rholet_protocol::{
     ErrorObject, EventEnvelope, RpcResult, Snapshot,
     method::{Empty, notification, session},
@@ -14,7 +14,7 @@ pub enum Update {
 }
 
 impl Update {
-    pub fn read(notification: Notification) -> RpcResult<Option<Self>> {
+    pub fn read(notification: rpc::Notification) -> RpcResult<Option<Self>> {
         Ok(match notification.method.as_str() {
             notification::EVENT => Some(Self::Event(Box::new(
                 serde_json::from_value(notification.params).map_err(ErrorObject::internal)?,
@@ -27,7 +27,7 @@ impl Update {
 }
 
 impl Live {
-    pub async fn subscribe(rpc: &RpcClient) -> RpcResult<Self> {
+    pub async fn subscribe(rpc: &rpc::RpcClient) -> RpcResult<Self> {
         rpc.call(session::SUBSCRIBE, Empty {}).await.map(Self)
     }
 
@@ -42,7 +42,8 @@ impl Live {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Live;
+    use rholet_protocol::{SessionState, SessionStatus, Snapshot};
     use serde_json::json;
 
     #[test]
@@ -51,8 +52,8 @@ mod tests {
             serde_json::from_value(json!({"id": "s", "cwd": "/", "created_at": 1, "depth": 0})).unwrap();
         let mut live = Live(Snapshot {
             seq: 5,
-            status: rholet_protocol::SessionStatus::Idle,
-            state: rholet_protocol::SessionState::new(meta),
+            status: SessionStatus::Idle,
+            state: SessionState::new(meta),
             has_history: false,
             history_before: None,
         });

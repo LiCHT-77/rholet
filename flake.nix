@@ -87,6 +87,20 @@
           };
         };
 
+      bigCodeAnalysis =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage rec {
+          pname = "big-code-analysis-cli";
+          version = "2.7.0";
+          src = pkgs.fetchCrate {
+            inherit pname version;
+            hash = "sha256-L23xlSl5PkDhLt3DPOQ+/JCd4t2AW4l/Vs6gpOUY7OA=";
+          };
+          cargoHash = "sha256-bFOjr6V+ipPr29iNe3K7We0GB6nUXoqcDDy3ngxNeas=";
+          doCheck = false;
+          meta.mainProgram = "bca";
+        };
+
       mutantsInDiff =
         pkgs:
         pkgs.writeShellApplication {
@@ -134,6 +148,7 @@
             cargo
             cargo-mutants
             cargo-nextest
+            (bigCodeAnalysis pkgs)
             (mutantsInDiff pkgs)
             clippy
             cmake

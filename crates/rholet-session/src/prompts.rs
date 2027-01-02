@@ -1,95 +1,136 @@
-use crate::session::{CommandResult, Session};
+use crate::hub;
+use crate::plugins;
+use crate::turn;
 use rholet_protocol::{
     ErrorObject, Event, PromptId, QueuedPrompt, RpcResult,
     method::{PromptParams, PromptResult},
     state::Block,
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-struct SubmissionGuard {
-    session: Arc<Session>,
+struct Submissions {
+    open: usize,
+    /// Those past the reload of the configuration, which the next reload has to wait for.
+    active: usize,
+    cancel: CancellationToken,
+}
+
+struct SubmissionGuard<'a> {
+    submissions: &'a Mutex<Submissions>,
     active: bool,
 }
 
-impl SubmissionGuard {
+impl SubmissionGuard<'_> {
     fn activate(&mut self) {
         if self.active {
             return;
         }
-        self.session.submissions.lock().unwrap().1 += 1;
+        self.submissions.lock().unwrap().active += 1;
         self.active = true;
     }
 }
 
-impl Drop for SubmissionGuard {
+impl Drop for SubmissionGuard<'_> {
     fn drop(&mut self) {
-        let mut submissions = self.session.submissions.lock().unwrap();
-        submissions.0 = submissions.0.saturating_sub(1);
+        let mut submissions = self.submissions.lock().unwrap();
+        submissions.open = submissions.open.saturating_sub(1);
         if self.active {
-            submissions.1 = submissions.1.saturating_sub(1);
+            submissions.active = submissions.active.saturating_sub(1);
         }
     }
 }
 
-impl Session {
-    fn begin_submission(self: &Arc<Self>) -> (CancellationToken, SubmissionGuard) {
-        let mut submissions = self.submissions.lock().unwrap();
-        if submissions.0 == 0 || submissions.2.is_cancelled() {
-            submissions.2 = self.shutdown.child_token();
+pub struct Prompts {
+    hub: Arc<hub::Hub>,
+    plugins: Arc<plugins::Plugins>,
+    turns: Arc<turn::Turns>,
+    shutdown: CancellationToken,
+    submissions: Mutex<Submissions>,
+}
+
+impl Prompts {
+    pub fn new(
+        hub: Arc<hub::Hub>,
+        plugins: Arc<plugins::Plugins>,
+        turns: Arc<turn::Turns>,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            hub,
+            plugins,
+            turns,
+            shutdown,
+            submissions: Mutex::new(Submissions {
+                open: 0,
+                active: 0,
+                cancel: CancellationToken::new(),
+            }),
         }
-        submissions.0 += 1;
+    }
+
+    pub fn is_submitting(&self) -> bool {
+        self.submissions.lock().unwrap().active > 0
+    }
+
+    fn begin_submission(&self) -> (CancellationToken, SubmissionGuard<'_>) {
+        let mut submissions = self.submissions.lock().unwrap();
+        if submissions.open == 0 || submissions.cancel.is_cancelled() {
+            submissions.cancel = self.shutdown.child_token();
+        }
+        submissions.open += 1;
         (
-            submissions.2.clone(),
+            submissions.cancel.clone(),
             SubmissionGuard {
-                session: self.clone(),
+                submissions: &self.submissions,
                 active: false,
             },
         )
     }
 
-    pub async fn prompt(self: &Arc<Self>, params: PromptParams) -> RpcResult<PromptResult> {
+    pub async fn submit(&self, params: PromptParams) -> RpcResult<PromptResult> {
         let (submit, mut submission) = self.begin_submission();
         let cancelled = || ErrorObject::new(ErrorObject::CONFLICT, "the prompt was cancelled");
         let reload = tokio::select! {
             () = submit.cancelled() => return Err(cancelled()),
-            reload = self.reload_lock.read() => reload,
+            reload = self.plugins.hold_reload() => reload,
         };
         submission.activate();
         drop(reload);
         let mut text = params.text;
         if text.starts_with('/') {
-            self.activate_startup().await;
+            self.plugins.activate_startup().await;
         }
         if let Some(line) = text.strip_prefix('/') {
             let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
             let _ = self
+                .plugins
                 .run_hooks("command.before", json!({"name": name, "args": args}), &submit)
                 .await;
             if submit.is_cancelled() {
                 return Err(cancelled());
             }
-            if self.commands().iter().any(|c| c.name == name) {
-                let result = self.run_command(name, args, &submit).await;
+            if self.plugins.commands().iter().any(|c| c.name == name) {
+                let result = self.plugins.run_command(name, args, &submit).await;
                 if submit.is_cancelled() {
                     return Err(cancelled());
                 }
                 match result? {
-                    CommandResult::Output(output) => {
+                    plugins::CommandResult::Output(output) => {
                         return Ok(PromptResult::Command {
                             name: name.into(),
                             output,
                         });
                     }
-                    CommandResult::Prompt(expanded) => text = expanded,
+                    plugins::CommandResult::Prompt(expanded) => text = expanded,
                 }
             }
         }
         if text.trim().is_empty() && params.images.is_empty() {
             return Err(ErrorObject::invalid_params("the prompt is empty"));
         }
-        self.activate_startup().await;
+        self.plugins.activate_startup().await;
         if submit.is_cancelled() {
             return Err(ErrorObject::new(
                 ErrorObject::CONFLICT,
@@ -97,7 +138,7 @@ impl Session {
             ));
         }
         let payload = json!({"text": text});
-        let submitted = self.run_hooks("prompt.submit", payload, &submit).await;
+        let submitted = self.plugins.run_hooks("prompt.submit", payload, &submit).await;
         if submit.is_cancelled() {
             return Err(ErrorObject::new(
                 ErrorObject::CONFLICT,
@@ -127,7 +168,7 @@ impl Session {
         self.hub
             .commit(Event::PromptQueued { prompt })
             .map_err(ErrorObject::internal)?;
-        self.work.notify_one();
+        self.turns.wake();
         Ok(PromptResult::Queued { prompt_id })
     }
 
@@ -145,10 +186,10 @@ impl Session {
         }
         let submitting = {
             let submissions = self.submissions.lock().unwrap();
-            submissions.2.cancel();
-            submissions.0 > 0
+            submissions.cancel.cancel();
+            submissions.open > 0
         };
-        let turn = self.turn.lock().unwrap().clone();
+        let turn = self.turns.current();
         if let Some(turn) = &turn {
             turn.cancel.cancel();
         }

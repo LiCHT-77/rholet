@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::mem;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -49,7 +50,7 @@ impl Editor {
     }
 
     pub fn take(&mut self) -> String {
-        let text = std::mem::take(&mut self.text);
+        let text = mem::take(&mut self.text);
         self.clear();
         if self.history.last() != Some(&text) && text.len() <= MAX_HISTORY_BYTES {
             self.history_bytes += text.len();
@@ -158,7 +159,7 @@ impl Editor {
             self.move_to(self.line_start(), column);
         } else if let Some(index) = self.recalled.unwrap_or(self.history.len()).checked_sub(1) {
             if self.recalled.is_none() {
-                self.draft = std::mem::take(&mut self.text);
+                self.draft = mem::take(&mut self.text);
             }
             self.recall(index);
         }
@@ -172,7 +173,7 @@ impl Editor {
             if index + 1 < self.history.len() {
                 self.recall(index + 1);
             } else {
-                let draft = std::mem::take(&mut self.draft);
+                let draft = mem::take(&mut self.draft);
                 self.set(draft);
                 self.recalled = None;
             }
@@ -253,7 +254,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Editor, MAX_HISTORY};
 
     fn editor(text: &str) -> Editor {
         let mut editor = Editor::default();

@@ -1,4 +1,8 @@
-use jsonschema::{ValidationError, error::ValidationErrorKind, paths::LocationSegment};
+use jsonschema::{
+    ValidationError,
+    error::{TypeKind, ValidationErrorKind},
+    paths::LocationSegment,
+};
 use serde_json::Value;
 
 /// Checks tool input against its schema, in JSON Schema 2020-12 unless `$schema` names another
@@ -25,8 +29,8 @@ fn explain(what: &str, error: &ValidationError) -> String {
     match error.kind() {
         ValidationErrorKind::Type { kind } => {
             let names: Vec<_> = match kind {
-                jsonschema::error::TypeKind::Single(name) => vec![name.to_string()],
-                jsonschema::error::TypeKind::Multiple(names) => names.iter().map(|n| n.to_string()).collect(),
+                TypeKind::Single(name) => vec![name.to_string()],
+                TypeKind::Multiple(names) => names.iter().map(|n| n.to_string()).collect(),
             };
             format!("{at} must be of type {}", names.join(" or "))
         }
@@ -46,8 +50,9 @@ fn explain(what: &str, error: &ValidationError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
+    use super::validate;
+    use serde_json::{Value, json};
+    use std::fs;
 
     #[test]
     fn names_the_offending_field() {
@@ -114,7 +119,7 @@ mod tests {
     #[test]
     fn a_reference_outside_the_schema_is_not_followed() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), "{}").unwrap();
+        fs::write(file.path(), "{}").unwrap();
         for target in [
             "http://127.0.0.1:9/schema.json".to_owned(),
             format!("file://{}", file.path().display()),

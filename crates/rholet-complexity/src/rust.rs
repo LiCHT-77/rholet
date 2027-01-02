@@ -1,413 +1,272 @@
-use crate::function::{Function, Functions};
-use anyhow::Result;
-use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
-use std::collections::BTreeSet;
-use syn::{
-    Attribute, BinOp, Block, Expr, Item, Meta, Pat, Token, Type, UseTree,
-    parse::Parser,
-    punctuated::Punctuated,
-    visit::{self, Visit},
+use crate::graph;
+use crate::sources;
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    path::Path,
+    process::Command,
 };
 
-pub struct Source {
-    pub functions: Vec<Function>,
-    pub defined: BTreeSet<String>,
-    pub imports: Vec<Import>,
-    pub paths: BTreeSet<Reference>,
+const ROOT_ITEMS: [&str; 5] = ["mod ", "pub mod ", "pub use ", "use std::", "fn main()"];
+const PATH_ROOTS: [&str; 3] = ["crate", "super", "self"];
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
 }
 
-pub struct Import {
-    pub from: Reference,
-    pub name: Option<String>,
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    publish: Option<Vec<String>>,
+    dependencies: Vec<Dependency>,
 }
 
-impl Import {
-    pub fn is_glob(&self) -> bool {
-        self.name.is_none()
-    }
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    kind: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Reference {
-    pub inline_modules: Vec<String>,
-    pub path: Vec<String>,
+pub struct Crate {
+    pub name: String,
+    pub shipped: bool,
+    /// The crates of the workspace that this one builds on.
+    pub dependencies: BTreeSet<String>,
+    /// The modules and crates that each module imports. The crate root is not a module.
+    pub imports: graph::Edges,
 }
 
-pub fn read(source: &str) -> Result<Source> {
-    let file = syn::parse_file(source)?;
-    let mut reader = Reader::default();
-    reader.visit_file(&file);
-    Ok(Source {
-        functions: reader.functions.finish(),
-        defined: file.items.iter().flat_map(defined_names).collect(),
-        imports: reader.imports,
-        paths: reader.paths,
-    })
+#[derive(Debug, PartialEq)]
+enum Line {
+    /// A module of the same crate, as a path below `src`.
+    Module(String),
+    /// A module below the current one.
+    Child(String),
+    Crate(String),
+    Violation(&'static str),
+    Other,
 }
 
-fn defined_names(item: &Item) -> Vec<String> {
-    let ident = match item {
-        Item::Const(i) => &i.ident,
-        Item::Enum(i) => &i.ident,
-        Item::Fn(i) => &i.sig.ident,
-        Item::Mod(i) => &i.ident,
-        Item::Static(i) => &i.ident,
-        Item::Struct(i) => &i.ident,
-        Item::Trait(i) => &i.ident,
-        Item::Type(i) => &i.ident,
-        Item::Macro(i) => return idents(i.mac.tokens.clone()),
-        _ => return Vec::new(),
-    };
-    vec![ident.to_string()]
-}
-
-fn idents(tokens: TokenStream) -> Vec<String> {
-    let ident = |token| match token {
-        TokenTree::Ident(ident) => Some(ident.to_string()),
-        _ => None,
-    };
-    tokens.into_iter().filter_map(ident).collect()
-}
-
-fn is_test(attributes: &[Attribute]) -> bool {
-    attributes.iter().any(|attribute| {
-        let path = attribute.path();
-        path.segments.last().is_some_and(|s| s.ident == "test")
-            || path.is_ident("cfg") && attribute.parse_args().is_ok_and(|meta| needs_test(&meta))
-    })
-}
-
-fn needs_test(condition: &Meta) -> bool {
-    let Meta::List(list) = condition else {
-        return condition.path().is_ident("test");
-    };
-    let Ok(parts) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) else {
-        return false;
-    };
-    (list.path.is_ident("all") && parts.iter().any(needs_test))
-        || (list.path.is_ident("any") && parts.iter().all(needs_test))
-}
-
-#[derive(Default)]
-struct Reader {
-    functions: Functions,
-    inline_modules: Vec<String>,
-    imports: Vec<Import>,
-    paths: BTreeSet<Reference>,
-    closure_name: Option<String>,
-}
-
-impl Reader {
-    fn reference(&self, path: Vec<String>) -> Reference {
-        Reference {
-            inline_modules: self.inline_modules.clone(),
-            path,
+pub fn read(violations: &mut Vec<String>) -> Result<Vec<Crate>> {
+    let packages = packages()?;
+    let names: BTreeSet<_> = packages.iter().map(|package| package.name.clone()).collect();
+    let mut crates = Vec::new();
+    for package in packages {
+        let normal = package.dependencies.into_iter().filter(|it| it.kind.is_none());
+        let dependencies = normal
+            .map(|it| it.name)
+            .filter(|name| names.contains(name))
+            .collect();
+        let directory = format!("crates/{}", package.name);
+        let sources = sources::read(&format!("{directory}/src"), ".rs")?;
+        globs(&sources, violations);
+        if Path::new(&format!("{directory}/tests")).is_dir() {
+            globs(&sources::read(&format!("{directory}/tests"), ".rs")?, violations);
         }
-    }
-
-    fn import(&mut self, tree: &UseTree, mut path: Vec<String>) {
-        let name = match tree {
-            UseTree::Path(next) => {
-                path.push(next.ident.to_string());
-                return self.import(&next.tree, path);
-            }
-            UseTree::Group(group) => {
-                return group
-                    .items
-                    .iter()
-                    .for_each(|tree| self.import(tree, path.clone()));
-            }
-            UseTree::Glob(_) => None,
-            UseTree::Name(item) if item.ident == "self" => path.last().cloned(),
-            UseTree::Name(item) => {
-                path.push(item.ident.to_string());
-                path.last().cloned()
-            }
-            UseTree::Rename(item) => {
-                if item.ident != "self" {
-                    path.push(item.ident.to_string());
-                }
-                Some(item.rename.to_string())
-            }
-        };
-        self.imports.push(Import {
-            from: self.reference(path),
-            name,
+        crates.push(Crate {
+            shipped: package.publish.is_none_or(|registries| !registries.is_empty()),
+            imports: imports(&directory, &sources, &dependencies, violations),
+            dependencies,
+            name: package.name,
         });
     }
+    Ok(crates)
+}
 
-    fn tokens(&mut self, tokens: TokenStream) {
-        if let Ok(expressions) = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens.clone()) {
-            return expressions.iter().for_each(|e| self.visit_expr(e));
-        }
-        if let Ok(statements) = Block::parse_within.parse2(tokens.clone()) {
-            return statements.iter().for_each(|s| self.visit_stmt(s));
-        }
-        let tokens: Vec<_> = tokens.into_iter().collect();
-        let mut path: Vec<String> = Vec::new();
-        let mut joined = false;
-        for (index, token) in tokens.iter().enumerate() {
-            match token {
-                TokenTree::Ident(ident) => {
-                    match ident.to_string().as_str() {
-                        "if" | "while" | "for" | "loop" => self.functions.decide(1),
-                        "match" => self.functions.decide(match_arms(&tokens[index + 1..])),
-                        _ => {}
-                    }
-                    if !joined {
-                        self.keep_path(&mut path);
-                    }
-                    path.push(ident.to_string());
-                    joined = false;
+fn packages() -> Result<Vec<Package>> {
+    let output = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(["metadata", "--format-version=1", "--no-deps", "--locked"])
+        .output()
+        .context("cannot run cargo metadata")?;
+    let problem = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "cargo metadata failed: {problem}");
+    Ok(serde_json::from_slice::<Metadata>(&output.stdout)?.packages)
+}
+
+/// Clippy does not look for these in tests and in `pub use`.
+fn globs(sources: &BTreeMap<String, String>, violations: &mut Vec<String>) {
+    for (file, source) in sources {
+        let is_glob = |line: &&str| line.split("::").skip(1).any(|part| part.starts_with('*'));
+        let globs = source.lines().filter(is_glob);
+        violations.extend(globs.map(|line| format!("{file}: name what you import: {}", line.trim())));
+    }
+}
+
+fn imports(
+    directory: &str,
+    sources: &BTreeMap<String, String>,
+    dependencies: &BTreeSet<String>,
+    violations: &mut Vec<String>,
+) -> graph::Edges {
+    let mut edges = graph::Edges::new();
+    for (file, source) in sources {
+        let is_root = ["lib", "main"]
+            .iter()
+            .any(|root| *file == format!("{directory}/src/{root}.rs"));
+        let mut imported = BTreeSet::new();
+        for line in source.lines().take_while(|line| !line.ends_with("mod tests {")) {
+            let violation = match read_line(line, dependencies) {
+                _ if is_root => (sources.len() > 1 && is_code(line)).then_some("a crate root holds no code"),
+                Line::Module(path) => import(format!("{directory}/src/{path}.rs"), sources, &mut imported),
+                Line::Child(name) => {
+                    let directory = file.trim_end_matches(".rs");
+                    import(format!("{directory}/{name}.rs"), sources, &mut imported)
                 }
-                TokenTree::Punct(punct) if punct.as_char() == ':' => {
-                    joined = joined || punct.spacing() == Spacing::Joint;
+                Line::Crate(name) => {
+                    imported.insert(name);
+                    None
                 }
-                TokenTree::Group(group) => {
-                    joined = false;
-                    self.tokens(group.stream());
-                }
-                _ => joined = false,
-            }
+                Line::Violation(violation) => Some(violation),
+                Line::Other => None,
+            };
+            violations.extend(violation.map(|violation| format!("{file}: {violation}: {}", line.trim())));
         }
-        self.keep_path(&mut path);
-    }
-
-    fn keep_path(&mut self, path: &mut Vec<String>) {
-        if !path.is_empty() {
-            let reference = self.reference(std::mem::take(path));
-            self.paths.insert(reference);
+        if !is_root {
+            edges.insert(file.clone(), imported);
         }
     }
+    edges
+}
 
-    fn function(&mut self, name: String, body: impl FnOnce(&mut Self)) {
-        self.functions.enter(name);
-        body(self);
-        self.functions.leave();
+fn import(
+    module: String,
+    sources: &BTreeMap<String, String>,
+    imported: &mut BTreeSet<String>,
+) -> Option<&'static str> {
+    if sources.contains_key(&module) {
+        imported.insert(module);
+        None
+    } else {
+        Some("import a module by the path of its file, not what is in it")
     }
 }
 
-fn arrows(tokens: &TokenStream) -> usize {
-    let tokens: Vec<_> = tokens.clone().into_iter().collect();
-    tokens
-        .windows(2)
-        .filter(|pair| punct(&pair[0], '=') && punct(&pair[1], '>'))
-        .count()
+fn is_code(line: &str) -> bool {
+    line.starts_with(char::is_alphabetic) && !ROOT_ITEMS.iter().any(|item| line.starts_with(item))
 }
 
-fn punct(token: &TokenTree, c: char) -> bool {
-    matches!(token, TokenTree::Punct(punct) if punct.as_char() == c)
+fn read_line(line: &str, dependencies: &BTreeSet<String>) -> Line {
+    let (visibility, item) = match line.split_once(' ') {
+        Some((visibility, item)) if visibility.starts_with("pub") => (visibility, item),
+        _ => ("", line),
+    };
+    if line.trim_start().starts_with("//") {
+        Line::Other
+    } else if let Some(name) = item.strip_prefix("mod ").and_then(|item| item.strip_suffix(';')) {
+        Line::Child(name.to_owned())
+    } else if let Some(path) = item.strip_prefix("use ") {
+        if visibility.is_empty() {
+            read_import(path.trim_end_matches(';'), dependencies)
+        } else {
+            Line::Violation("only a crate root re-exports")
+        }
+    } else if names_workspace(line, dependencies) {
+        Line::Violation("declare the dependency with a `use` at the top of the file")
+    } else if line.starts_with("impl") && !line.contains(" for ") && line.contains("::") {
+        Line::Violation("the methods of a type belong next to its definition")
+    } else {
+        Line::Other
+    }
 }
 
-fn match_arms(tokens: &[TokenTree]) -> usize {
-    tokens
-        .iter()
-        .find_map(|token| match token {
-            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => Some(arrows(&group.stream())),
-            _ => None,
-        })
-        .unwrap_or(0)
-        .saturating_sub(1)
+fn read_import(path: &str, dependencies: &BTreeSet<String>) -> Line {
+    let path = path.split_once(" as ").map_or(path, |(path, _)| path);
+    let (root, module) = path.split_once("::").unwrap_or((path, ""));
+    if root == "crate" {
+        Line::Module(module.replace("::", "/"))
+    } else if let Some(name) = dependencies.iter().find(|name| name.replace('-', "_") == root) {
+        Line::Crate(name.clone())
+    } else if names_workspace(path, dependencies) {
+        Line::Violation("import one module by its full path")
+    } else {
+        Line::Other
+    }
 }
 
-impl<'ast> Visit<'ast> for Reader {
-    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if is_test(&item.attrs) {
-            return;
-        }
-        let name = item.ident.to_string();
-        self.inline_modules.push(name.clone());
-        self.functions.enter_scope(name);
-        visit::visit_item_mod(self, item);
-        self.functions.leave_scope();
-        self.inline_modules.pop();
-    }
-
-    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        if !is_test(&item.attrs) {
-            self.import(&item.tree, Vec::new());
-        }
-    }
-
-    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        if is_test(&item.attrs) {
-            return;
-        }
-        let name = match &*item.self_ty {
-            Type::Path(path) => path.path.segments.last().map(|s| s.ident.to_string()),
-            _ => None,
-        };
-        self.functions
-            .enter_scope(name.unwrap_or_else(|| "{impl}".to_owned()));
-        visit::visit_item_impl(self, item);
-        self.functions.leave_scope();
-    }
-
-    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-        self.functions.enter_scope(item.ident.to_string());
-        visit::visit_item_trait(self, item);
-        self.functions.leave_scope();
-    }
-
-    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if !is_test(&item.attrs) {
-            self.function(item.sig.ident.to_string(), |r| visit::visit_item_fn(r, item));
-        }
-    }
-
-    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if !is_test(&item.attrs) {
-            self.function(item.sig.ident.to_string(), |r| {
-                visit::visit_impl_item_fn(r, item);
-            });
-        }
-    }
-
-    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-        self.function(item.sig.ident.to_string(), |r| {
-            visit::visit_trait_item_fn(r, item)
-        });
-    }
-
-    fn visit_local(&mut self, local: &'ast syn::Local) {
-        self.functions
-            .decide(local.init.iter().filter(|init| init.diverge.is_some()).count());
-        let closure = local
-            .init
-            .as_ref()
-            .is_some_and(|init| matches!(*init.expr, Expr::Closure(_)));
-        if let (true, Pat::Ident(name)) = (closure, &local.pat) {
-            self.closure_name = Some(name.ident.to_string());
-        }
-        visit::visit_local(self, local);
-    }
-
-    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
-        let name = self.closure_name.take().unwrap_or_else(|| "{closure}".to_owned());
-        self.function(name, |r| visit::visit_expr_closure(r, closure));
-    }
-
-    fn visit_expr_if(&mut self, expression: &'ast syn::ExprIf) {
-        self.functions.decide(1);
-        visit::visit_expr_if(self, expression);
-    }
-
-    fn visit_expr_while(&mut self, expression: &'ast syn::ExprWhile) {
-        self.functions.decide(1);
-        visit::visit_expr_while(self, expression);
-    }
-
-    fn visit_expr_for_loop(&mut self, expression: &'ast syn::ExprForLoop) {
-        self.functions.decide(1);
-        visit::visit_expr_for_loop(self, expression);
-    }
-
-    fn visit_expr_loop(&mut self, expression: &'ast syn::ExprLoop) {
-        self.functions.decide(1);
-        visit::visit_expr_loop(self, expression);
-    }
-
-    fn visit_expr_match(&mut self, expression: &'ast syn::ExprMatch) {
-        self.functions.decide(expression.arms.len().saturating_sub(1));
-        visit::visit_expr_match(self, expression);
-    }
-
-    fn visit_pat_guard(&mut self, guard: &'ast syn::PatGuard) {
-        self.functions.decide(1);
-        visit::visit_pat_guard(self, guard);
-    }
-
-    fn visit_expr_binary(&mut self, expression: &'ast syn::ExprBinary) {
-        if matches!(expression.op, BinOp::And(_) | BinOp::Or(_)) {
-            self.functions.decide(1);
-        }
-        visit::visit_expr_binary(self, expression);
-    }
-
-    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-        if !item.mac.path.is_ident("macro_rules") {
-            visit::visit_item_macro(self, item);
-        }
-    }
-
-    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if mac.path.segments.last().is_some_and(|s| s.ident == "select") {
-            self.functions.decide(arrows(&mac.tokens).saturating_sub(1));
-        }
-        self.visit_path(&mac.path);
-        self.tokens(mac.tokens.clone());
-    }
-
-    fn visit_path(&mut self, path: &'ast syn::Path) {
-        let segments = path.segments.iter().map(|s| s.ident.to_string()).collect();
-        let reference = self.reference(segments);
-        self.paths.insert(reference);
-        visit::visit_path(self, path);
-    }
-
-    fn visit_vis_restricted(&mut self, _: &'ast syn::VisRestricted) {}
+fn names_workspace(text: &str, dependencies: &BTreeSet<String>) -> bool {
+    let crates = dependencies.iter().map(|name| name.replace('-', "_"));
+    let mut roots = PATH_ROOTS.into_iter().map(str::to_owned).chain(crates);
+    roots.any(|root| text.contains(&format!("{root}::")))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Line, imports, is_code, read_line};
 
-    fn complexities(source: &str) -> Vec<(String, usize)> {
-        let functions = read(source).unwrap().functions;
-        functions.into_iter().map(|f| (f.name, f.complexity)).collect()
-    }
-
-    fn complexity(body: &str) -> usize {
-        complexities(&format!("fn f() {{ {body} }}"))[0].1
+    fn line(line: &str) -> Line {
+        read_line(line, &["rholet-store".to_owned()].into())
     }
 
     #[test]
-    fn each_decision_adds_one() {
-        assert_eq!(complexity(""), 1);
-        assert_eq!(complexity("if a && b || c {} else if d {}"), 5);
-        assert_eq!(complexity("for x in y {} while z {} loop { break }"), 4);
-        assert_eq!(complexity("let Some(x) = y else { return };"), 2);
-        assert_eq!(complexity("match x { 1 => {} 2 if y => {} _ => {} }"), 4);
-    }
-
-    #[test]
-    fn propagating_an_error_is_no_decision() {
-        assert_eq!(complexity("a()?; b()?;"), 1);
-    }
-
-    #[test]
-    fn code_in_macros_counts() {
-        assert_eq!(complexity("assert!(a && b);"), 2);
+    fn a_module_is_imported_by_its_path() {
+        assert_eq!(line("use crate::exec;"), Line::Module("exec".into()));
         assert_eq!(
-            complexity("tokio::select! { x = a() => { if x {} } () = b(), if c => return, }"),
-            4
+            line("use crate::exec::process as p;"),
+            Line::Module("exec/process".into())
         );
-        assert_eq!(
-            complexity("tokio::select! { x = a() => match x { A => {}, B => {} }, y = b() => {}, }"),
-            3
-        );
+        assert_eq!(line("pub mod process;"), Line::Child("process".into()));
+        assert_eq!(line("use rholet_store::{"), Line::Crate("rholet-store".into()));
+        assert_eq!(line("use rholet_store as s;"), Line::Crate("rholet-store".into()));
+        assert_eq!(line("use std::fs::{self, File};"), Line::Other);
+        assert_eq!(line("pub(super) fn f() -> Self { Self::new() }"), Line::Other);
     }
 
     #[test]
-    fn closures_count_on_their_own() {
-        let source = "impl T { fn f() { let g = |x| if x {}; h(|| ()); if y {} } }";
-        let expected = [("T::f", 2), ("T::f::g", 2), ("T::f::{closure}", 1)];
-        assert_eq!(
-            complexities(source),
-            expected.map(|(name, n)| (name.to_owned(), n))
-        );
+    fn a_dependency_is_declared_nowhere_else() {
+        let hidden = [
+            "    crate::exec::run();",
+            "    use crate::exec;",
+            "    super::run();",
+            "use super::exec;",
+            "use {crate::exec, std::fs};",
+            "fn f(paths: &rholet_store::Paths) {",
+            "pub use crate::exec::run;",
+            "pub(crate) use rholet_store::Paths;",
+            "impl exec::Process {",
+        ];
+        for hidden in hidden {
+            assert!(matches!(line(hidden), Line::Violation(_)), "{hidden}");
+        }
     }
 
     #[test]
-    fn tests_are_left_out() {
-        let source = r#"
-            #[cfg(test)] mod a { fn f() {} }
-            #[cfg(all(test, target_os = "linux"))] mod b { fn f() {} }
-            #[tokio::test] async fn c() {}
-            #[cfg(not(test))] fn kept() {}
-            #[cfg(any(test, unix))] fn kept_too() {}
-        "#;
-        let names: Vec<_> = complexities(source).into_iter().map(|(name, _)| name).collect();
-        assert_eq!(names, ["kept", "kept_too"]);
+    fn imports_lead_to_files() {
+        let files = [
+            (
+                "c/src/lib.rs",
+                "mod a;\nmod b;\npub use a::run;\nfn helper() {}\n",
+            ),
+            (
+                "c/src/a.rs",
+                "mod inner;\nuse crate::b;\nuse crate::b::Item;\nuse rholet_store::Paths;\n\
+                 #[cfg(test)]\nmod tests {\n    use crate::unseen;\n}\n",
+            ),
+            ("c/src/a/inner.rs", ""),
+            ("c/src/b.rs", ""),
+        ];
+        let files = files
+            .map(|(file, source)| (file.to_owned(), source.to_owned()))
+            .into();
+        let mut violations = Vec::new();
+        let edges = imports("c", &files, &["rholet-store".to_owned()].into(), &mut violations);
+        let expected = ["c/src/a/inner.rs", "c/src/b.rs", "rholet-store"].map(str::to_owned);
+        assert_eq!(edges["c/src/a.rs"], expected.into());
+        assert_eq!(edges.len(), 3);
+        let expected = [
+            "c/src/a.rs: import a module by the path of its file, not what is in it: use crate::b::Item;",
+            "c/src/lib.rs: a crate root holds no code: fn helper() {}",
+        ];
+        assert_eq!(violations, expected);
+    }
+
+    #[test]
+    fn main_may_call_the_module_that_does_the_work() {
+        assert!(!is_code("fn main() -> ExitCode {"));
+        assert!(!is_code("    cli::main()"));
+        assert!(is_code("pub async fn run() {"));
+        assert!(is_code("pub const LIMIT: usize = 1;"));
     }
 }

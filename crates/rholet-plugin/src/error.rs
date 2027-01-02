@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io;
 
 pub type OpResult<T = Value> = Result<T, PluginError>;
 
@@ -36,8 +37,8 @@ impl PluginError {
     }
 }
 
-impl From<std::io::Error> for PluginError {
-    fn from(e: std::io::Error) -> Self {
+impl From<io::Error> for PluginError {
+    fn from(e: io::Error) -> Self {
         Self::new(e)
     }
 }

@@ -1,4 +1,4 @@
-use crate::catalog::{MANIFEST, PluginSpec, installed};
+use crate::catalog;
 use anyhow::{Context, Result, bail, ensure};
 use rholet_protocol::PluginSource;
 use rholet_store::{Paths, paths::create_private_dir};
@@ -12,12 +12,12 @@ use std::{
 
 const REF_KEY: &str = "rholet.ref";
 
-pub fn install(paths: &Paths, source: &str) -> Result<PluginSpec> {
+pub fn install(paths: &Paths, source: &str) -> Result<catalog::PluginSpec> {
     let dir = paths.plugins_dir();
     create_private_dir(&dir)?;
     if Path::new(source).exists() {
         let path = fs::canonicalize(source)?;
-        let spec = PluginSpec::read(&path, PluginSource::Installed)?;
+        let spec = catalog::PluginSpec::read(&path, PluginSource::Installed)?;
         let mut target = dir.join(&spec.manifest.name);
         if path.is_file() {
             target.set_extension(path.extension().unwrap_or(OsStr::new("ts")));
@@ -55,23 +55,24 @@ pub fn install(paths: &Paths, source: &str) -> Result<PluginSpec> {
         check_out(&checkout, reference)?;
     }
     ensure!(
-        checkout.join(MANIFEST).is_file(),
-        "{url} has no {MANIFEST} at its root"
+        checkout.join(catalog::MANIFEST).is_file(),
+        "{url} has no {} at its root",
+        catalog::MANIFEST
     );
-    let name = PluginSpec::read(&checkout, PluginSource::Installed)?
+    let name = catalog::PluginSpec::read(&checkout, PluginSource::Installed)?
         .manifest
         .name;
     ensure_free(paths, &name)?;
     let target = dir.join(&name);
     fs::rename(&checkout, &target)?;
-    PluginSpec::read(&target, PluginSource::Installed)
+    catalog::PluginSpec::read(&target, PluginSource::Installed)
 }
 
 pub fn update(paths: &Paths, only: Option<&str>) -> Result<Vec<(String, String, String)>> {
     let mut changes = Vec::new();
     let mut found = false;
-    for path in installed(paths) {
-        let name = match PluginSpec::read(&path, PluginSource::Installed) {
+    for path in catalog::installed(paths) {
+        let name = match catalog::PluginSpec::read(&path, PluginSource::Installed) {
             Err(_) if only.is_some_and(|only| path.file_stem() != Some(OsStr::new(only))) => continue,
             spec => spec?.manifest.name,
         };
@@ -114,7 +115,7 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
 }
 
 fn find(paths: &Paths, name: &str) -> Option<PathBuf> {
-    installed(paths)
+    catalog::installed(paths)
         .into_iter()
         .find(|p| p.file_stem() == Some(OsStr::new(name)))
 }

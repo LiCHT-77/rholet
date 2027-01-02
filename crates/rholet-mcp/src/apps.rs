@@ -2,12 +2,14 @@
 //! frames of a second origin, under a Content-Security-Policy that this server sends as a header.
 
 use anyhow::{Context, Result};
+use aws_lc_rs::{constant_time, rand};
 use futures_util::{Stream, StreamExt, stream};
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Frame, Incoming},
     header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY},
+    server::conn::http1::Builder,
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
@@ -21,7 +23,11 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{net::TcpListener, sync::mpsc, task::AbortHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{self, mpsc},
+    task::{AbortHandle, JoinSet},
+};
 
 const HOST_PAGE: &str = include_str!("apps/host.html");
 const SANDBOX_PAGE: &str = include_str!("apps/sandbox.html");
@@ -128,7 +134,7 @@ struct Shared {
 
 pub struct AppHost {
     shared: Arc<Shared>,
-    inbox: tokio::sync::Mutex<mpsc::Receiver<AppEvent>>,
+    inbox: sync::Mutex<mpsc::Receiver<AppEvent>>,
     servers: [AbortHandle; 2],
 }
 
@@ -140,7 +146,7 @@ impl Drop for AppHost {
 
 fn secret() -> Result<String> {
     let mut bytes = [0; 24];
-    aws_lc_rs::rand::fill(&mut bytes)
+    rand::fill(&mut bytes)
         .ok()
         .context("there are no random numbers")?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -189,8 +195,7 @@ impl Shared {
         let Some((token, path)) = path.split_once('/') else {
             return refuse(StatusCode::NOT_FOUND);
         };
-        if aws_lc_rs::constant_time::verify_slices_are_equal(token.as_bytes(), self.token.as_bytes()).is_err()
-        {
+        if constant_time::verify_slices_are_equal(token.as_bytes(), self.token.as_bytes()).is_err() {
             return refuse(StatusCode::NOT_FOUND);
         }
         match (request.method(), path) {
@@ -272,7 +277,7 @@ where
     A: Future<Output = Reply> + Send + 'static,
 {
     let serving = tokio::spawn(async move {
-        let mut open = tokio::task::JoinSet::new();
+        let mut open = JoinSet::new();
         while let Ok((stream, _)) = listener.accept().await {
             while open.try_join_next().is_some() {}
             let (answer, origin) = (answer.clone(), origin.clone());
@@ -289,7 +294,7 @@ where
                 }
             });
             open.spawn(async move {
-                let http = hyper::server::conn::http1::Builder::new();
+                let http = Builder::new();
                 let _ = http.serve_connection(TokioIo::new(stream), service).await;
             });
         }
@@ -329,7 +334,7 @@ impl AppHost {
         ];
         Ok(Self {
             shared,
-            inbox: tokio::sync::Mutex::new(inbox),
+            inbox: sync::Mutex::new(inbox),
             servers,
         })
     }
@@ -366,8 +371,10 @@ impl AppHost {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use tokio::{io::AsyncWriteExt, net::TcpStream};
+    use super::{AppCsp, AppEvent, AppHost};
+    use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+    use tokio::{io::AsyncWriteExt, net::TcpStream, time};
 
     #[test]
     fn only_origins_reach_the_policy() {
@@ -424,7 +431,7 @@ mod tests {
 
         drop(stuck);
         while Arc::strong_count(&host.shared) > with_one_tab {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            time::sleep(Duration::from_millis(5)).await;
         }
         assert!(with_one_tab > without_tabs);
         assert!(host.send(json!("still there")));

@@ -1,10 +1,17 @@
 mod common;
 
-use common::*;
+use common::{FLOOD_CONFIG, Home, RH, eventually, exists, kill, long_sleep};
 use serde_json::{Value, json};
-use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
+    process::{Child, Stdio},
+    time::Duration,
+};
+use tokio::{process::Command, task, time};
 
-struct Server(std::process::Child);
+struct Server(Child);
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -36,7 +43,7 @@ async fn run_prints_the_answer_and_nothing_else_on_stdout() {
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = command.spawn().unwrap();
     child.stdin.take().unwrap().write_all(b"from stdin\n").unwrap();
-    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+    let output = task::spawn_blocking(move || child.wait_with_output().unwrap())
         .await
         .unwrap();
     let events: Vec<Value> = String::from_utf8(output.stdout)
@@ -82,10 +89,7 @@ async fn run_answers_an_approval_that_was_requested_while_events_were_dropped() 
     let prompt = r#"calls flood {} | bash {"command": "echo yes > run.txt"}"#;
     let mut command = home.command(&["run", "-s", &id, "--on-approval", "allow", prompt]);
     command.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut run = tokio::process::Command::from(command)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut run = Command::from(command).kill_on_drop(true).spawn().unwrap();
     eventually("the prompt is queued", async || {
         other.call("session.get", json!({})).await["state"]["queue"] != json!([])
     })
@@ -104,7 +108,7 @@ async fn run_answers_an_approval_that_was_requested_while_events_were_dropped() 
     .await;
     kill(run.id().unwrap(), "CONT");
 
-    let status = tokio::time::timeout(std::time::Duration::from_secs(20), run.wait())
+    let status = time::timeout(Duration::from_secs(20), run.wait())
         .await
         .expect("rh run answers the approval")
         .unwrap();
@@ -147,7 +151,7 @@ async fn run_leaves_a_session_with_running_executions_alive() {
         r#"call bash {{"command":"sleep 1.2; echo continued > '{}'","timeout_seconds":1}}"#,
         continued.display()
     );
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), home.rh(&["run", &prompt]))
+    let output = time::timeout(Duration::from_secs(10), home.rh(&["run", &prompt]))
         .await
         .expect("rh run finishes while the execution continues");
     assert!(
@@ -177,7 +181,7 @@ async fn run_cancels_a_form_it_cannot_display() {
     let home = Home::new("").await;
     let prompt =
         r#"call ask_user {"message":"Need input","questions":[{"key":"answer","question":"Say something"}]}"#;
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), home.rh(&["run", prompt]))
+    let output = time::timeout(Duration::from_secs(10), home.rh(&["run", prompt]))
         .await
         .expect("rh run finishes instead of waiting for input");
     assert!(
@@ -217,7 +221,7 @@ async fn a_queued_run_does_not_cancel_the_current_turns_form() {
             .is_some_and(|elicitations| elicitations.len() == 1)
     })
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     let state = home.json(&["call", &id, "session.get"]).await["state"].clone();
     assert_eq!(state["elicitations"].as_array().unwrap().len(), 1, "{state}");
 
@@ -238,7 +242,7 @@ async fn missing_ca_certificates_are_explained_and_do_not_hang() {
         command
     };
     let run = async |args: &[&str]| {
-        tokio::time::timeout(std::time::Duration::from_secs(10), home.output(command(args)))
+        time::timeout(Duration::from_secs(10), home.output(command(args)))
             .await
             .expect("rh finishes instead of hanging")
     };
@@ -398,7 +402,7 @@ async fn connect_speaks_json_rpc_on_stdio_including_batches() {
         .unwrap()
         .write_all(format!("{batch}\n").as_bytes())
         .unwrap();
-    let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+    let output = task::spawn_blocking(move || child.wait_with_output().unwrap())
         .await
         .unwrap();
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -457,7 +461,6 @@ async fn a_new_plugin_works_right_after_installing_it() {
 
 #[tokio::test]
 async fn a_websocket_remote_needs_the_token_and_then_works_like_a_local_one() {
-    use std::io::{BufRead, BufReader};
     let home = Home::new("").await;
     let mut server = home.command(&["serve", "--listen", "127.0.0.1:0"]);
     let mut server = Server(server.stdout(Stdio::piped()).spawn().unwrap());
@@ -510,7 +513,7 @@ async fn an_ssh_remote_runs_rh_on_the_other_side() {
                [ \"$1\" = me@there ] || { echo \"Could not resolve hostname $1\" >&2; exit 255; }\nshift\nexec \"$@\"\n";
     fs::write(bin.join("ssh"), ssh).unwrap();
     fs::set_permissions(bin.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap());
     let run = async |host: &str| {
         let mut command = home.command(&["--remote", host, "--remote-rh", RH, "run", "over ssh"]);
         command.env("PATH", &path);

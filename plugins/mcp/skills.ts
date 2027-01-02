@@ -62,8 +62,11 @@ const invalid = (skill: any): string | undefined => {
     return "its entry is incomplete";
   }
   if (name.includes("/") || !skill.uri.endsWith(`/${name}${SKILL_FILE}`)) return "its address does not end with its name";
+  return skill.resources === "dynamic" ? undefined : invalidFiles(skill);
+};
+
+const invalidFiles = (skill: any): string | undefined => {
   const { resources } = skill;
-  if (resources === "dynamic") return undefined;
   if (!Array.isArray(resources)) return "its entry does not list its files";
   if (resources.length > MAX_FILES) return `it has more than ${MAX_FILES} files`;
   if (!resources.every(({ uri, size }) => typeof uri === "string" && contains(skill, uri) && size >= 0)) {

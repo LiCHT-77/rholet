@@ -1,6 +1,6 @@
-use base64::Engine;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rholet_protocol::{SessionState, SessionStatus, Snapshot, ToolStatus, TurnOutcome};
-use std::io::{Stdout, Write};
+use std::io::{self, Stdout, Write};
 
 const APP: &str = "rholet";
 const MAX_MESSAGE_BYTES: usize = 2048;
@@ -13,7 +13,7 @@ pub struct ProgramStatus<W = Stdout> {
 
 impl ProgramStatus {
     pub fn new() -> Self {
-        Self::with_output(std::io::stdout())
+        Self::with_output(io::stdout())
     }
 }
 
@@ -134,7 +134,7 @@ fn body(state: &str, extra: Option<(&str, &str)>, message: Option<&str>) -> Stri
         let message = single_line(message, MAX_MESSAGE_BYTES);
         if !message.is_empty() {
             body.push_str(":msg=");
-            body.push_str(&base64::engine::general_purpose::STANDARD.encode(message));
+            body.push_str(&STANDARD.encode(message));
         }
     }
     body
@@ -154,8 +154,13 @@ fn single_line(text: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rholet_protocol::{Approval, ChatMessage, Elicitation, MessageId, Role, SessionMeta};
+    use super::{MAX_MESSAGE_BYTES, ProgramStatus, body, report_body, sequence, single_line};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rholet_protocol::{
+        Approval, Block, ChatMessage, Elicitation, ElicitationMode, MessageId, Role, SessionMeta,
+        SessionState, SessionStatus, Snapshot, ToolRun, ToolStatus, TurnOutcome,
+    };
+    use std::mem;
 
     fn snapshot(status: SessionStatus) -> Snapshot {
         Snapshot {
@@ -180,14 +185,14 @@ mod tests {
 
     fn decode_message(body: &str) -> String {
         let encoded = body.rsplit_once(":msg=").unwrap().1;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let bytes = STANDARD.decode(encoded).unwrap();
         String::from_utf8(bytes).unwrap()
     }
 
     #[test]
     fn running_reports_working_with_the_current_tool() {
         let mut snapshot = snapshot(SessionStatus::Running);
-        snapshot.state.tools.push(rholet_protocol::ToolRun {
+        snapshot.state.tools.push(ToolRun {
             call_id: "call".into(),
             name: "bash".into(),
             input: serde_json::json!({}),
@@ -224,7 +229,7 @@ mod tests {
             id: "elicitation".into(),
             call_id: None,
             message: "which branch?".into(),
-            mode: rholet_protocol::ElicitationMode::Form {
+            mode: ElicitationMode::Form {
                 requested_schema: serde_json::json!({}),
             },
             created_at: 0,
@@ -241,7 +246,7 @@ mod tests {
         snapshot.state.messages.push(ChatMessage {
             id: MessageId::from("message"),
             role: Role::Assistant,
-            blocks: vec![rholet_protocol::Block::Text {
+            blocks: vec![Block::Text {
                 text: "first line\nsecond line".into(),
             }],
             created_at: 0,
@@ -291,7 +296,7 @@ mod tests {
         let mut status = ProgramStatus::with_output(Vec::new());
         let mut written = |act: &dyn Fn(&mut ProgramStatus<Vec<u8>>)| {
             act(&mut status);
-            String::from_utf8(std::mem::take(&mut status.output)).unwrap()
+            String::from_utf8(mem::take(&mut status.output)).unwrap()
         };
         let idle = snapshot(SessionStatus::Idle);
         assert_eq!(written(&|s| s.clear()), "");

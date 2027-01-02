@@ -1,6 +1,4 @@
-use crate::text::{
-    CopyText, MappedLine, TextLink, plain, plain_with_tab_stops, wrap_mapped_with_copy_prefix_and_links,
-};
+use crate::text;
 use comrak::{
     Arena, Node, Options,
     nodes::{ListDelimType, ListType, NodeList, NodeTable, NodeValue, TableAlignment},
@@ -10,6 +8,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 /// Rendering recurses, so deeper nesting is shown as its source instead.
@@ -19,10 +18,10 @@ const DIM: Style = Style::new().fg(Color::DarkGray);
 const CODE: Color = Color::Cyan;
 
 type Spans = Vec<Span<'static>>;
-type TableLine = (Spans, Vec<TextLink>);
+type TableLine = (Spans, Vec<text::TextLink>);
 
-pub fn markdown_mapped(text: &str, width: usize, base: Style) -> Vec<MappedLine> {
-    let source = plain_with_tab_stops(text);
+pub fn markdown_mapped(text: &str, width: usize, base: Style) -> Vec<text::MappedLine> {
+    let source = text::plain_with_tab_stops(text);
     let mut options = Options::default();
     options.extension.strikethrough = true;
     options.extension.table = true;
@@ -54,7 +53,7 @@ struct Marker {
 struct InlineLine {
     indent: String,
     spans: Spans,
-    links: Vec<TextLink>,
+    links: Vec<text::TextLink>,
 }
 
 struct Renderer<'s> {
@@ -64,7 +63,7 @@ struct Renderer<'s> {
     prefix: String,
     quoted: bool,
     marker: Option<Marker>,
-    lines: Vec<MappedLine>,
+    lines: Vec<text::MappedLine>,
 }
 
 impl Renderer<'_> {
@@ -178,7 +177,7 @@ impl Renderer<'_> {
     fn inline(&self, node: Node<'_>, style: Style, depth: usize, lines: &mut Vec<InlineLine>) {
         let mut push = |text: &str, style: Style| {
             // Entities such as `&#27;` can bring control characters back.
-            let text = plain(text).replace('\n', " ");
+            let text = text::plain(text).replace('\n', " ");
             if let Some(line) = lines.last_mut()
                 && !text.is_empty()
             {
@@ -262,7 +261,9 @@ impl Renderer<'_> {
                     .map(|(cell, width)| {
                         cell.into_iter()
                             .flat_map(|(spans, links)| {
-                                wrap_mapped_with_copy_prefix_and_links(spans, *width, "", "", "", &links)
+                                text::wrap_mapped_with_copy_prefix_and_links(
+                                    spans, *width, "", "", "", &links,
+                                )
                             })
                             .map(|mapped| (mapped.line.spans, mapped.copy.links))
                             .collect()
@@ -371,7 +372,7 @@ impl Renderer<'_> {
         self.emit_with_links(spans, indent, Vec::new());
     }
 
-    fn emit_with_links(&mut self, mut spans: Spans, indent: &str, mut links: Vec<TextLink>) {
+    fn emit_with_links(&mut self, mut spans: Spans, indent: &str, mut links: Vec<text::TextLink>) {
         let rest = format!("{}{indent}", self.prefix);
         let (first, outer) = match self.marker.take() {
             Some(marker) => {
@@ -407,9 +408,10 @@ impl Renderer<'_> {
         first: &str,
         rest: &str,
         copied: &str,
-        links: &[TextLink],
+        links: &[text::TextLink],
     ) {
-        let mut lines = wrap_mapped_with_copy_prefix_and_links(spans, self.width, first, rest, copied, links);
+        let mut lines =
+            text::wrap_mapped_with_copy_prefix_and_links(spans, self.width, first, rest, copied, links);
         if self.quoted {
             for mapped in &mut lines {
                 mapped.line.spans[0].style = DIM;
@@ -422,7 +424,7 @@ impl Renderer<'_> {
         self.push_verbatim_with_links(spans, copied, Vec::new());
     }
 
-    fn push_verbatim_with_links(&mut self, mut spans: Spans, copied: String, links: Vec<TextLink>) {
+    fn push_verbatim_with_links(&mut self, mut spans: Spans, copied: String, links: Vec<text::TextLink>) {
         let prefix_width = if copied.is_empty() {
             self.width
         } else {
@@ -430,9 +432,9 @@ impl Renderer<'_> {
         };
         let style = if self.quoted { DIM } else { self.base };
         spans.insert(0, Span::styled(self.prefix.clone(), style));
-        self.lines.push(MappedLine {
+        self.lines.push(text::MappedLine {
             line: Line::from(spans),
-            copy: CopyText {
+            copy: text::CopyText {
                 prefix_width,
                 copied_prefix_width: 0,
                 continuation: false,
@@ -469,10 +471,10 @@ fn link_label(
         .flat_map(|(i, line)| &line.spans[if i == 0 { first_span } else { 0 }..])
         .map(|span| span.content.as_ref())
         .collect();
-    let url: std::sync::Arc<str> = plain(url).into();
+    let url: Arc<str> = text::plain(url).into();
     if !url.is_empty() {
         for (index, line) in lines.iter_mut().enumerate().skip(first_line) {
-            line.links.push(TextLink {
+            line.links.push(text::TextLink {
                 start: if index == first_line { first_width } else { 0 },
                 end: spans_width(&line.spans),
                 url: url.clone(),
@@ -485,13 +487,13 @@ fn link_label(
         line.spans.push(Span::styled(url.to_string(), style));
         let end = spans_width(&line.spans);
         if !url.is_empty() {
-            line.links.push(TextLink { start, end, url });
+            line.links.push(text::TextLink { start, end, url });
         }
     } else if !url.is_empty() && label != url.strip_prefix("mailto:").unwrap_or(url.as_ref()) {
         let start = spans_width(&line.spans) + 2;
         let end = start + url.width();
         line.spans.push(Span::styled(format!(" ({url})"), DIM));
-        line.links.push(TextLink { start, end, url });
+        line.links.push(text::TextLink { start, end, url });
     }
 }
 
@@ -511,7 +513,7 @@ fn column_widths(rows: &[Vec<Vec<TableLine>>], columns: usize, available: usize)
     Some(widths)
 }
 
-fn join_lines(lines: &[TableLine]) -> (Spans, Vec<TextLink>) {
+fn join_lines(lines: &[TableLine]) -> (Spans, Vec<text::TextLink>) {
     let mut spans = Vec::new();
     let mut links = Vec::new();
     for (index, (line, line_links)) in lines.iter().enumerate() {
@@ -521,7 +523,7 @@ fn join_lines(lines: &[TableLine]) -> (Spans, Vec<TextLink>) {
         let base = spans_width(&spans);
         spans.extend(line.iter().cloned());
         for link in line_links {
-            links.push(TextLink {
+            links.push(text::TextLink {
                 start: base + link.start,
                 end: base + link.end,
                 url: link.url.clone(),
@@ -542,7 +544,10 @@ fn is_line_break(html: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CODE, DIM, markdown_mapped};
+    use crate::text;
+    use ratatui::style::{Color, Modifier, Style};
+    use unicode_width::UnicodeWidthStr;
 
     fn render(text: &str, width: usize) -> Vec<String> {
         markdown_mapped(text, width, Style::new())
@@ -758,7 +763,7 @@ mod tests {
             .into_iter()
             .flat_map(|mapped| {
                 let text = mapped.copy.text;
-                let covered = move |link: TextLink| {
+                let covered = move |link: text::TextLink| {
                     let mut column = 0;
                     let inside = text.chars().filter(|c| {
                         let start = column;

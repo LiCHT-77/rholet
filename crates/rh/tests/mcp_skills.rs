@@ -1,6 +1,10 @@
 mod common;
 
-use common::{mcp::*, *};
+use aws_lc_rs::digest::{self, SHA256};
+use common::{
+    Client, Home,
+    mcp::{Stub, not_found},
+};
 use rholet_protocol::{Approval, Event};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -18,7 +22,7 @@ fn files(steps: &str) -> Files {
 fn entry(files: &Files) -> Value {
     let files = files.lock().unwrap();
     let resources = files.iter().map(|(uri, text)| {
-        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+        let hash = digest::digest(&SHA256, text.as_bytes());
         let hash: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         json!({"uri": uri, "size": text.len(), "digest": format!("sha256:{hash}")})
     });

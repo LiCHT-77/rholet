@@ -1,7 +1,7 @@
 use rholet_protocol::PluginSource;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, mem};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,7 +71,7 @@ impl Registry {
 
     pub fn remove_plugin(&mut self, plugin: &str) -> Vec<Entry> {
         let mut removed = Vec::new();
-        let mut entries = std::mem::take(&mut self.entries);
+        let mut entries = mem::take(&mut self.entries);
         entries.retain(|e| {
             if e.plugin == plugin {
                 removed.push(e.clone());
@@ -120,7 +120,10 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Kind, Offer, Registry};
+    use rholet_protocol::PluginSource;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
 
     #[test]
     fn external_plugins_override_built_in_ones_whatever_the_load_order() {

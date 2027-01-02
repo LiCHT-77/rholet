@@ -1,12 +1,20 @@
 mod common;
 
-use common::*;
-use rholet_protocol::Event;
+use common::{Home, PAGE_CONFIG, RH, eventually, kill};
+use rholet_protocol::{Event, SessionId, TurnOutcome};
+use rholet_store::lock;
 use serde_json::json;
-use std::process::Command;
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Command,
+    time::Duration,
+};
+use tokio::time;
 
 struct Terminal {
-    socket: std::path::PathBuf,
+    socket: PathBuf,
 }
 
 impl Terminal {
@@ -59,7 +67,7 @@ impl Terminal {
             if found().await {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            time::sleep(Duration::from_millis(25)).await;
         }
         panic!("{text:?} is not in\n{}", self.tmux(&["capture-pane", "-p"]));
     }
@@ -112,7 +120,7 @@ async fn two_terminals_share_a_session_and_survive_each_other() {
     let id = sessions[0]["id"].as_str().unwrap().to_owned();
     let pid = first.tmux(&["display-message", "-p", "#{pane_pid}"]);
     kill(pid.trim().parse().unwrap(), "KILL");
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    time::sleep(Duration::from_millis(400)).await;
     second.tmux(&["send-keys", "y"]);
     second.tmux(&["send-keys", "Enter"]);
     second.shows("done: wrote n.txt").await;
@@ -176,10 +184,10 @@ async fn quit_in_the_tui_ends_the_session_and_leaves() {
     let tui = Terminal::open(&home, "quit.sock", RH);
     tui.shows("idle").await;
     let sessions = home.json(&["list", "--json"]).await;
-    let id = rholet_protocol::SessionId::from(sessions[0]["id"].as_str().unwrap());
+    let id = SessionId::from(sessions[0]["id"].as_str().unwrap());
     tui.type_line("/quit");
     eventually("the session stopped", async || {
-        rholet_store::lock::probe(&home.paths().lock_file(&id)).is_none()
+        lock::probe(&home.paths().lock_file(&id)).is_none()
     })
     .await;
     assert_eq!(
@@ -199,7 +207,7 @@ async fn the_tui_approves_cancels_and_comes_back_after_a_crash() {
     tui.type_line(r#"call bash {"command": "echo ok"}"#);
     tui.shows("$ echo ok").await;
     tui.shows("Allow this?").await;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    time::sleep(Duration::from_millis(400)).await;
     tui.tmux(&["send-keys", "y"]);
     tui.tmux(&["send-keys", "Enter"]);
     tui.shows("done: ok").await;
@@ -212,7 +220,7 @@ async fn the_tui_approves_cancels_and_comes_back_after_a_crash() {
             matches!(
                 e,
                 Event::TurnFinished {
-                    outcome: rholet_protocol::TurnOutcome::Cancelled,
+                    outcome: TurnOutcome::Cancelled,
                     ..
                 }
             )
@@ -223,7 +231,7 @@ async fn the_tui_approves_cancels_and_comes_back_after_a_crash() {
     let before = home.pid(&id);
     kill(before, "KILL");
     eventually("the session came back", async || {
-        rholet_store::lock::probe(&home.paths().lock_file(&id)).is_some_and(|live| live.pid != before)
+        lock::probe(&home.paths().lock_file(&id)).is_some_and(|live| live.pid != before)
     })
     .await;
     tui.shows("idle").await;
@@ -232,7 +240,7 @@ async fn the_tui_approves_cancels_and_comes_back_after_a_crash() {
 
     home.ok(&["stop", id.as_str()]).await;
     tui.shows("the session was stopped").await;
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    time::sleep(Duration::from_millis(500)).await;
     assert_eq!(home.json(&["list", "--json"]).await[0]["status"], "stopped");
     tui.tmux(&["send-keys", "r"]);
     tui.shows("idle").await;
@@ -283,7 +291,6 @@ async fn leaving_the_tui_gives_the_terminal_back() {
 
 #[tokio::test]
 async fn a_page_is_opened_with_the_browser_of_this_machine() {
-    use std::os::unix::fs::PermissionsExt;
     let home = Home::new(PAGE_CONFIG).await;
     home.write_page_plugin();
     let opener = home.path(if cfg!(target_os = "macos") {
@@ -297,8 +304,8 @@ async fn a_page_is_opened_with_the_browser_of_this_machine() {
         opened.display(),
         works.display()
     );
-    std::fs::write(&opener, script).unwrap();
-    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&opener, script).unwrap();
+    fs::set_permissions(&opener, Permissions::from_mode(0o755)).unwrap();
     let command = format!("sh -c 'PATH=\"{}:$PATH\" exec {RH}'", home.dir.path().display());
     let tui = Terminal::open(&home, "page.sock", &command);
     tui.shows("idle").await;
@@ -306,11 +313,11 @@ async fn a_page_is_opened_with_the_browser_of_this_machine() {
     tui.shows("Enter your API key").await;
     tui.tmux(&["send-keys", "Enter"]);
     tui.shows("No browser could be started here").await;
-    std::fs::write(&works, "").unwrap();
+    fs::write(&works, "").unwrap();
     tui.tmux(&["send-keys", "Enter"]);
     tui.shows(r#"done: {"action":"accept"}"#).await;
     assert_eq!(
-        std::fs::read_to_string(&opened).unwrap(),
+        fs::read_to_string(&opened).unwrap(),
         "https://mcp.example.com/key\n".repeat(2)
     );
 }

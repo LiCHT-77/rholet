@@ -1,4 +1,4 @@
-use crate::editor::Editor;
+use crate::editor;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rholet_protocol::{
     Elicitation, ElicitationAction, ElicitationId, ElicitationMode, REQUIRED_ALTERNATIVE_META,
@@ -16,7 +16,7 @@ pub struct Choice {
 
 pub enum Control {
     Text {
-        editor: Editor,
+        editor: editor::Editor,
         kind: TextKind,
     },
     Boolean {
@@ -343,7 +343,7 @@ impl Form {
         self.error = None;
     }
 
-    pub fn focused_text(&mut self) -> Option<&mut Editor> {
+    pub fn focused_text(&mut self) -> Option<&mut editor::Editor> {
         match self.fields.get_mut(self.focus).map(|field| &mut field.control) {
             Some(Control::Text { editor, .. }) => Some(editor),
             _ => None,
@@ -461,8 +461,8 @@ impl Form {
     }
 }
 
-fn editor_with_default(object: &Map<String, Value>) -> Editor {
-    let mut editor = Editor::default();
+fn editor_with_default(object: &Map<String, Value>) -> editor::Editor {
+    let mut editor = editor::Editor::default();
     if let Some(default) = object.get("default") {
         if let Some(text) = default.as_str() {
             editor.set(text);
@@ -475,8 +475,10 @@ fn editor_with_default(object: &Map<String, Value>) -> Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
+    use super::{Form, FormKey};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use rholet_protocol::{Elicitation, ElicitationMode};
+    use serde_json::{Value, json};
 
     fn form(properties: Value) -> Form {
         form_requiring(properties, json!([]))

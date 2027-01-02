@@ -7,6 +7,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
 };
+use tokio::task;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Host {
@@ -94,7 +95,7 @@ impl Store {
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        let lock = tokio::task::spawn_blocking(move || lock.lock().map(|()| lock)).await??;
+        let lock = task::spawn_blocking(move || lock.lock().map(|()| lock)).await??;
         let host = self.read()?.unwrap_or_else(|| Host {
             id: uuid::Uuid::new_v4().urn().to_string(),
             account: None,
@@ -120,7 +121,7 @@ impl LockedStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Tokens;
 
     #[test]
     fn a_token_has_expired_from_the_moment_it_names() {

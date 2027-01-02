@@ -93,22 +93,24 @@ const finishBlock = (block: any): StreamEvent | undefined => {
   }
 };
 
+const beginning = ({ id, usage }: any): StreamEvent[] => [
+  ...(typeof id === "string" ? [{ type: "response" as const, id }] : []),
+  {
+    type: "usage",
+    input_tokens: usage.input_tokens ?? 0,
+    cache_read_tokens: usage.cache_read_input_tokens ?? 0,
+    cache_write_tokens: usage.cache_creation_input_tokens ?? 0,
+  },
+];
+
 async function* readStream(response: Response): AsyncGenerator<StreamEvent> {
   const open = new Map<number, any>();
   for await (const { data } of response.events()) {
     const event = JSON.parse(data);
     switch (event.type) {
-      case "message_start": {
-        const usage = event.message.usage;
-        if (typeof event.message.id === "string") yield { type: "response", id: event.message.id };
-        yield {
-          type: "usage",
-          input_tokens: usage.input_tokens ?? 0,
-          cache_read_tokens: usage.cache_read_input_tokens ?? 0,
-          cache_write_tokens: usage.cache_creation_input_tokens ?? 0,
-        };
+      case "message_start":
+        yield* beginning(event.message);
         break;
-      }
       case "content_block_start":
         open.set(event.index, { ...event.content_block, json: "" });
         break;

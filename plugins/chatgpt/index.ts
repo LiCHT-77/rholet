@@ -108,10 +108,10 @@ const ERRORS: Record<string, { retryable: boolean; hint?: string }> = {
   },
 };
 
-const failure = (error: { code?: string; message?: string } | undefined, status?: number) => {
-  const known = ERRORS[error?.code ?? ""];
+const failure = (error: { code?: string; message?: string }, status?: number) => {
+  const known = ERRORS[error.code ?? ""];
   const hint = known?.hint ?? (status === 401 ? "run `rh login chatgpt` to sign in again" : undefined);
-  const text = [error?.message ?? error?.code ?? "no explanation was given", hint].filter(Boolean).join("; ");
+  const text = [error.message ?? error.code ?? "no explanation was given", hint].filter(Boolean).join("; ");
   const transient = status !== undefined && (status === 408 || status === 429 || status >= 500);
   return Object.assign(new Error(`ChatGPT error${status ? ` ${status}` : ""}: ${text}`), {
     retryable: known?.retryable ?? transient,
@@ -166,6 +166,19 @@ const stopReason = (cut: string | undefined, called: boolean) => {
   return called ? "tool_use" : "end_turn";
 };
 
+const ending = ({ usage, incomplete_details }: any, called: boolean): StreamEvent[] => {
+  const cached = usage?.input_tokens_details?.cached_tokens ?? 0;
+  return [
+    {
+      type: "usage",
+      input_tokens: (usage?.input_tokens ?? 0) - cached,
+      output_tokens: usage?.output_tokens ?? 0,
+      cache_read_tokens: cached,
+    },
+    { type: "stop", reason: stopReason(incomplete_details?.reason, called) },
+  ];
+};
+
 async function* readStream(response: Response, origin: Origin): AsyncGenerator<StreamEvent> {
   let called = false;
   let previous: string | undefined;
@@ -184,20 +197,11 @@ async function* readStream(response: Response, origin: Origin): AsyncGenerator<S
         break;
       }
       case "response.completed":
-      case "response.incomplete": {
-        const { usage, incomplete_details } = event.response;
-        const cached = usage?.input_tokens_details?.cached_tokens ?? 0;
-        yield {
-          type: "usage",
-          input_tokens: (usage?.input_tokens ?? 0) - cached,
-          output_tokens: usage?.output_tokens ?? 0,
-          cache_read_tokens: cached,
-        };
-        yield { type: "stop", reason: stopReason(incomplete_details?.reason, called) };
+      case "response.incomplete":
+        yield* ending(event.response, called);
         return;
-      }
       case "response.failed":
-        throw failure(event.response.error);
+        throw failure(event.response.error ?? {});
       case "error":
         throw failure(event.error ?? event);
       default: {

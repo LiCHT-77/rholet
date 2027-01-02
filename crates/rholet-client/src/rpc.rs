@@ -1,4 +1,4 @@
-use crate::Wire;
+use crate::wire;
 use rholet_protocol::{ErrorObject, Message, RpcId, RpcResult, method::notification};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -37,7 +37,7 @@ fn disconnected() -> ErrorObject {
 const MAX_QUEUED_NOTIFICATIONS: usize = 1024;
 
 impl RpcClient {
-    pub fn new(mut wire: Wire) -> (Self, mpsc::Receiver<Notification>) {
+    pub fn new(mut wire: wire::Wire) -> (Self, mpsc::Receiver<Notification>) {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let (notify, notifications) = mpsc::channel(MAX_QUEUED_NOTIFICATIONS);
         let calls = pending.clone();
@@ -160,8 +160,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
+    use super::{MAX_QUEUED_NOTIFICATIONS, RpcClient, answer};
+    use crate::wire;
+    use rholet_protocol::{ErrorObject, Message, method::notification};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use tokio::{task, time};
 
     async fn ask(line: &str) -> Option<Value> {
         let handler = |method: String, params: Value| async move {
@@ -194,10 +198,10 @@ mod tests {
 
     #[tokio::test]
     async fn calls_fail_once_the_peer_is_gone() {
-        let (near, far) = Wire::pair();
+        let (near, far) = wire::Wire::pair();
         let (client, _) = RpcClient::new(near);
         let (result, ()) = tokio::join!(client.call::<Value>("x", ()), async {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
             drop(far);
         });
         assert_eq!(result.unwrap_err().code, -32003);
@@ -209,7 +213,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_slow_consumer_is_told_that_notifications_were_dropped() {
-        let (near, far) = Wire::pair();
+        let (near, far) = wire::Wire::pair();
         let (_client, mut notifications) = RpcClient::new(near);
         let sent = MAX_QUEUED_NOTIFICATIONS + 100;
         let writer = tokio::spawn(async move {
@@ -222,7 +226,7 @@ mod tests {
             }
         });
         writer.await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         let (mut regular, mut lagged) = (0, 0);
         while let Some(notification) = notifications.recv().await {

@@ -1,8 +1,9 @@
-use crate::stdio::print;
+use crate::stdio;
 use anyhow::Result;
 use rholet_auth::discover_provider;
 use rholet_store::Paths;
-use tokio::io::BufReader;
+use rholet_tui::open_browser;
+use tokio::io::{self, BufReader};
 
 pub async fn login(
     paths: &Paths,
@@ -19,19 +20,19 @@ pub async fn login(
     let connection = sign_in.auth.connect(paths, &provider)?;
     let spec = connection.spec().clone();
     let login = connection.login(issuer, another).await?;
-    print(format!("Continue with {} in your browser:", spec.display_name))?;
-    print(format!("\n{}\n", login.url()))?;
-    print("If the browser runs on another machine, paste the address it ends up at here.")?;
+    stdio::print(format!("Continue with {} in your browser:", spec.display_name))?;
+    stdio::print(format!("\n{}\n", login.url()))?;
+    stdio::print("If the browser runs on another machine, paste the address it ends up at here.")?;
     if browser {
-        rholet_tui::open_browser(login.url());
+        open_browser(login.url());
     }
-    let email = login.finish(BufReader::new(tokio::io::stdin())).await?;
+    let email = login.finish(BufReader::new(io::stdin())).await?;
     let who = email.map_or(String::new(), |email| format!(" as {email}"));
     let usage = spec
         .usage_url
         .map(|url| format!(" Manage usage: {url}"))
         .unwrap_or_default();
-    print(format!(
+    stdio::print(format!(
         "\nSigned in to {}{who}. The models of this account are named {provider}/...; \
          /models lists them.{usage}",
         spec.display_name
@@ -47,7 +48,7 @@ pub async fn logout(paths: &Paths, provider: Option<&str>) -> Result<()> {
     let connection = sign_in.auth.connect(paths, &provider)?;
     let display_name = connection.spec().display_name.clone();
     let signed_in = connection.logout().await?;
-    print(if signed_in {
+    stdio::print(if signed_in {
         format!("Signed out of {display_name}")
     } else {
         format!("No {display_name} account was signed in")

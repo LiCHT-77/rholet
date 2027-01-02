@@ -1,4 +1,4 @@
-use crate::provider::ProviderAuth;
+use crate::provider;
 use anyhow::{Context, Result, bail};
 use futures_util::future::BoxFuture;
 use rholet_plugin::{
@@ -10,6 +10,7 @@ use rholet_store::{Config, Index, Paths, config::find_project};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    env,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -34,9 +35,7 @@ impl HostOps for DeclarationOps {
     fn call_sync(&self, plugin: &str, op: &str, args: Value) -> OpResult {
         match op {
             "env" => {
-                return Ok(std::env::var(args["name"].as_str().unwrap_or_default())
-                    .ok()
-                    .into());
+                return Ok(env::var(args["name"].as_str().unwrap_or_default()).ok().into());
             }
             "register" => {
                 let offer: Offer = serde_json::from_value(args)?;
@@ -109,7 +108,7 @@ fn available(spec: &PluginSpec, config: &Config) -> bool {
 /// A provider account sign-in discovered by loading provider plugins.
 pub struct ProviderSignIn {
     pub name: String,
-    pub auth: ProviderAuth,
+    pub auth: provider::ProviderAuth,
     pub messages: Vec<String>,
 }
 
@@ -149,13 +148,13 @@ type Named<T> = Vec<(String, T)>;
 fn declared_accounts(
     ops: &DeclarationOps,
     requested: Option<&str>,
-) -> Result<(Named<ProviderAuth>, Named<serde_json::Error>)> {
+) -> Result<(Named<provider::ProviderAuth>, Named<serde_json::Error>)> {
     let providers = ops.registry.lock().unwrap().unique(Kind::Provider);
     let mut accounts = Vec::new();
     let mut invalid = Vec::new();
     for provider in providers {
         let auth = provider.offer.spec.get("auth").cloned().unwrap_or(Value::Null);
-        let parsed: Result<Option<ProviderAuth>, _> = serde_json::from_value(auth);
+        let parsed: Result<Option<provider::ProviderAuth>, _> = serde_json::from_value(auth);
         match parsed {
             Ok(Some(auth)) => accounts.push((provider.offer.name.clone(), auth)),
             Ok(None) => {}
@@ -183,7 +182,7 @@ pub async fn discover_provider(
     requested: Option<&str>,
     include_unavailable: bool,
 ) -> Result<ProviderSignIn> {
-    let cwd = std::env::current_dir()?;
+    let cwd = env::current_dir()?;
     let config = effective_config(paths, &cwd)?;
     let (specs, errors) = catalog::discover(paths, &config);
     let specs = sign_in_candidates(specs, &config, requested, include_unavailable)?;

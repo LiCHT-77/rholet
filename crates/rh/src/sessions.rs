@@ -1,9 +1,7 @@
-use crate::{
-    args::{ApprovalCommand, ApprovalTarget, SessionOptions},
-    stdio::{print, print_answer, read_prompt},
-};
+use crate::args;
+use crate::stdio;
 use anyhow::{Context, Result, bail, ensure};
-use rholet_client::{Endpoint, Live, SessionConnection, Update};
+use rholet_client::{Endpoint, Live, RpcClient, SessionConnection, Update};
 use rholet_protocol::{
     Approval, Block, HistoryPage, Role, SessionId, SessionStatus, Snapshot, ToolStatus, TurnOutcome,
     method::{
@@ -13,7 +11,11 @@ use rholet_protocol::{
     now_ms,
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    path::{self, PathBuf},
+    process::ExitCode,
+};
 
 const SHORT_ID: usize = 26;
 
@@ -41,16 +43,16 @@ fn status_name(status: SessionStatus) -> &'static str {
 fn session_cwd(cwd: Option<PathBuf>, remote: bool) -> Result<Option<String>> {
     let cwd = match cwd {
         None if remote => return Ok(None),
-        None => std::env::current_dir()?,
+        None => env::current_dir()?,
         Some(cwd) if remote => cwd,
-        Some(cwd) => std::path::absolute(cwd)?,
+        Some(cwd) => path::absolute(cwd)?,
     };
     Ok(Some(
         cwd.to_str().context("the path is not valid UTF-8")?.to_owned(),
     ))
 }
 
-pub fn create_params(new: SessionOptions, remote: bool) -> Result<CreateParams> {
+pub fn create_params(new: args::SessionOptions, remote: bool) -> Result<CreateParams> {
     Ok(CreateParams {
         cwd: session_cwd(new.cwd, remote)?,
         model: new.model,
@@ -65,25 +67,25 @@ pub fn create_params(new: SessionOptions, remote: bool) -> Result<CreateParams> 
 pub async fn start(endpoint: &Endpoint, params: CreateParams, prompt: &[String]) -> Result<()> {
     let text = match prompt {
         [] => None,
-        words => Some(read_prompt(words)?),
+        words => Some(stdio::read_prompt(words)?),
     };
     let id = endpoint.connect().await?.create(params).await?;
     if let Some(text) = text {
         let session = endpoint.connect().await?.attach(id.as_str()).await?;
         send(&session, text).await?;
     }
-    print(id)
+    stdio::print(id)
 }
 
 pub async fn list(endpoint: &Endpoint, as_json: bool) -> Result<()> {
     let sessions = endpoint.connect().await?.list().await?;
     if as_json {
-        return print(json!(sessions));
+        return stdio::print(json!(sessions));
     }
     for s in sessions {
         let title = s.meta.title.as_deref().unwrap_or("-");
         let nested = if s.meta.parent.is_some() { "└ " } else { "" };
-        print(format!(
+        stdio::print(format!(
             "{:SHORT_ID$}  {:<8}  {:>4}  {}  {nested}{title}",
             s.meta.id.as_str(),
             status_name(s.status),
@@ -99,7 +101,7 @@ pub async fn choose(endpoint: &Endpoint, session: Option<String>, remote: bool) 
     if let Some(session) = session {
         return Ok(broker.attach(&session).await?.id);
     }
-    let cwd = std::env::current_dir()?;
+    let cwd = env::current_dir()?;
     let found = broker
         .list()
         .await?
@@ -143,7 +145,7 @@ pub async fn send_and_report(
     let session = endpoint.connect().await?.attach(session).await?;
     let prompt_id = match send(&session, text).await? {
         PromptResult::Command { output, .. } => {
-            print(output)?;
+            stdio::print(output)?;
             return Ok(ExitCode::SUCCESS);
         }
         PromptResult::Queued { prompt_id } => prompt_id,
@@ -161,51 +163,48 @@ pub async fn send_and_report(
         )
         .await?;
     if let (Some(TurnOutcome::Completed), Some(text)) = (&outcome, text) {
-        print_answer(&text)?;
+        stdio::print_answer(&text)?;
     }
     exit_code(outcome)
 }
 
-pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<()> {
-    let session = endpoint.connect().await?.attach(session).await?;
-    let snapshot: Snapshot = session.rpc.call(methods::GET, Empty {}).await?;
-    let mut state = snapshot.state;
-    let mut has_history = snapshot.has_history;
-    let mut before = snapshot.history_before;
-    while has_history {
-        let page: HistoryPage = session
-            .rpc
+/// Adds the older messages that the session left out of the snapshot for its size.
+async fn with_history(rpc: &RpcClient, mut snapshot: Snapshot) -> Result<Snapshot> {
+    while snapshot.has_history {
+        let before = snapshot.history_before;
+        let page: HistoryPage = rpc
             .call(methods::HISTORY, HistoryParams { before, limit: None })
             .await?;
-        let mut messages = page.messages;
-        messages.extend(state.messages);
-        state.messages = messages;
+        let state = &mut snapshot.state;
+        state.messages.splice(0..0, page.messages);
         for run in page.tools {
             if !state.tools.iter().any(|existing| existing.call_id == run.call_id) {
                 state.tools.push(run);
             }
         }
-        has_history = page.has_more;
-        before = page.next_before;
+        snapshot.has_history = page.has_more;
+        snapshot.history_before = page.next_before;
     }
+    snapshot.history_before = None;
+    Ok(snapshot)
+}
+
+pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<()> {
+    let session = endpoint.connect().await?.attach(session).await?;
+    let snapshot = with_history(&session.rpc, session.rpc.call(methods::GET, Empty {}).await?).await?;
     if as_json {
-        return print(json!(Snapshot {
-            seq: snapshot.seq,
-            status: snapshot.status,
-            state,
-            has_history: false,
-            history_before: None,
-        }));
+        return stdio::print(json!(snapshot));
     }
+    let state = snapshot.state;
     for message in &state.messages {
-        print(match message.role {
+        stdio::print(match message.role {
             Role::User => "## User\n",
             Role::Assistant => "## Assistant\n",
         })?;
         for block in &message.blocks {
             match block {
-                Block::Text { text } => print(format!("{text}\n"))?,
-                Block::Image { media_type, .. } => print(format!("[{media_type}]\n"))?,
+                Block::Text { text } => stdio::print(format!("{text}\n"))?,
+                Block::Image { media_type, .. } => stdio::print(format!("[{media_type}]\n"))?,
                 Block::Thinking { .. } => {}
                 Block::ToolCall { id, name, .. } => {
                     let Some(run) = state.tool(id) else { continue };
@@ -215,7 +214,7 @@ pub async fn show(endpoint: &Endpoint, session: &str, as_json: bool) -> Result<(
                         ToolStatus::AwaitingApproval => " (waiting for approval)",
                         _ => " (failed)",
                     };
-                    print(format!("[{name}] {}{mark}\n", run.title))?;
+                    stdio::print(format!("[{name}] {}{mark}\n", run.title))?;
                 }
             }
         }
@@ -228,7 +227,7 @@ pub async fn events(endpoint: &Endpoint, session: &str, snapshot: bool) -> Resul
     loop {
         let live = Live::subscribe(&session.rpc).await?;
         if snapshot {
-            print(json!({"type": "snapshot", "snapshot": live.0}))?;
+            stdio::print(json!({"type": "snapshot", "snapshot": live.0}))?;
         }
         loop {
             let notification = session
@@ -237,9 +236,9 @@ pub async fn events(endpoint: &Endpoint, session: &str, snapshot: bool) -> Resul
                 .await
                 .context("the connection closed")?;
             match Update::read(notification)? {
-                Some(Update::Event(event)) => print(json!(event))?,
+                Some(Update::Event(event)) => stdio::print(json!(event))?,
                 Some(Update::Lagged) => {
-                    print(json!({"type": "events.lagged"}))?;
+                    stdio::print(json!({"type": "events.lagged"}))?;
                     break;
                 }
                 Some(Update::Closed) => return Ok(()),
@@ -249,14 +248,16 @@ pub async fn events(endpoint: &Endpoint, session: &str, snapshot: bool) -> Resul
     }
 }
 
-pub async fn approval(endpoint: &Endpoint, command: ApprovalCommand) -> Result<()> {
+pub async fn approval(endpoint: &Endpoint, command: args::ApprovalCommand) -> Result<()> {
     match command {
-        ApprovalCommand::Approvals { session, json } => approvals(endpoint, session.as_deref(), json).await,
-        ApprovalCommand::Approve { target, always } => {
+        args::ApprovalCommand::Approvals { session, json } => {
+            approvals(endpoint, session.as_deref(), json).await
+        }
+        args::ApprovalCommand::Approve { target, always } => {
             let decision = if always { "allow_always" } else { "allow" };
             respond(endpoint, target, decision, None).await
         }
-        ApprovalCommand::Deny { target, reason } => respond(endpoint, target, "deny", reason).await,
+        args::ApprovalCommand::Deny { target, reason } => respond(endpoint, target, "deny", reason).await,
     }
 }
 
@@ -278,9 +279,9 @@ async fn approvals(endpoint: &Endpoint, session: Option<&str>, as_json: bool) ->
             if as_json {
                 let mut value = json!(approval);
                 value["session_id"] = json!(session.id);
-                print(value)?;
+                stdio::print(value)?;
             } else {
-                print(format!("{}  {}  {}", session.id, approval.id, approval.title))?;
+                stdio::print(format!("{}  {}  {}", session.id, approval.id, approval.title))?;
             }
         }
     }
@@ -289,7 +290,7 @@ async fn approvals(endpoint: &Endpoint, session: Option<&str>, as_json: bool) ->
 
 async fn respond(
     endpoint: &Endpoint,
-    target: ApprovalTarget,
+    target: args::ApprovalTarget,
     decision: &str,
     reason: Option<String>,
 ) -> Result<()> {
@@ -327,7 +328,7 @@ pub async fn cancel(endpoint: &Endpoint, session: &str, all: bool) -> Result<()>
 pub async fn call(endpoint: &Endpoint, session: &str, method: &str, params: &str) -> Result<()> {
     let params: Value = serde_json::from_str(params).context("the parameters are not JSON")?;
     let session = endpoint.connect().await?.attach(session).await?;
-    print(session.rpc.call::<Value>(method, params).await?)
+    stdio::print(session.rpc.call::<Value>(method, params).await?)
 }
 
 pub async fn stop(endpoint: &Endpoint, sessions: &[String]) -> Result<()> {

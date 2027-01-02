@@ -160,7 +160,8 @@ pub fn parse_params<T: DeserializeOwned>(params: Value) -> RpcResult<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ErrorObject, Message, RpcId};
+    use serde_json::{Value, json};
 
     #[test]
     fn distinguishes_requests_notifications_and_responses() {

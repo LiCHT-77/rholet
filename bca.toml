@@ -1,0 +1,10 @@
+paths = ["crates", "plugins"]
+exclude = ["crates/*/tests/**", "**/*.js"]
+exclude_tests = true
+cyclomatic_count_try = false
+
+[thresholds]
+cyclomatic = 15
+
+[check]
+strict = true

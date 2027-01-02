@@ -1,10 +1,10 @@
-use crate::{Paths, paths::create_private_dir};
+use crate::paths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
-    fs,
+    env, fs,
     io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -84,7 +84,7 @@ impl Default for PluginConfig {
 impl Config {
     /// The user's config with the project's layered on top. Pass `None` for a project that is
     /// absent or not trusted.
-    pub fn load(paths: &Paths, project: Option<&Path>) -> Result<Self> {
+    pub fn load(paths: &paths::Paths, project: Option<&Path>) -> Result<Self> {
         let mut merged = read(&paths.config_file(), &paths.legacy_config_file())?.unwrap_or_default();
         if let Some(dir) = project
             && let Some(layer) = read(&dir.join(PROJECT_CONFIG), &dir.join(LEGACY_PROJECT_CONFIG))?
@@ -158,7 +158,7 @@ fn resolve_plugin_paths(object: &mut Map<String, Value>, base: &Path) {
     {
         if let Some(Value::String(p)) = plugin.get_mut("path") {
             let path = Path::new(&*p);
-            *p = match (p.strip_prefix("~/"), std::env::home_dir()) {
+            *p = match (p.strip_prefix("~/"), env::home_dir()) {
                 (Some(rest), Some(home)) => home.join(rest),
                 _ => base.join(path),
             }
@@ -180,7 +180,7 @@ fn merge(base: &mut Map<String, Value>, layer: Map<String, Value>) {
 }
 
 /// Flips `plugins.<name>.enabled` in the user's config.
-pub fn set_plugin_enabled(paths: &Paths, name: &str, enabled: bool) -> Result<()> {
+pub fn set_plugin_enabled(paths: &paths::Paths, name: &str, enabled: bool) -> Result<()> {
     let file = paths.config_file();
     let legacy_file = paths.legacy_config_file();
     let mut root = match read_json(&file)? {
@@ -200,7 +200,7 @@ pub fn set_plugin_enabled(paths: &Paths, name: &str, enabled: bool) -> Result<()
         .as_object_mut()
         .with_context(|| format!("`plugins.{name}` is not an object"))?
         .insert("enabled".into(), Value::Bool(enabled));
-    create_private_dir(&paths.config_dir)?;
+    paths::create_private_dir(&paths.config_dir)?;
     write_private(&file, &serde_json::to_string_pretty(&root)?)
 }
 
@@ -214,10 +214,13 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Config, LEGACY_PROJECT_CONFIG, PROJECT_CONFIG, find_project, set_plugin_enabled};
+    use crate::paths;
+    use serde_json::Value;
+    use std::{env, fs, os::unix::fs::PermissionsExt, path::Path};
 
-    fn paths(root: &Path) -> Paths {
-        Paths {
+    fn paths(root: &Path) -> paths::Paths {
+        paths::Paths {
             config_dir: root.join("c"),
             data_dir: root.join("d"),
             state_dir: root.join("s"),
@@ -360,7 +363,7 @@ mod tests {
         )
         .unwrap();
         let plugins = Config::load(&paths, None).unwrap().plugins;
-        let home = std::env::home_dir().unwrap();
+        let home = env::home_dir().unwrap();
         assert_eq!(plugins["home"].path, Some(home.join("p/x.ts")));
         assert_eq!(plugins["absolute"].path.as_deref(), Some(Path::new("/p/x.ts")));
     }
