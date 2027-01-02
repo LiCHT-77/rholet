@@ -43,6 +43,16 @@ export interface RequestOptions {
 
 type Listener = (method: string, params: any) => void;
 
+/** Whether a result answers the request. If not, it asks for input. */
+const isFinal = (method: string, result: any) => {
+  const type = result.resultType ?? "complete";
+  if (type === "complete" || (type === "task" && method === "tools/call")) return true;
+  if (type !== "input_required" || !INPUT_METHODS.includes(method)) {
+    throw new Error(`${method} returned the unknown result type ${type}`);
+  }
+  return false;
+};
+
 export class Server {
   connection?: McpConnection;
   /** Why there is no connection. */
@@ -218,15 +228,28 @@ export class Server {
     await this.connect();
   }
 
-  /** Sends a request and does what the server asks for on the way to the result. */
-  async request(method: string, params: Record<string, any> = {}, options: RequestOptions = {}): Promise<any> {
-    const { callId, signal, fresh, timeoutMs, headers } = options;
-    const key = `${this.#nextKey++}`;
+  /** Passes on what the server sends about a request while it runs. */
+  #follow(key: string, options: RequestOptions) {
+    const { callId } = options;
     if (options.progress) this.#progress.set(key, ({ message, progress, total }) => {
       options.progress!(`${message ?? "progress"}${total ? ` (${progress}/${total})` : ""}\n`);
     });
     if (options.stream) this.#streams.set(key, options.stream);
     if (callId) this.#calls.add(callId);
+    return {
+      dispose: () => {
+        this.#progress.delete(key);
+        this.#streams.delete(key);
+        if (callId) this.#calls.delete(callId);
+      },
+    };
+  }
+
+  /** Sends a request and does what the server asks for on the way to the result. */
+  async request(method: string, params: Record<string, any> = {}, options: RequestOptions = {}): Promise<any> {
+    const { signal, fresh, timeoutMs, headers } = options;
+    const key = `${this.#nextKey++}`;
+    const following = this.#follow(key, options);
     let [signIns, rounds, relisted, extra] = [0, 0, false, {}];
     try {
       for (;;) {
@@ -249,18 +272,12 @@ export class Server {
           throw new RequestFailure(error);
         }
         const { result } = outcome;
-        const type = result.resultType ?? "complete";
-        if (type === "complete" || (type === "task" && method === "tools/call")) return result;
-        if (type !== "input_required" || !INPUT_METHODS.includes(method)) {
-          throw new Error(`${method} returned the unknown result type ${type}`);
-        }
+        if (isFinal(method, result)) return result;
         if (++rounds > MAX_INPUT_ROUNDS) throw new Error(`${method} keeps asking for input`);
         extra = await this.answer(result, options);
       }
     } finally {
-      this.#progress.delete(key);
-      this.#streams.delete(key);
-      if (callId) this.#calls.delete(callId);
+      following.dispose();
     }
   }
 

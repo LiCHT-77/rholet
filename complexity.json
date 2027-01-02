@@ -5,9 +5,7 @@
     "propagation_cost": 0.18
   },
   "exempt": {},
-  "complexity": {
-    "plugins/mcp/server.ts Server::request": 20
-  },
+  "complexity": {},
   "fan_out": {},
   "cycles": []
 }
